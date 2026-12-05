@@ -1,0 +1,327 @@
+//! The pure state machine for the custom popup cards, ported from the
+//! Go build's Popups/popups.go. It is deliberately free of any UI or
+//! Win32 dependency so it can be unit-tested anywhere; the CPUI layer
+//! renders it.
+//!
+//! The core design rule, learned from the native-toast build: a draft
+//! lives in this manager, never only inside a transient surface. No
+//! click anywhere can lose a draft — cards leave only through an
+//! explicit dismiss, a successful send, the card cap, or Clear.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::engine::{Error, Message};
+
+/// MaxCards bounds the visible stack. When a new card would exceed it,
+/// the oldest card is dropped and counted in Overflow.
+pub const MAX_CARDS: usize = 5;
+
+/// Delivers a reply through the node session. Mirrors the signature
+/// the toast bridge used, so the host's send path is unchanged.
+pub type SendFunc = Arc<dyn Fn(Message, String, String) -> Result<(), Error> + Send + Sync>;
+
+/// A card's send lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    Sending,
+    Failed,
+}
+
+/// One popup: a received message plus the reply being composed for it.
+/// Snapshots are copies; mutate cards only through Manager methods.
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub id: u64,
+    pub message: Message,
+    pub draft: String,
+    /// The idempotency key of the most recent send attempt for this
+    /// card. It is reused while the retried text is unchanged and
+    /// replaced when the text is edited — the same discipline as the
+    /// window reply.
+    pub idem: String,
+    pub status: Status,
+    /// A short, user-safe failure line shown on the card.
+    pub err: String,
+    pub demo: bool,
+    attempted_text: String,
+}
+
+struct Inner {
+    cards: Vec<Card>,
+    next_id: u64,
+    idem_seq: u64,
+    overflow: usize,
+    closed: bool,
+}
+
+/// Manager owns the ordered card list (oldest first, newest last).
+/// All methods are safe to call from any thread.
+pub struct Manager {
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_status: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    send: Option<SendFunc>,
+    inner: Mutex<Inner>,
+}
+
+impl Manager {
+    pub fn new(send: Option<SendFunc>) -> Manager {
+        Manager {
+            on_change: Mutex::new(None),
+            on_status: Mutex::new(None),
+            send,
+            inner: Mutex::new(Inner {
+                cards: Vec::new(),
+                next_id: 0,
+                idem_seq: 0,
+                overflow: 0,
+                closed: false,
+            }),
+        }
+    }
+
+    /// Runs after every mutation so the renderer can repaint or
+    /// show/hide its window.
+    pub fn set_on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_change.lock().unwrap() = Some(f);
+    }
+
+    /// Receives short user-facing status lines (send outcomes) for the
+    /// host's status bar.
+    pub fn set_on_status(&self, f: Arc<dyn Fn(String) + Send + Sync>) {
+        *self.on_status.lock().unwrap() = Some(f);
+    }
+
+    fn changed(&self) {
+        let cb = self.on_change.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn status(&self, s: &str) {
+        let cb = self.on_status.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb(s.to_string());
+        }
+    }
+
+    /// Append a card for a newly received message and return its ID.
+    /// When the stack is full the oldest card is dropped first (a send
+    /// already in flight for it simply completes into a card that no
+    /// longer exists).
+    pub fn add(&self, msg: Message) -> u64 {
+        self.add_inner(msg, false)
+    }
+
+    /// Append the demo card. A demo card's send never reaches the
+    /// network: it completes locally, exactly as the demo toast did.
+    pub fn show_demo(&self) -> u64 {
+        self.add_inner(
+            Message::display_only(
+                "",
+                "",
+                "zrust notification demo",
+                "zrust",
+                "Type a reply to test the popup input. This demo never sends a network request.",
+                "",
+                false,
+                0,
+            ),
+            true,
+        )
+    }
+
+    fn add_inner(&self, msg: Message, demo: bool) -> u64 {
+        let id = {
+            let mut g = self.inner.lock().unwrap();
+            if g.closed {
+                return 0;
+            }
+            while g.cards.len() >= MAX_CARDS {
+                g.cards.remove(0);
+                g.overflow += 1;
+            }
+            g.next_id += 1;
+            let id = g.next_id;
+            g.cards.push(Card {
+                id,
+                message: msg,
+                draft: String::new(),
+                idem: String::new(),
+                status: Status::Idle,
+                err: String::new(),
+                demo,
+                attempted_text: String::new(),
+            });
+            id
+        };
+        self.changed();
+        id
+    }
+
+    /// Remove one card without sending. It is the only user gesture
+    /// that discards a draft.
+    pub fn dismiss(&self, id: u64) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.cards.retain(|c| c.id != id);
+        }
+        self.changed();
+    }
+
+    /// Record the card's current reply text. The renderer calls it as
+    /// the user types, so the manager always holds the newest draft.
+    pub fn set_draft(&self, id: u64, text: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
+            if c.draft != text {
+                c.draft = text.to_string();
+            }
+        }
+    }
+
+    /// Move a card into the sending state and return the exact
+    /// (message, text, idem) to deliver. The idem is reused when the
+    /// text is unchanged since the last attempt and freshly minted
+    /// when it was edited. Returns None when the card is gone, already
+    /// sending, or the draft is empty (in which case the card carries
+    /// an explanatory error).
+    pub fn begin_send(&self, id: u64) -> Option<(Message, String, String)> {
+        let result = {
+            let mut g = self.inner.lock().unwrap();
+            let idx = g.cards.iter().position(|c| c.id == id)?;
+            if g.cards[idx].status == Status::Sending {
+                return None;
+            }
+            let text = g.cards[idx].draft.trim().to_string();
+            if text.is_empty() {
+                g.cards[idx].err = "Nhập nội dung trả lời trước khi gửi.".to_string();
+                None
+            } else {
+                if g.cards[idx].idem.is_empty() || g.cards[idx].attempted_text != text {
+                    g.idem_seq += 1;
+                    let seq = g.idem_seq;
+                    g.cards[idx].idem = format!("popup-{}-{}", now_nanos(), seq);
+                }
+                let c = &mut g.cards[idx];
+                c.attempted_text = text.clone();
+                c.status = Status::Sending;
+                c.err = String::new();
+                Some((c.message.clone(), text, c.idem.clone()))
+            }
+        };
+        if result.is_some() {
+            self.changed();
+        } else {
+            // The empty-draft path also mutates (it sets the error).
+            self.changed();
+        }
+        result
+    }
+
+    /// Remove the card: the reply was accepted by the node.
+    pub fn send_succeeded(&self, id: u64) {
+        let removed = {
+            let mut g = self.inner.lock().unwrap();
+            let before = g.cards.len();
+            g.cards.retain(|c| c.id != id);
+            g.cards.len() != before
+        };
+        if removed {
+            self.changed();
+        }
+    }
+
+    /// Return the card to a visible failed state. The draft and the
+    /// idem survive, so a retry of the same text is the same
+    /// operation.
+    pub fn send_failed(&self, id: u64, err: &Error) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
+                c.status = Status::Failed;
+                c.err = err.to_string();
+            }
+        }
+        self.changed();
+    }
+
+    /// Run the full send cycle for a card: begin_send, deliver in the
+    /// background, then send_succeeded or send_failed. Demo cards
+    /// complete locally without touching the network.
+    pub fn send(self: &Arc<Self>, id: u64) {
+        let demo = {
+            let g = self.inner.lock().unwrap();
+            g.cards.iter().find(|c| c.id == id).map(|c| c.demo)
+        };
+        let Some((msg, text, idem)) = self.begin_send(id) else {
+            return;
+        };
+        if demo.unwrap_or(false) {
+            self.send_succeeded(id);
+            self.status("Đã trả lời ở popup thử — không gửi lên node.");
+            return;
+        }
+        let Some(send) = self.send.clone() else {
+            self.send_failed(id, &crate::engine::failure("NO_CONN", "chưa kết nối"));
+            return;
+        };
+        let me = self.clone();
+        std::thread::spawn(move || match send(msg, text, idem) {
+            Ok(()) => me.send_succeeded(id),
+            Err(e) => {
+                let line = format!("Gửi trả lời lỗi: {}", e);
+                me.send_failed(id, &e);
+                me.status(&line);
+            }
+        });
+    }
+
+    /// Drop every card (used on disconnect and shutdown).
+    pub fn clear(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.cards.clear();
+            g.overflow = 0;
+        }
+        self.changed();
+    }
+
+    /// Drop every card and make later adds no-ops.
+    pub fn close(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.closed = true;
+            g.cards.clear();
+            g.overflow = 0;
+        }
+        self.changed();
+    }
+
+    /// Copies of the current cards, oldest first.
+    pub fn snapshot(&self) -> Vec<Card> {
+        self.inner.lock().unwrap().cards.clone()
+    }
+
+    /// How many cards the cap has dropped since the last Clear. The
+    /// renderer shows it as a "+N tin nữa" footer.
+    pub fn overflow(&self) -> usize {
+        self.inner.lock().unwrap().overflow
+    }
+}
+
+static NANOS_SALT: AtomicU64 = AtomicU64::new(0);
+
+fn now_nanos() -> u128 {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    base + NANOS_SALT.fetch_add(1, Ordering::SeqCst) as u128
+}
+
+#[cfg(test)]
+mod tests;

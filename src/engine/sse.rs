@@ -1,0 +1,382 @@
+//! SSE stream reader and frame handling, ported from the Go build's
+//! events.go. The reader buffers bytes until complete lines, so UTF-8
+//! code points may span reads; a partial frame at EOF is never
+//! acknowledged; both CR and LF are line terminators.
+
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::http::{BodySource, FlowErr};
+use super::{failure, Error, Message, Session, MAX_FRAME};
+
+/// How a receive pass ended, in the Go build's terms: EOF and network
+/// failures are reconnectable, a fatal `Error` is not.
+pub enum RecvErr {
+    Eof,
+    Network,
+    Cancelled,
+    Fatal(Error),
+}
+
+/// A source of body bytes for the SSE reader: the HTTP body in
+/// production, a scripted byte slice in tests.
+pub trait FrameSource {
+    fn next_chunk(&mut self, out: &mut [u8]) -> Result<usize, RecvErr>;
+}
+
+impl FrameSource for BodySource {
+    fn next_chunk(&mut self, out: &mut [u8]) -> Result<usize, RecvErr> {
+        // The events stream has no read deadline: it lives until the
+        // peer ends it or the session closes (which the pump reports
+        // as Cancelled).
+        let deadline = Instant::now() + Duration::from_secs(86_400);
+        match self.pump(deadline, out) {
+            Ok(n) => Ok(n),
+            Err(FlowErr::Eof) => Err(RecvErr::Eof),
+            Err(FlowErr::Cancelled) => Err(RecvErr::Cancelled),
+            Err(_) => Err(RecvErr::Network),
+        }
+    }
+}
+
+struct ByteReader<'a> {
+    body: &'a mut dyn FrameSource,
+    chunk: [u8; 16 << 10],
+    pos: usize,
+    end: usize,
+}
+
+impl ByteReader<'_> {
+    fn next(&mut self) -> Result<u8, RecvErr> {
+        loop {
+            if self.pos < self.end {
+                let b = self.chunk[self.pos];
+                self.pos += 1;
+                return Ok(b);
+            }
+            match self.body.next_chunk(&mut self.chunk) {
+                Ok(n) => {
+                    self.pos = 0;
+                    self.end = n;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Read frames until EOF, a transport failure, or a dispatch error.
+/// The dispatch callback receives the frame's id (the resume cursor)
+/// and its raw data bytes.
+pub fn read_sse(
+    body: &mut dyn FrameSource,
+    dispatch: &mut dyn FnMut(&str, &[u8]) -> Result<(), Error>,
+) -> RecvErr {
+    let mut reader = ByteReader {
+        body,
+        chunk: [0u8; 16 << 10],
+        pos: 0,
+        end: 0,
+    };
+    let mut line: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut id = String::new();
+    let mut has_data = false;
+    let mut first = true;
+    let mut after_cr = false;
+    let mut size: usize = 0;
+
+    // Process one complete line; returns Err on a fatal dispatch error.
+    macro_rules! process {
+        () => {{
+            let mut fatal: Option<Error> = None;
+            if first {
+                if line.starts_with(&[0xef, 0xbb, 0xbf]) {
+                    line.drain(..3);
+                }
+                first = false;
+            }
+            if line.is_empty() {
+                if has_data {
+                    if let Err(e) = dispatch(&id, &data) {
+                        fatal = Some(e);
+                    }
+                }
+                data.clear();
+                id.clear();
+                has_data = false;
+                size = 0;
+            } else if line[0] != b':' {
+                let (name, mut value): (&[u8], &[u8]) = match line.iter().position(|&c| c == b':') {
+                    Some(i) => (&line[..i], &line[i + 1..]),
+                    None => (&line[..], &[]),
+                };
+                if value.first() == Some(&b' ') {
+                    value = &value[1..];
+                }
+                match name {
+                    b"id" => {
+                        if !value.contains(&0) {
+                            id = String::from_utf8_lossy(value).into_owned();
+                        }
+                    }
+                    b"data" => {
+                        if has_data {
+                            data.push(b'\n');
+                        }
+                        data.extend_from_slice(value);
+                        has_data = true;
+                    }
+                    _ => {}
+                }
+            }
+            fatal
+        }};
+    }
+
+    loop {
+        let b = match reader.next() {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        if after_cr {
+            after_cr = false;
+            if b == b'\n' {
+                continue;
+            }
+        }
+        if b == b'\r' || b == b'\n' {
+            if let Some(e) = process!() {
+                return RecvErr::Fatal(e);
+            }
+            line.clear();
+            after_cr = b == b'\r';
+            continue;
+        }
+        size += 1;
+        if size > MAX_FRAME {
+            return RecvErr::Fatal(failure(
+                "FRAME_TOO_LARGE",
+                "The node sent an oversized event. Reconnect after checking the node.",
+            ));
+        }
+        line.push(b);
+    }
+}
+
+pub fn valid_cursor(s: &str) -> bool {
+    s.len() <= super::MAX_CURSOR && s.bytes().all(|b| (32..=126).contains(&b))
+}
+
+fn string_field(m: &Value, key: &str) -> String {
+    m.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn id_field(m: &Value, key: &str) -> String {
+    let s = string_field(m, key);
+    if !s.is_empty() {
+        return s;
+    }
+    if let Some(n) = m.get(key).and_then(|v| v.as_number()) {
+        let s = n.to_string();
+        if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+            return s;
+        }
+    }
+    String::new()
+}
+
+impl Session {
+    /// Handle one SSE frame. Mirrors the Go build's handleFrame step by
+    /// step, including which failures are fatal (no acknowledgement) and
+    /// which frames are skipped but acknowledged.
+    pub(crate) fn handle_frame(
+        &self,
+        cursor: &str,
+        data: &[u8],
+        on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
+        status: &dyn Fn(&str),
+    ) -> Result<(), Error> {
+        if !valid_cursor(cursor) || cursor.contains(self.opts.token.as_str()) {
+            return Err(failure(
+                "CURSOR",
+                "The node supplied an unsafe resume cursor. No progress was saved.",
+            ));
+        }
+        let text = match std::str::from_utf8(data) {
+            Ok(t) => t,
+            Err(_) => {
+                status("Skipped a malformed event.");
+                return self.acknowledge(cursor, "");
+            }
+        };
+        let env: Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => {
+                status("Skipped a malformed event.");
+                return self.acknowledge(cursor, "");
+            }
+        };
+        if !env.is_object() {
+            status("Skipped a malformed event.");
+            return self.acknowledge(cursor, "");
+        }
+        // Never acknowledge a resync request until recovery has
+        // actually completed.
+        if string_field(&env, "type") == "resync" {
+            return Err(failure(
+                "RESYNC_REQUIRED",
+                "The node requires history recovery. Progress was not advanced; reconnect after recovery or choose a fresh state directory.",
+            ));
+        }
+        let version = env.get("v").and_then(|v| v.as_i64());
+        let timestamp = env.get("ts").and_then(|v| v.as_i64());
+        if version != Some(1) || timestamp.is_none() {
+            status("Skipped an unsupported event envelope.");
+            return self.acknowledge(cursor, "");
+        }
+        let timestamp = timestamp.unwrap();
+        let account = string_field(&env, "account");
+        let kind = string_field(&env, "type");
+        let tier = string_field(&env, "tier");
+        let origin = string_field(&env, "origin");
+        if account.is_empty()
+            || kind.is_empty()
+            || (tier != "A" && tier != "B")
+            || (origin != "live" && origin != "backlog" && origin != "sync")
+        {
+            status("Skipped an unsupported event envelope.");
+            return self.acknowledge(cursor, "");
+        }
+        if kind != "message" {
+            return self.acknowledge(cursor, "");
+        }
+        let thread = env.get("thread").cloned().unwrap_or(Value::Null);
+        let payload = env.get("payload").cloned().unwrap_or(Value::Null);
+        let msg = payload.get("msg").cloned().unwrap_or(Value::Null);
+        if !thread.is_object() || !payload.is_object() || !msg.is_object() {
+            status("Skipped a malformed message.");
+            return self.acknowledge(cursor, "");
+        }
+        let self_flag = match payload.get("is_self") {
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                status("Skipped a message without its direction.");
+                return self.acknowledge(cursor, "");
+            }
+        };
+        if self_flag {
+            return self.acknowledge(cursor, "");
+        }
+        let route = string_field(&payload, "thread");
+        if route != "group" && route != "user" {
+            status("Skipped a message with an unknown reply address type.");
+            return self.acknowledge(cursor, "");
+        }
+        let conversation = string_field(&thread, "conv_id");
+        let mid = id_field(&msg, "msgId");
+        if conversation.is_empty() || mid.is_empty() {
+            status("Skipped a message without its identity.");
+            return self.acknowledge(cursor, "");
+        }
+        if !self.opts.account.is_empty() && account != self.opts.account {
+            return Err(failure(
+                "SCOPE",
+                "The node sent an event outside the requested account. Progress was not advanced.",
+            ));
+        }
+        if cursor.is_empty() {
+            return Err(failure(
+                "CURSOR",
+                "The node sent a message without a resume cursor. Progress was not saved.",
+            ));
+        }
+        let key = super::hash_fields(&[account.as_str(), conversation.as_str(), mid.as_str()]);
+        let exists = {
+            let st = self.state.lock().unwrap();
+            st.seen.contains(&key)
+        };
+        if exists {
+            return self.acknowledge(cursor, "");
+        }
+        let mut text = string_field(&msg, "content");
+        if text.is_empty() {
+            if let Some(content) = msg.get("content") {
+                if content.is_object() {
+                    text = string_field(content, "caption");
+                }
+            }
+        }
+        if text.is_empty() {
+            text = media_label(&msg);
+        }
+        let mut sender = string_field(&msg, "dName");
+        if sender.is_empty() {
+            sender = id_field(&msg, "uidFrom");
+        }
+        let mut name = string_field(&thread, "name");
+        if name.is_empty() {
+            name = conversation.clone();
+        }
+        let message = Message::incoming(
+            account.clone(),
+            conversation.clone(),
+            name,
+            route == "group",
+            sender,
+            text,
+            mid,
+            timestamp,
+            route,
+            account,
+            conversation,
+            self.namespace.clone(),
+        );
+        if on_message(message).is_err() {
+            return Err(failure(
+                "DELIVERY",
+                "The notification could not be handled. Its position was not saved and it can be replayed.",
+            ));
+        }
+        self.acknowledge(cursor, &key)
+    }
+}
+
+/// Derive a display label for a message whose content carries no text
+/// or caption (photos, files, stickers, ...), so neither the popup nor
+/// the recent-messages list ever shows an empty body for a media
+/// message. A real text or caption always wins; this runs only when
+/// both are empty.
+pub fn media_label(msg: &Value) -> String {
+    let msg_type = string_field(msg, "msgType");
+    let mut title = String::new();
+    if let Some(content) = msg.get("content") {
+        if content.is_object() {
+            title = string_field(content, "title");
+        }
+    }
+    if msg_type == "share.file" {
+        if !title.is_empty() {
+            return format!("[File] {}", title);
+        }
+        return "[File]".to_string();
+    }
+    if !title.is_empty() {
+        return title;
+    }
+    match msg_type.as_str() {
+        "chat.photo" => "[Ảnh]".to_string(),
+        "chat.video" => "[Video]".to_string(),
+        "chat.gif" => "[GIF]".to_string(),
+        "chat.voice" => "[Tin nhắn thoại]".to_string(),
+        "chat.sticker" => "[Sticker]".to_string(),
+        "chat.location" => "[Vị trí]".to_string(),
+        "share.link" | "chat.link" => "[Liên kết]".to_string(),
+        "group.poll" => "[Bình chọn]".to_string(),
+        _ => "[Đính kèm]".to_string(),
+    }
+}

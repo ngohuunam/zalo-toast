@@ -1,0 +1,9 @@
+//! Zrust Notify CPUI — the third variant of the Zrust Notify tray app.
+//!
+//! The library half is platform-independent: [`engine`] is the zbus/1
+//! client (a port of the Go variants' Core package) and [`cards`] is
+//! the popup card state machine (a port of the Go custom variant's
+//! Popups package). The Windows UI lives in the binary.
+
+pub mod cards;
+pub mod engine;

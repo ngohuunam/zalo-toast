@@ -1,0 +1,42 @@
+[package]
+name = "zrust-notify-cpui"
+version = "0.1.0"
+edition = "2021"
+description = "Zrust Notify CPUI — tray chat client with self-drawn popup cards (third variant, Rust + CPUI)"
+license = "Apache-2.0"
+
+[lib]
+name = "zrust_notify_cpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zrust-notify-cpui"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+# CPUI: the crates.io 0.1.3 release predates run_in_background / App::update /
+# AppControl, which the tray-resident design requires and which the reviewed
+# upstream source (dev branch, post-v0.1.3) provides. Pinned to the dev HEAD
+# whose tree is a superset of the reviewed copy in ~/workspace/cpui-review.
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "d16c826fe74e2052f20b3fea3c40a815176b21b3" }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3

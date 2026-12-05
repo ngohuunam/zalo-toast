@@ -1,0 +1,1022 @@
+//! The zbus/1 notification client engine, ported from the Go build's
+//! Core package (session.go / state.go / events.go). All semantics —
+//! URL trust rules, the preflight contract, cursor discipline, dedupe,
+//! reconnect backoff, send idempotency — mirror the Go implementation;
+//! see the per-function notes.
+
+mod http;
+mod sse;
+mod state;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use sse::media_label;
+pub(crate) use sse::valid_cursor;
+pub use state::DurableState;
+
+use http::{Client, Exchange};
+use sse::RecvErr;
+
+/// Options are kept in memory; the token is never placed in a URL or
+/// the state file.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub node_url: String,
+    pub token: String,
+    pub account: String,
+    pub thread: String,
+    pub trust_private_http: bool,
+}
+
+/// A received incoming chat message. Preserve the value when replying.
+/// The provenance fields are private to this module: the UI layer
+/// cannot forge a reply destination, exactly as in the Go build.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub account: String,
+    pub conversation_id: String,
+    pub conversation_name: String,
+    pub sender: String,
+    pub text: String,
+    pub message_id: String,
+    pub is_group: bool,
+    pub timestamp: i64,
+    route: String,
+    route_account: String,
+    route_conversation: String,
+    namespace: String,
+}
+
+impl Message {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn incoming(
+        account: String,
+        conversation_id: String,
+        conversation_name: String,
+        is_group: bool,
+        sender: String,
+        text: String,
+        message_id: String,
+        timestamp: i64,
+        route: String,
+        route_account: String,
+        route_conversation: String,
+        namespace: String,
+    ) -> Message {
+        Message {
+            account,
+            conversation_id,
+            conversation_name,
+            sender,
+            text,
+            message_id,
+            is_group,
+            timestamp,
+            route: route.to_string(),
+            route_account,
+            route_conversation,
+            namespace,
+        }
+    }
+
+    /// A message with no reply provenance (display and tests only).
+    /// `Session::send_reply` rejects it with an ADDRESS error, like a
+    /// hand-reconstructed Go Message value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn display_only(
+        account: &str,
+        conversation_id: &str,
+        conversation_name: &str,
+        sender: &str,
+        text: &str,
+        message_id: &str,
+        is_group: bool,
+        timestamp: i64,
+    ) -> Message {
+        Message {
+            account: account.to_string(),
+            conversation_id: conversation_id.to_string(),
+            conversation_name: conversation_name.to_string(),
+            sender: sender.to_string(),
+            text: text.to_string(),
+            message_id: message_id.to_string(),
+            is_group,
+            timestamp,
+            route: String::new(),
+            route_account: String::new(),
+            route_conversation: String::new(),
+            namespace: String::new(),
+        }
+    }
+}
+
+/// An error safe to show in a UI. `status` is an HTTP status when
+/// available; `code` is a local allowlisted classification, never an
+/// untrusted server string; `transient` means a retry with the SAME
+/// idempotency key may succeed.
+#[derive(Clone, Debug)]
+pub struct Error {
+    pub status: u16,
+    pub code: String,
+    pub transient: bool,
+    message: String,
+}
+
+impl Error {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.code == "CANCELLED"
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub fn failure(code: &str, message: &str) -> Error {
+    Error {
+        status: 0,
+        code: code.to_string(),
+        transient: false,
+        message: message.to_string(),
+    }
+}
+
+pub fn network_error() -> Error {
+    Error {
+        status: 0,
+        code: "NETWORK".to_string(),
+        transient: true,
+        message: "Cannot reach the node. Check the connection and try again.".to_string(),
+    }
+}
+
+pub fn cancelled_error() -> Error {
+    failure("CANCELLED", "The operation was cancelled.")
+}
+
+pub const MAX_JSON: usize = 2 << 20;
+pub const MAX_FRAME: usize = 2 << 20;
+pub const MAX_CURSOR: usize = 64 << 10;
+pub const MAX_RECONNECTS: u32 = 8;
+pub const MAX_SEND_ATTEMPTS: usize = 4;
+
+type WaitFn = Box<dyn Fn(&AtomicBool, Duration) -> Result<(), ()> + Send + Sync>;
+type NowFn = Box<dyn Fn() -> Instant + Send + Sync>;
+type JitterFn = Box<dyn Fn(Duration) -> Duration + Send + Sync>;
+
+pub struct Session {
+    opts: Options,
+    base: http::Base,
+    client: Arc<Client>,
+    run_client: Mutex<Option<Arc<Client>>>,
+    run_cancelled: AtomicBool,
+    namespace: String,
+    state_path: PathBuf,
+    state: Mutex<DurableState>,
+    verdict: Mutex<Option<String>>,
+    preflight_lock: Mutex<()>,
+    running: AtomicBool,
+    closed: AtomicBool,
+    wait_fn: Mutex<WaitFn>,
+    now_fn: Mutex<NowFn>,
+    jitter_fn: Mutex<JitterFn>,
+}
+
+fn default_wait(closed: &AtomicBool, d: Duration) -> Result<(), ()> {
+    let start = Instant::now();
+    loop {
+        if closed.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= d {
+            return Ok(());
+        }
+        std::thread::sleep((d - elapsed).min(Duration::from_millis(10)));
+    }
+}
+
+fn default_jitter(d: Duration) -> Duration {
+    // math/rand equivalent: add up to d/4 of jitter.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut x = seed | 1;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let bound = (d.as_nanos() as u64) / 4 + 1;
+    d + Duration::from_nanos(x % bound)
+}
+
+impl Session {
+    /// Validate the node configuration and load opaque replay state.
+    /// Performs no network I/O.
+    pub fn new(opts: Options, state_dir: &Path) -> Result<Session, Error> {
+        static TLS_INIT: std::sync::Once = std::sync::Once::new();
+        TLS_INIT.call_once(|| {
+            // ring is deliberate: it cross-builds with the MinGW
+            // toolchain (aws-lc-rs needs cmake/nasm). The deprecation
+            // note concerns post-quantum groups, not correctness here.
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        let parsed = validate_url(&opts.node_url, opts.trust_private_http)?;
+        if !valid_token(&opts.token) {
+            return Err(failure(
+                "CONFIG",
+                "Enter a valid Bearer token without whitespace.",
+            ));
+        }
+        if state_dir.as_os_str().is_empty() {
+            return Err(failure("STATE", "Choose a writable state directory."));
+        }
+        let namespace = hash_fields(&[
+            parsed.normalized.as_str(),
+            opts.token.as_str(),
+            opts.account.as_str(),
+            opts.thread.as_str(),
+            "types=message",
+        ]);
+        let state_path = state::state_path(state_dir, &namespace);
+        let st = state::load_state(&state_path, &opts.token)?;
+        Ok(Session {
+            opts,
+            base: parsed.base,
+            client: Arc::new(Client::new()),
+            run_client: Mutex::new(None),
+            run_cancelled: AtomicBool::new(false),
+            namespace,
+            state_path,
+            state: Mutex::new(st),
+            verdict: Mutex::new(None),
+            preflight_lock: Mutex::new(()),
+            running: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            wait_fn: Mutex::new(Box::new(default_wait)),
+            now_fn: Mutex::new(Box::new(Instant::now)),
+            jitter_fn: Mutex::new(Box::new(default_jitter)),
+        })
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn state_path(&self) -> &Path {
+        &self.state_path
+    }
+
+    pub fn cursor(&self) -> String {
+        self.state.lock().unwrap().cursor.clone()
+    }
+
+    pub fn seen_len(&self) -> usize {
+        self.state.lock().unwrap().seen.len()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn now(&self) -> Instant {
+        (self.now_fn.lock().unwrap())()
+    }
+
+    fn jitter(&self, d: Duration) -> Duration {
+        (self.jitter_fn.lock().unwrap())(d)
+    }
+
+    fn wait(&self, d: Duration) -> Result<(), ()> {
+        // The run's backoff wait wakes on run cancellation or close,
+        // like Go's context-bound wait in Run.
+        let f = self.wait_fn.lock().unwrap();
+        f(&self.run_cancelled, d)
+    }
+
+    fn wait_send(&self, d: Duration) -> Result<(), ()> {
+        // SendReply's retry wait is bound to the SESSION, not the
+        // run: in Go it waits on the session context, which Run's
+        // cancellation does not touch. Only Close interrupts it.
+        let f = self.wait_fn.lock().unwrap();
+        f(&self.closed, d)
+    }
+
+    fn target(&self, relative: &str, query: Option<&str>) -> String {
+        let mut t = format!("{}{}", self.base.path_prefix, relative);
+        if let Some(q) = query {
+            t.push('?');
+            t.push_str(q);
+        }
+        t
+    }
+
+    /// One JSON request against the node API (Go's `request` +
+    /// `readEnvelope`).
+    fn request_json(
+        &self,
+        client: &Client,
+        method: &str,
+        relative: &str,
+        query: Option<&str>,
+        body: &[u8],
+    ) -> Result<Value, Error> {
+        if self.is_closed() {
+            return Err(failure("CLOSED", "The connection has been closed."));
+        }
+        let mut headers: Vec<(&str, String)> = vec![
+            ("Authorization", format!("Bearer {}", self.opts.token)),
+            ("Accept", "application/json".to_string()),
+        ];
+        if method == "POST" {
+            headers.push(("Content-Type", "application/json".to_string()));
+        }
+        let target = self.target(relative, query);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut exchange = client.execute(&self.base, method, &target, &headers, body)?;
+        read_envelope(&mut exchange, deadline)
+    }
+
+    /// Validate zbus/1 compatibility, caching only a successful result.
+    pub fn preflight(&self) -> Result<String, Error> {
+        self.preflight_with(&self.client)
+    }
+
+    fn preflight_with(&self, client: &Client) -> Result<String, Error> {
+        let _guard = self.preflight_lock.lock().unwrap();
+        if self.is_closed() {
+            return Err(failure("CLOSED", "The connection has been closed."));
+        }
+        if let Some(v) = self.verdict.lock().unwrap().clone() {
+            return Ok(v);
+        }
+        let data = self.request_json(client, "GET", "v1/bus/status", None, &[])?;
+        let format = data.get("format").and_then(|v| v.as_str()).unwrap_or("");
+        let envelope = data
+            .get("contracts")
+            .and_then(|c| c.get("envelope"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let cursor = data
+            .get("contracts")
+            .and_then(|c| c.get("cursor"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if format != "zrust-bus-manifest/1" || envelope != 1 || !cursor.starts_with("packaged/") {
+            return Err(failure(
+                "INCOMPATIBLE",
+                "This node does not provide the required zbus/1 manifest and cursor contract.",
+            ));
+        }
+        let verdict = data.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+        match verdict {
+            "fit" | "degraded" => {}
+            "unfit" => {
+                return Err(failure(
+                    "UNFIT",
+                    "The node reports an unfit bus. Ask the node owner to resolve its fitness failures.",
+                ))
+            }
+            _ => {
+                return Err(failure(
+                    "INCOMPATIBLE",
+                    "The node returned an unknown bus fitness verdict.",
+                ))
+            }
+        }
+        *self.verdict.lock().unwrap() = Some(verdict.to_string());
+        Ok(verdict.to_string())
+    }
+
+    /// Perform mandatory preflight, then receive events until the
+    /// session closes or a fatal error occurs. Closing the session is
+    /// a clean `Ok(())` return. A message-handler error stops the run
+    /// without acknowledging its frame.
+    pub fn run(
+        &self,
+        on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
+        on_status: Option<&dyn Fn(&str)>,
+    ) -> Result<(), Error> {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Err(failure(
+                "RUNNING",
+                "This session is already receiving events.",
+            ));
+        }
+        let result = self.run_inner(on_message, on_status);
+        self.running.store(false, Ordering::SeqCst);
+        result
+    }
+
+    /// Whether the current run should stop: its cancellation was
+    /// requested (the Go build's per-run context) or the session was
+    /// closed (Go's Close cancels the run's derived context).
+    fn stopped(&self) -> bool {
+        self.run_cancelled.load(Ordering::SeqCst) || self.is_closed()
+    }
+
+    /// Cancel the current run without closing the session: the run
+    /// returns `Ok(())` and the session stays usable for sends. This
+    /// is the analogue of cancelling the context passed to Go's Run.
+    pub fn cancel_run(&self) {
+        self.run_cancelled.store(true, Ordering::SeqCst);
+        if let Some(client) = self.run_client.lock().unwrap().take() {
+            client.close();
+        }
+    }
+
+    fn run_inner(
+        &self,
+        on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
+        on_status: Option<&dyn Fn(&str)>,
+    ) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(failure("CLOSED", "The connection has been closed."));
+        }
+        // A cancellation requested before this run started ends it
+        // immediately and cleanly, like a pre-cancelled Go context.
+        if self.run_cancelled.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let client = Arc::new(Client::new());
+        *self.run_client.lock().unwrap() = Some(client.clone());
+        let status = |s: &str| {
+            if let Some(f) = on_status {
+                f(s);
+            }
+        };
+        let verdict = match self.preflight_with(&client) {
+            Ok(v) => v,
+            Err(e) => {
+                if self.stopped() {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
+        if verdict == "degraded" {
+            status("The node reports degraded bus health.");
+        }
+        let mut failures: u32 = 0;
+        loop {
+            if self.stopped() {
+                return Ok(());
+            }
+            status("Connecting to the message bus…");
+            let mut connected_since: Option<Instant> = None;
+            let outcome = {
+                let mut on_connected = || connected_since = Some(self.now());
+                self.receive(&client, on_message, &status, &mut on_connected)
+            };
+            if self.stopped() {
+                return Ok(());
+            }
+            match outcome {
+                ReceiveOutcome::Cancelled => return Ok(()),
+                ReceiveOutcome::Fatal(e) => return Err(e),
+                ReceiveOutcome::Retryable => {}
+            }
+            if let Some(since) = connected_since {
+                if self.now().duration_since(since) >= Duration::from_secs(60) {
+                    failures = 0;
+                }
+            }
+            if failures >= MAX_RECONNECTS {
+                return Err(Error {
+                    status: 0,
+                    code: "RECONNECT_LIMIT".to_string(),
+                    transient: true,
+                    message: "The bus connection kept failing. Reconnect after checking the node."
+                        .to_string(),
+                });
+            }
+            let mut delay = Duration::from_secs(1u64 << failures.min(31));
+            if delay > Duration::from_secs(30) {
+                delay = Duration::from_secs(30);
+            }
+            failures += 1;
+            status("Connection interrupted. Reconnecting…");
+            if self.wait(self.jitter(delay)).is_err() {
+                if self.stopped() {
+                    return Ok(());
+                }
+                return Err(network_error());
+            }
+        }
+    }
+
+    fn receive(
+        &self,
+        client: &Client,
+        on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
+        status: &dyn Fn(&str),
+        on_connected: &mut dyn FnMut(),
+    ) -> ReceiveOutcome {
+        let mut query: Vec<(&str, &str)> = vec![("types", "message")];
+        if !self.opts.account.is_empty() {
+            query.push(("account", self.opts.account.as_str()));
+        }
+        if !self.opts.thread.is_empty() {
+            query.push(("thread", self.opts.thread.as_str()));
+        }
+        let target = self.target("v1/events", Some(&encode_query(&query)));
+        let cursor = self.state.lock().unwrap().cursor.clone();
+        let mut headers: Vec<(&str, String)> = vec![
+            ("Authorization", format!("Bearer {}", self.opts.token)),
+            ("Accept", "text/event-stream".to_string()),
+        ];
+        if !cursor.is_empty() {
+            headers.push(("Last-Event-ID", cursor));
+        }
+        let mut exchange = match client.execute(&self.base, "GET", &target, &headers, &[]) {
+            Ok(x) => x,
+            Err(e) => {
+                if e.is_cancelled() || self.stopped() {
+                    return ReceiveOutcome::Cancelled;
+                }
+                return ReceiveOutcome::Retryable;
+            }
+        };
+        if exchange.head.status != 200 {
+            let err = http_error(&mut exchange);
+            if err.transient {
+                return ReceiveOutcome::Retryable;
+            }
+            return ReceiveOutcome::Fatal(err);
+        }
+        let content_type = exchange
+            .head
+            .header("content-type")
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if content_type != "text/event-stream" {
+            return ReceiveOutcome::Fatal(failure(
+                "PROTOCOL",
+                "The node did not return a Server-Sent Events stream.",
+            ));
+        }
+        on_connected();
+        status("Connected to the message bus.");
+        let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
+            self.handle_frame(id, data, on_message, status)
+        };
+        match sse::read_sse(&mut exchange.body, &mut dispatch) {
+            RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
+            RecvErr::Cancelled => ReceiveOutcome::Cancelled,
+            RecvErr::Eof | RecvErr::Network => ReceiveOutcome::Retryable,
+        }
+    }
+
+    /// Send a reply to the exact account and conversation the message
+    /// was received from. Retain `idem` for any explicit retry after a
+    /// transient error; use a new key for a new send.
+    pub fn send_reply(&self, msg: &Message, text: &str, idem: &str) -> Result<(), Error> {
+        if msg.namespace != self.namespace
+            || msg.route_account != msg.account
+            || msg.route_conversation != msg.conversation_id
+            || (msg.route != "group" && msg.route != "user")
+            || msg.is_group != (msg.route == "group")
+            || msg.account.is_empty()
+            || msg.conversation_id.is_empty()
+        {
+            return Err(failure(
+                "ADDRESS",
+                "The reply address is unavailable or changed. Receive the message again before replying.",
+            ));
+        }
+        if text.trim().is_empty() || idem.trim().is_empty() || idem.len() > 256 {
+            return Err(failure(
+                "REPLY",
+                "Enter reply text and a non-empty operation key.",
+            ));
+        }
+        if self.is_closed() {
+            return Err(cancelled_error());
+        }
+        self.preflight_with(&self.client)?;
+        let mut body = serde_json::Map::new();
+        body.insert("text".to_string(), Value::String(text.to_string()));
+        body.insert("idem".to_string(), Value::String(idem.to_string()));
+        if msg.route == "group" {
+            body.insert(
+                "group".to_string(),
+                Value::String(msg.conversation_id.clone()),
+            );
+        } else {
+            body.insert("to".to_string(), Value::String(msg.conversation_id.clone()));
+        }
+        let payload = serde_json::to_vec(&Value::Object(body)).unwrap_or_default();
+        let relative = format!("v1/accounts/{}/send", path_escape_segment(&msg.account));
+        for attempt in 0..MAX_SEND_ATTEMPTS {
+            if self.is_closed() {
+                return Err(cancelled_error());
+            }
+            let result = self.request_json(&self.client, "POST", &relative, None, &payload);
+            match result {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    if self.is_closed() {
+                        return Err(cancelled_error());
+                    }
+                    if !e.transient || attempt == MAX_SEND_ATTEMPTS - 1 {
+                        return Err(e);
+                    }
+                    let delay = self.jitter(Duration::from_secs(1u64 << attempt));
+                    if self.wait_send(delay).is_err() {
+                        return Err(cancelled_error());
+                    }
+                }
+            }
+        }
+        Err(network_error())
+    }
+
+    /// Cancel `run` and release HTTP connections. Safe to call
+    /// repeatedly.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel_run();
+        self.client.close();
+    }
+
+    /// Commit dedupe and cursor in one atomic file replacement. A
+    /// crash before replacement replays the event; after replacement
+    /// it is deduplicated.
+    pub(crate) fn acknowledge(&self, cursor: &str, key: &str) -> Result<(), Error> {
+        if cursor.is_empty() && key.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap();
+        let next = state::acknowledged(&st, cursor, key);
+        if next.cursor == st.cursor && key.is_empty() {
+            return Ok(());
+        }
+        state::save_state(&self.state_path, &next)?;
+        *st = next;
+        Ok(())
+    }
+}
+
+enum ReceiveOutcome {
+    Retryable,
+    Cancelled,
+    Fatal(Error),
+}
+
+fn read_envelope(exchange: &mut Exchange, deadline: Instant) -> Result<Value, Error> {
+    if !(200..300).contains(&exchange.head.status) {
+        return Err(http_error(exchange));
+    }
+    let bytes = http::read_full(&mut exchange.body, deadline, MAX_JSON + 1)?;
+    if bytes.len() > MAX_JSON {
+        return Err(failure(
+            "PROTOCOL",
+            "The node response exceeds the supported size.",
+        ));
+    }
+    let env: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(failure(
+                "PROTOCOL",
+                "The node returned an invalid response envelope.",
+            ))
+        }
+    };
+    let ok = env.get("ok").and_then(|v| v.as_bool());
+    let ok = match ok {
+        Some(o) => o,
+        None => {
+            return Err(failure(
+                "PROTOCOL",
+                "The node returned an invalid response envelope.",
+            ))
+        }
+    };
+    if !ok {
+        let code = env
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Err(classified_error(exchange.head.status, code));
+    }
+    match env.get("data") {
+        Some(d) if !d.is_null() => Ok(d.clone()),
+        _ => Err(failure("PROTOCOL", "The node response has no data.")),
+    }
+}
+
+fn http_error(exchange: &mut Exchange) -> Error {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let bytes = http::read_full(&mut exchange.body, deadline, 64 << 10).unwrap_or_default();
+    let code = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|c| c.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    classified_error(exchange.head.status, &code)
+}
+
+fn classified_error(status: u16, code: &str) -> Error {
+    let mut e = Error {
+        status,
+        code: "HTTP".to_string(),
+        transient: false,
+        message: "The node rejected the request. Check configuration and node permissions."
+            .to_string(),
+    };
+    match status {
+        401 => {
+            e.code = "UNAUTHORIZED".to_string();
+            e.message = "Authentication failed. Re-enter the node token.".to_string();
+        }
+        403 => {
+            e.code = "FORBIDDEN".to_string();
+            e.message =
+                "The node denied this operation. Ask the node owner to check permissions and scope."
+                    .to_string();
+        }
+        501 => {
+            e.code = "NOT_SUPPORTED".to_string();
+            e.message = "This node does not support the requested operation.".to_string();
+        }
+        _ => {
+            if (500..=599).contains(&status) {
+                e.transient = true;
+                e.code = "NODE_UNAVAILABLE".to_string();
+                e.message =
+                    "The node is temporarily unavailable. Try again with the same operation key."
+                        .to_string();
+            }
+        }
+    }
+    // Only these fixed public codes may override the generic category.
+    match code {
+        "SEND_BLOCKED" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "The node's sending policy blocked this reply.".to_string();
+        }
+        "NO_SESSION" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "The sending account is not signed in on the node.".to_string();
+        }
+        "SCOPE" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "This conversation is outside the token's allowed scope.".to_string();
+        }
+        "OPERATOR_DISABLED" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "This token's operator has been disabled.".to_string();
+        }
+        "NOT_SUPPORTED" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "This node does not support the requested operation.".to_string();
+        }
+        "ACCOUNT_NOT_FOUND" => {
+            e.code = code.to_string();
+            e.transient = false;
+            e.message = "The sending account no longer exists on the node.".to_string();
+        }
+        _ => {}
+    }
+    e
+}
+
+pub fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|c| (33..=126).contains(&c))
+}
+
+pub fn hash_fields(fields: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for f in fields {
+        h.update((f.len() as u64).to_be_bytes());
+        h.update(f.as_bytes());
+    }
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+pub(crate) struct ParsedUrl {
+    base: http::Base,
+    normalized: String,
+}
+
+/// Port of the Go build's validateURL: HTTPS by default; HTTP only for
+/// loopback, or for private/link-local/Tailscale IP literals when the
+/// user explicitly trusts private HTTP. Credentials, query and
+/// fragment are always rejected.
+pub(crate) fn validate_url(raw: &str, trust: bool) -> Result<ParsedUrl, Error> {
+    let bad = || {
+        failure(
+            "CONFIG",
+            "Use an HTTPS node URL, loopback HTTP, or explicitly trusted private HTTP; omit credentials, query and fragment.",
+        )
+    };
+    if raw.contains('#') || raw.contains('?') {
+        return Err(bad());
+    }
+    let (scheme_raw, rest) = match raw.split_once("://") {
+        Some(p) => p,
+        None => return Err(bad()),
+    };
+    let scheme = scheme_raw.to_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(bad());
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(bad());
+    }
+    // Split host and port (bracketed IPv6 supported).
+    let mut bracketed = false;
+    let (host_raw, port_raw): (&str, &str) = if let Some(stripped) = authority.strip_prefix('[') {
+        bracketed = true;
+        match stripped.find(']') {
+            Some(end) => {
+                let after = &stripped[end + 1..];
+                if after.is_empty() {
+                    (&stripped[..end], "")
+                } else if let Some(p) = after.strip_prefix(':') {
+                    (&stripped[..end], p)
+                } else {
+                    return Err(bad());
+                }
+            }
+            None => return Err(bad()),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, p),
+            None => (authority, ""),
+        }
+    };
+    let host = host_raw.to_lowercase();
+    if host.is_empty()
+        || (!bracketed && host.contains(':'))
+        || host
+            .chars()
+            .any(|c| c == '\\' || c == ' ' || c == '\t' || c == '\r' || c == '\n')
+    {
+        return Err(bad());
+    }
+    let port: u16 = if port_raw.is_empty() {
+        if scheme == "https" {
+            443
+        } else {
+            80
+        }
+    } else {
+        if !port_raw.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        match port_raw.parse::<u32>() {
+            Ok(p) if p <= 65535 => p as u16,
+            _ => return Err(bad()),
+        }
+    };
+    let ip: Option<std::net::IpAddr> = host.parse().ok();
+    let loopback =
+        host == "localhost" || host == "localhost." || ip.map(|i| i.is_loopback()).unwrap_or(false);
+    let private = ip
+        .map(|i| is_private_ip(i) || is_link_local(i) || is_tailscale(i))
+        .unwrap_or(false);
+    if scheme == "http" && !loopback && !(trust && private) {
+        return Err(bad());
+    }
+    if path.contains('\\') {
+        return Err(bad());
+    }
+    let mut norm_path = path.trim_end_matches('/').to_string();
+    norm_path.push('/');
+    let authority_norm = authority.to_lowercase();
+    let normalized = format!("{}://{}{}", scheme, authority_norm, norm_path);
+    Ok(ParsedUrl {
+        base: http::Base {
+            tls: scheme == "https",
+            authority: authority_norm,
+            host,
+            port,
+            path_prefix: norm_path,
+        },
+        normalized,
+    })
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private(),
+        std::net::IpAddr::V6(v6) => {
+            // fc00::/7 unique-local (Go netip IsPrivate for v6).
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_link_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+fn is_tailscale(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 0x40
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Go url.Values.Encode: keys sorted, QueryEscape semantics (space
+/// becomes '+', everything outside [A-Za-z0-9-_.~] is %XX).
+pub fn encode_query(pairs: &[(&str, &str)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = pairs.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::new();
+    for (i, (k, v)) in sorted.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(&query_escape(k));
+        out.push('=');
+        out.push_str(&query_escape(v));
+    }
+    out
+}
+
+fn query_escape(s: &str) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Go url.PathEscape for one segment: '/' and everything outside the
+/// segment set is %XX; sub-delims plus `:@` stay literal.
+pub fn path_escape_segment(s: &str) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        let keep = matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'.' | b'_' | b'~'
+            | b'$' | b'&' | b'+' | b',' | b':' | b';' | b'=' | b'?' | b'@');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Durable state access for tests and diagnostics.
+pub fn load_state_for_test(path: &Path, token: &str) -> Result<DurableState, Error> {
+    state::load_state(path, token)
+}
+
+#[cfg(test)]
+mod tests;
