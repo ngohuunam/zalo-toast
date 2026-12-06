@@ -3,18 +3,18 @@
 //! build's app_windows.go / ui_windows.go behavior and labels.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 mod toast;
 use toast::ToastStack;
 
-use cpui::{App, AppControl, Appearance, Color, Options, Theme, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, Waker, Window};
 
 use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
+use zrust_notify_cpui::settings::{self, Settings};
 
 use crate::tray;
 use crate::winutil;
@@ -37,10 +37,6 @@ pub enum AppMsg {
     RunEnded(u64, Option<Error>),
     /// The popup card set changed.
     PopupChanged,
-    /// Restore a failed window-reply draft into the editor.
-    RestoreReply(String),
-    /// A window reply succeeded: forget its pending idem.
-    ReplySent,
 }
 
 pub struct Bus {
@@ -109,50 +105,11 @@ fn popup_options() -> Options {
         .themes(dark_theme(), dark_theme())
 }
 
-fn display_text(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn reply_label(m: &Message) -> String {
-    if m.is_group {
-        format!(
-            "Trả lời nhóm {} — {}",
-            display_text(&m.conversation_name, 120),
-            display_text(&m.sender, 120)
-        )
-    } else if !m.conversation_name.is_empty() {
-        format!(
-            "Trả lời {} ({})",
-            display_text(&m.sender, 120),
-            display_text(&m.conversation_name, 120)
-        )
-    } else {
-        format!("Trả lời {}", display_text(&m.sender, 120))
-    }
-}
-
 fn state_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("ZrustNotifyCpui").join("state")
-}
-
-static IDEM_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn mint_idem(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = IDEM_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    format!("{}-{}-{}", prefix, nanos, seq)
 }
 
 type ConnSlot = Arc<Mutex<Option<Arc<Session>>>>;
@@ -174,6 +131,9 @@ fn build_manager(bus: &Arc<Bus>, conn: &ConnSlot) -> Arc<Manager> {
             Ok(())
         });
     let mgr = Arc::new(Manager::new(Some(send)));
+    // A background send can finish between frames. Let the UI write its editor
+    // buffer into the manager first so a same-frame draft cannot be dismissed.
+    mgr.set_defer_completion(true);
     let b = bus.clone();
     mgr.set_on_change(Arc::new(move || b.push(AppMsg::PopupChanged)));
     let b = bus.clone();
@@ -198,12 +158,9 @@ pub struct NotifyApp {
     account: String,
     thread: String,
     trust_http: bool,
-    reply_text: String,
-    pending_text: String,
-    pending_idem: String,
+    env_path: Option<PathBuf>,
+    settings_status: String,
     status: String,
-    recent: Vec<String>,
-    last_msg: Option<Message>,
     editors: HashMap<u64, String>,
     popup_open: bool,
     toasts: ToastStack,
@@ -231,7 +188,7 @@ impl NotifyApp {
         *self.conn.lock().unwrap() = None;
         self.popup_mgr.clear();
         if announce {
-            self.status = "Đã ngắt kết nối. Nhập lại token để kết nối.".to_string();
+            self.status = "Đã ngắt kết nối. Bấm Kết nối để kết nối lại.".to_string();
         }
     }
 
@@ -255,7 +212,7 @@ impl NotifyApp {
                 return;
             }
         };
-        self.token.clear();
+        // Keep the masked form available for explicit saving/reconnecting.
         self.epoch += 1;
         let epoch = self.epoch;
         *self.conn.lock().unwrap() = Some(session.clone());
@@ -298,43 +255,54 @@ impl NotifyApp {
         });
     }
 
-    fn send_window_reply(&mut self) {
-        let Some(msg) = self.last_msg.clone() else {
-            self.status = "Chưa có tin nào để trả lời.".to_string();
+    fn form_settings(&self) -> Settings {
+        Settings {
+            node_url: self.node_url.clone(),
+            token: self.token.clone(),
+            account: self.account.clone(),
+            thread: self.thread.clone(),
+            trust_http: self.trust_http,
+        }
+    }
+
+    fn apply_settings(&mut self, settings: Settings) {
+        self.node_url = settings.node_url;
+        self.token = settings.token;
+        self.account = settings.account;
+        self.thread = settings.thread;
+        self.trust_http = settings.trust_http;
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = &self.env_path else {
+            self.settings_status =
+                "Không xác định được đường dẫn .env cạnh executable.".to_string();
             return;
         };
-        let text = self.reply_text.trim().to_string();
-        if text.is_empty() {
-            self.status = "Nhập nội dung trả lời trước khi gửi.".to_string();
-            return;
-        }
-        let session = self.conn.lock().unwrap().clone();
-        let Some(session) = session else {
-            self.status = "Chưa kết nối node — hãy bấm Kết nối trước.".to_string();
+        self.settings_status = match settings::save(path, &self.form_settings()) {
+            Ok(()) => "Đã lưu .env (token dạng văn bản thuần).".to_string(),
+            Err(message) => message.to_string(),
+        };
+    }
+
+    fn load_settings(&mut self) {
+        let Some(path) = self.env_path.clone() else {
+            self.settings_status =
+                "Không xác định được đường dẫn .env cạnh executable.".to_string();
             return;
         };
-        if self.pending_text != text {
-            self.pending_idem = mint_idem("window");
-            self.pending_text = text.clone();
+        self.load_settings_from(&path);
+    }
+
+    fn load_settings_from(&mut self, path: &Path) {
+        match settings::load(path) {
+            Ok(Some(settings)) => {
+                self.apply_settings(settings);
+                self.settings_status = "Đã nạp .env vào form; bấm Kết nối để áp dụng.".to_string();
+            }
+            Ok(None) => self.settings_status = "Chưa có .env; form được giữ nguyên.".to_string(),
+            Err(message) => self.settings_status = message.to_string(),
         }
-        let idem = self.pending_idem.clone();
-        let label = reply_label(&msg);
-        self.reply_text.clear();
-        self.status = "Đang gửi trả lời…".to_string();
-        let bus = self.bus.clone();
-        std::thread::spawn(move || match session.send_reply(&msg, &text, &idem) {
-            Ok(()) => {
-                bus.push(AppMsg::ReplySent);
-                bus.push(AppMsg::StatusLine(format!("Đã gửi trả lời: {}.", label)));
-            }
-            Err(e) => {
-                bus.push(AppMsg::RestoreReply(text));
-                bus.push(AppMsg::StatusLine(format!(
-                    "Gửi lỗi: {} — nội dung đã giữ lại trong ô để thử lại.",
-                    e
-                )));
-            }
-        });
     }
 }
 
@@ -358,16 +326,6 @@ impl App for NotifyApp {
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayQuit => app.quit(),
                 AppMsg::Arrived(m, ack) => {
-                    let line = format!(
-                        "{}: {}",
-                        display_text(&m.sender, 120),
-                        display_text(&m.text, 600)
-                    );
-                    self.recent.push(line);
-                    if self.recent.len() > 12 {
-                        self.recent.remove(0);
-                    }
-                    self.last_msg = Some(m.clone());
                     self.popup_mgr.add(m);
                     let _ = ack.send(Ok(()));
                 }
@@ -392,13 +350,6 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::PopupChanged => {}
-                AppMsg::RestoreReply(text) => {
-                    self.reply_text = text;
-                }
-                AppMsg::ReplySent => {
-                    self.pending_text.clear();
-                    self.pending_idem.clear();
-                }
             }
         }
         // Reconcile the popup window with the card stack.
@@ -448,30 +399,36 @@ impl App for NotifyApp {
 
 impl NotifyApp {
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(paths) = ui.file_dialog_result("load-env") {
+            if let [path] = paths {
+                self.load_settings_from(path);
+            } else {
+                self.settings_status = "Chưa chọn file .env; form được giữ nguyên.".to_string();
+            }
+        }
         let mut connect = false;
         let mut disconnect = false;
         let mut demo = false;
         let mut hide = false;
-        let mut send_reply = false;
-        let target_label = match &self.last_msg {
-            Some(m) => reply_label(m),
-            None => "Trả lời tin gần nhất — nhận tin mới để chọn người nhận.".to_string(),
-        };
+        let mut save = false;
+        let mut load = false;
         let status = self.status.clone();
-        let recent = self.recent.clone();
-        ui.column()
-            .w_fill()
-            .h_fill()
-            .p(16.0)
-            .gap(10.0)
-            .children(|ui| {
+        let settings_status = self.settings_status.clone();
+        let env_label = self
+            .env_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Không xác định được đường dẫn .env.".to_string());
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
                 ui.heading("Zrust Notify CPUI");
                 ui.text("Chat qua popup riêng tự vẽ (CPUI) · Rust native")
                     .muted();
                 ui.separator();
                 ui.text("Địa chỉ node").muted();
                 ui.text_input(&mut self.node_url).max_length(4096);
-                ui.text("Bearer token (chỉ giữ trong RAM)").muted();
+                ui.text("Bearer token (ẩn; chỉ lưu khi bấm Lưu .env)")
+                    .muted();
                 ui.text_input(&mut self.token).password().max_length(4096);
                 ui.text("Account ID — để trống: theo quyền token").muted();
                 ui.text_input(&mut self.account).max_length(512);
@@ -483,12 +440,30 @@ impl NotifyApp {
                     "Cho phép HTTP riêng (LAN / Tailnet, chỉ trên mạng tin cậy)",
                 );
                 ui.row().gap(8.0).children(|ui| {
+                    if ui.button("Lưu .env").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Nạp .env").clicked() {
+                        load = true;
+                    }
+                });
+                ui.text("Nạp: chọn file .env. Lưu/khởi động: .env cạnh executable.")
+                    .muted();
+                ui.text("Token lưu dạng văn bản thuần.").muted();
+                ui.text(env_label).muted();
+                if !settings_status.is_empty() {
+                    ui.text(settings_status).muted();
+                }
+                ui.row().gap(8.0).children(|ui| {
                     if ui.button("Kết nối").primary().clicked() {
                         connect = true;
                     }
                     if ui.button("Ngắt kết nối").clicked() {
                         disconnect = true;
                     }
+                });
+                ui.text(status);
+                ui.row().gap(8.0).children(|ui| {
                     if ui.button("Thử thông báo").clicked() {
                         demo = true;
                     }
@@ -496,34 +471,21 @@ impl NotifyApp {
                         hide = true;
                     }
                 });
-                ui.separator();
-                ui.text(status);
-                ui.text("Tin gần đây (trong RAM)").muted();
-                if recent.is_empty() {
-                    ui.text("Chưa có tin nào trong phiên này.").muted();
-                } else {
-                    for line in &recent {
-                        ui.text(line.clone()).muted();
-                    }
-                }
-                ui.separator();
-                ui.text(target_label).muted();
-                ui.row().gap(8.0).children(|ui| {
-                    if ui
-                        .text_input(&mut self.reply_text)
-                        .placeholder("Nhập trả lời và Enter để gửi")
-                        .max_length(900)
-                        .submitted()
-                    {
-                        send_reply = true;
-                    }
-                    if ui.button("Gửi trả lời").primary().clicked() {
-                        send_reply = true;
-                    }
-                });
                 ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
                     .muted();
             });
+        });
+        if save {
+            self.save_settings();
+        }
+        if load {
+            let mut dialog = FileDialog::open_file().title("Chọn file .env để nạp");
+            // No extension filter: dotfiles such as `.env` must remain selectable.
+            if let Some(dir) = self.env_path.as_deref().and_then(Path::parent) {
+                dialog = dialog.directory(dir);
+            }
+            ui.show_file_dialog("load-env", dialog);
+        }
         if connect {
             self.connect();
         }
@@ -532,9 +494,6 @@ impl NotifyApp {
         }
         if demo {
             self.show_demo();
-        }
-        if send_reply {
-            self.send_window_reply();
         }
         if hide {
             ui.close_window();
@@ -583,7 +542,7 @@ impl NotifyApp {
                 let (_, footer) = ui.row().w_fill().gap(6.0).children_with_response(|ui| {
                     if overflow > 0 {
                         if ui
-                            .button(format!("+{} tin nữa — mở app để xem", overflow))
+                            .button(format!("+{} thẻ ngoài stack — mở app", overflow))
                             .ghost()
                             .clicked()
                         {
@@ -617,6 +576,11 @@ impl NotifyApp {
 
     fn card_ui(&mut self, ui: &mut Ui<'_>, card: &Card, progress: f32, exiting: bool) {
         let mgr = self.popup_mgr.clone();
+        // Both modes cap history, leaving the header/composer and next toast
+        // outside its scroll. Use the desktop, never the resized popup height.
+        let history_max_height = winutil::work_area().map_or(240.0, |(_, top, _, bottom)| {
+            240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
+        });
         let editor = self
             .editors
             .entry(card.id)
@@ -627,73 +591,174 @@ impl NotifyApp {
             card.message.sender.clone()
         };
         let time = winutil::local_hhmm(card.message.timestamp);
-        let body = if card.message.is_group && !card.message.sender.is_empty() {
-            format!("{}: {}", card.message.sender, card.message.text)
-        } else {
-            card.message.text.clone()
-        };
         let mut dismiss = false;
         let mut send = false;
-        let mut focus_editor = false;
+        let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
+        let expanded = toast.is_some_and(|t| t.expanded);
+        let focus_editor = toast.is_some_and(|t| t.focus_editor);
+        let compact_height = toast.map_or(0.0, |t| t.compact_history_height);
+        let history_height = if !expanded && compact_height > 0.0 {
+            compact_height.min(history_max_height)
+        } else {
+            history_max_height
+        };
+        let mut newest_height = 0.0;
+        let mut previews_measured = true;
+        let mut expand = false;
+        let mut collapse = false;
         let mut editor_resp = None;
         ui.key(card.id, |ui| {
-            ui.card()
+            let (_, response) = ui
+                .card()
                 .w_fill()
                 .p(10.0)
                 .gap(6.0)
                 .opacity(progress)
                 .offset(12.0 * (1.0 - progress), 0.0)
                 .disabled(exiting)
-                .children(|ui| {
-                    let (_, head_resp) =
-                        ui.column().w_fill().gap(2.0).children_with_response(|ui| {
-                            ui.row().w_fill().gap(6.0).children(|ui| {
-                                ui.text(title);
-                                ui.spacer();
-                                if !time.is_empty() {
-                                    ui.text(time).muted();
-                                }
-                                if ui.button("✕").ghost().clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                            ui.text(body).muted();
-                        });
-                    let resp = ui
-                        .text_input(editor)
-                        .placeholder("Trả lời…")
-                        .max_length(900)
-                        .response();
-                    if resp.submitted() {
-                        send = true;
-                    }
-                    editor_resp = Some(resp);
-                    if head_resp.clicked() {
-                        focus_editor = true;
-                    }
-                    ui.row().gap(6.0).children(|ui| {
-                        if ui.button("Gửi").primary().clicked() {
-                            send = true;
+                .children_with_response(|ui| {
+                    ui.row().w_fill().gap(6.0).children(|ui| {
+                        ui.text(title).truncate();
+                        ui.spacer();
+                        if card.message_count > 1 {
+                            ui.text(format!("{} tin", card.message_count)).muted();
                         }
-                        match card.status {
-                            CardStatus::Sending => {
-                                ui.text("Đang gửi…").muted();
-                            }
-                            CardStatus::Failed => {
-                                ui.text(format!(
-                                    "Gửi lỗi: {} — sửa hoặc gửi lại, bản nháp vẫn giữ.",
-                                    card.err
-                                ))
-                                .muted();
-                            }
-                            CardStatus::Idle => {}
+                        if !time.is_empty() {
+                            ui.text(time).muted();
+                        }
+                        if ui.button("✕").ghost().clicked() {
+                            dismiss = true;
                         }
                     });
+                    ui.key("history", |ui| {
+                        let newest_start = card.messages.len().saturating_sub(5);
+                        let extent = ui
+                            .scroll()
+                            .w_fill()
+                            .max_h(history_height)
+                            .stick_to_end()
+                            .children(|ui| {
+                                let (_, content) =
+                                    ui.column().w_fill().gap(6.0).children_with_response(|ui| {
+                                        for (index, message) in card.messages.iter().enumerate() {
+                                            ui.key(index, |ui| {
+                                                let body = if message.is_group
+                                                    && !message.sender.is_empty()
+                                                {
+                                                    format!("{}: {}", message.sender, message.text)
+                                                } else {
+                                                    message.text.clone()
+                                                };
+                                                // Plain text has no retained response rect in
+                                                // CPUI; measure its keyed container instead.
+                                                let (_, response) = ui
+                                                    .column()
+                                                    .w_fill()
+                                                    .children_with_response(|ui| {
+                                                        if expanded {
+                                                            ui.text(body).muted().w_fill();
+                                                        } else {
+                                                            let preview = toast::compact_body(
+                                                                &body,
+                                                                ui.available_width(),
+                                                                ui.font_system(),
+                                                                cpui::Font::ui(
+                                                                    ui.theme().font_size,
+                                                                ),
+                                                            );
+                                                            ui.text(preview)
+                                                                .muted()
+                                                                .w_fill()
+                                                                .line_clamp(3);
+                                                        }
+                                                    });
+                                                expand |= response.clicked();
+                                                if !expanded && index >= newest_start {
+                                                    let height = response.rect().h;
+                                                    previews_measured &= height > 0.0;
+                                                    newest_height += height
+                                                        + if index > newest_start {
+                                                            6.0
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                }
+                                            });
+                                        }
+                                    });
+                                expand |= content.clicked();
+                                content.rect().h
+                            });
+                        // Keep an idle cue: CPUI's native scrollbar appears on
+                        // hover/scroll, while every earlier entry stays reachable.
+                        if !expanded && newest_start > 0 {
+                            ui.text(format!("+{newest_start} tin cũ hơn — cuộn lên"))
+                                .muted();
+                        } else if extent > history_height + 0.5 {
+                            ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
+                        }
+                    });
+                    // Stable explicit keys keep the composer focused even when
+                    // counts, timestamps or the latest sender change above it.
+                    if expanded {
+                        ui.key("reply", |ui| {
+                            let resp = ui
+                                .text_input(editor)
+                                .placeholder("Trả lời…")
+                                .max_length(900)
+                                .response();
+                            if resp.submitted() {
+                                send = true;
+                            }
+                            editor_resp = Some(resp);
+                            ui.row().gap(6.0).children(|ui| {
+                                if ui
+                                    .button("Gửi")
+                                    .primary()
+                                    .disabled(card.status == CardStatus::Sending)
+                                    .clicked()
+                                {
+                                    send = true;
+                                }
+                                if ui.button("Thu gọn").ghost().clicked() {
+                                    collapse = true;
+                                }
+                            });
+                            if !card.err.is_empty() {
+                                ui.text(format!("Gửi lỗi: {} — bản nháp vẫn giữ.", card.err))
+                                    .muted();
+                            } else if card.status == CardStatus::Sending {
+                                ui.text("Đang gửi…").muted();
+                            }
+                        });
+                    }
                 });
+            // CPUI routes child controls to themselves, not this card response.
+            if response.clicked() {
+                expand = true;
+            }
         });
-        if focus_editor {
+        if focus_editor && !exiting {
             if let Some(resp) = &editor_resp {
                 ui.focus(resp);
+            }
+        }
+        if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
+            if !expanded && previews_measured && (newest_height - compact_height).abs() > 0.5 {
+                toast.compact_history_height = newest_height;
+                ui.request_repaint();
+            }
+            toast.focus_editor = false;
+            if !exiting && !dismiss {
+                if collapse {
+                    toast.expanded = false;
+                } else if expand {
+                    toast.expanded = true;
+                    toast.focus_editor = true;
+                }
+                if collapse || expand {
+                    ui.request_repaint();
+                }
             }
         }
         // Keep the manager's draft in sync with the editor, as the
@@ -701,6 +766,11 @@ impl NotifyApp {
         let current = self.editors.get(&card.id).cloned().unwrap_or_default();
         if !exiting && current != card.draft {
             mgr.set_draft(card.id, &current);
+        }
+        if !exiting {
+            // Evaluate a completed send only after the editor's buffer above
+            // reached the manager; a draft typed in this same frame survives.
+            mgr.resolve_completion(card.id);
         }
         if dismiss {
             mgr.dismiss(card.id);
@@ -767,7 +837,10 @@ pub fn run() {
         );
     }
 
-    let app = NotifyApp {
+    let env_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| settings::path_for_executable(&exe));
+    let mut app = NotifyApp {
         bus,
         popup_mgr,
         conn,
@@ -778,12 +851,9 @@ pub fn run() {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reply_text: String::new(),
-        pending_text: String::new(),
-        pending_idem: String::new(),
+        env_path,
+        settings_status: String::new(),
         status,
-        recent: Vec::new(),
-        last_msg: None,
         editors: HashMap::new(),
         popup_open: false,
         toasts: ToastStack::default(),
@@ -795,6 +865,7 @@ pub fn run() {
         demo_on_start: demo,
         tray_mode,
     };
+    app.load_settings();
     let _ = cpui::run_in_background(main_options(), app);
     // The tray thread blocks on its own message pump; end the
     // process outright once the CPUI loop is done.

@@ -85,6 +85,19 @@ impl Message {
         }
     }
 
+    /// Conversation identity includes the receiving session, never the sender's label.
+    pub(crate) fn same_conversation(&self, other: &Self) -> bool {
+        !self.account.is_empty()
+            && !self.conversation_id.is_empty()
+            && self.account == other.account
+            && self.conversation_id == other.conversation_id
+            && self.is_group == other.is_group
+            && self.namespace == other.namespace
+            && self.route == other.route
+            && self.route_account == other.route_account
+            && self.route_conversation == other.route_conversation
+    }
+
     /// A message with no reply provenance (display and tests only).
     /// `Session::send_reply` rejects it with an ADDRESS error, like a
     /// hand-reconstructed Go Message value.

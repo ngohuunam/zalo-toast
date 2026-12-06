@@ -1,5 +1,282 @@
 //! Ported scenarios from the Go build's Popups/popups_test.go.
 
+fn conversation_message(account: &str, conversation: &str, group: bool, sender: &str) -> Message {
+    Message::display_only(
+        account,
+        conversation,
+        "Same label",
+        sender,
+        "latest",
+        "new",
+        group,
+        1,
+    )
+}
+
+#[test]
+fn conversation_updates_keep_id_draft_and_send_state_without_overflow() {
+    let m = Manager::new(None);
+    let id = m.add(test_message("a"));
+    m.set_draft(id, "nháp");
+    let (_, _, idem) = m.begin_send(id).unwrap();
+    m.send_failed(id, &failure("TEST", "retry"));
+    for i in 0..MAX_CARDS - 1 {
+        m.add(test_message(&i.to_string()));
+    }
+    let mut latest = test_message("a");
+    latest.text = "newest body".to_string();
+    latest.message_id = "new-id".to_string();
+    assert_eq!(m.add(latest.clone()), id);
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), MAX_CARDS);
+    assert_eq!(m.overflow(), 0);
+    assert_eq!(cards[0].id, id);
+    assert_eq!(cards[0].message, latest);
+    assert_eq!(cards[0].messages.as_slice(), [test_message("a"), latest]);
+    assert_eq!(cards[0].message_count, 2);
+    assert_eq!(cards[0].draft, "nháp");
+    assert_eq!(cards[0].status, Status::Failed);
+    assert_eq!(cards[0].idem, idem);
+    assert_eq!(cards[0].err, "retry");
+    m.dismiss(id);
+    assert_ne!(m.add(test_message("a")), id);
+}
+
+#[test]
+fn groups_coalesce_different_senders_but_accounts_conversations_and_types_are_isolated() {
+    let m = Manager::new(None);
+    let group = m.add(conversation_message("a", "room", true, "Alice"));
+    assert_eq!(m.add(conversation_message("a", "room", true, "Bob")), group);
+    assert_ne!(
+        m.add(conversation_message("a", "room", false, "Alice")),
+        group
+    );
+    assert_ne!(
+        m.add(conversation_message("b", "room", true, "Alice")),
+        group
+    );
+    assert_ne!(
+        m.add(conversation_message("a", "other", true, "Alice")),
+        group
+    );
+    assert_eq!(m.snapshot().len(), 4);
+    assert_eq!(m.snapshot()[0].message.sender, "Bob");
+    assert_eq!(
+        m.snapshot()[0]
+            .messages
+            .iter()
+            .map(|msg| msg.sender.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alice", "Bob"]
+    );
+    for card in m.snapshot().iter().skip(1) {
+        assert_eq!(
+            card.messages.len(),
+            1,
+            "isolated card cannot inherit group history"
+        );
+    }
+}
+
+#[test]
+fn cards_from_different_session_provenance_never_coalesce() {
+    let m = Manager::new(None);
+    let incoming = |namespace: &str| {
+        Message::incoming(
+            "acct".into(),
+            "room".into(),
+            "Group".into(),
+            true,
+            "Alice".into(),
+            "body".into(),
+            "id".into(),
+            0,
+            "group".into(),
+            "acct".into(),
+            "room".into(),
+            namespace.into(),
+        )
+    };
+    let id = m.add(incoming("session-a"));
+    assert_eq!(m.add(incoming("session-a")), id);
+    assert_ne!(m.add(incoming("session-b")), id);
+    assert_ne!(
+        m.add(conversation_message("acct", "room", true, "Alice")),
+        id
+    );
+}
+
+#[test]
+fn missing_identity_and_demo_cards_are_not_coalesced() {
+    let m = Manager::new(None);
+    assert_ne!(m.show_demo(), m.show_demo());
+    for (account, conversation) in [("", "room"), ("a", "")] {
+        assert_ne!(
+            m.add(conversation_message(account, conversation, false, "Alice")),
+            m.add(conversation_message(account, conversation, false, "Alice"))
+        );
+    }
+}
+
+#[test]
+fn send_completion_keeps_new_arrival_and_edited_draft_then_uses_fresh_idem() {
+    let m = Manager::new(None);
+    let id = m.add(test_message("a"));
+    m.set_draft(id, "first reply");
+    let (_, _, old_idem) = m.begin_send(id).unwrap();
+    assert_eq!(m.add(test_message("a")), id);
+    assert_eq!(m.snapshot()[0].status, Status::Sending);
+    assert!(m.begin_send(id).is_none());
+    m.set_draft(id, "next draft");
+    m.send_succeeded(id);
+    assert_eq!(m.snapshot()[0].status, Status::Idle);
+    assert_eq!(m.snapshot()[0].draft, "next draft");
+    assert_eq!(m.snapshot()[0].message_count, 2);
+    let (_, _, new_idem) = m.begin_send(id).unwrap();
+    assert_ne!(old_idem, new_idem);
+    m.set_draft(id, "edited while sending");
+    m.send_succeeded(id);
+    assert_eq!(m.snapshot()[0].draft, "edited while sending");
+}
+
+#[test]
+fn asynchronous_send_cannot_remove_a_message_arriving_in_flight() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let finish_rx = Mutex::new(finish_rx);
+    let send: SendFunc = Arc::new(move |msg, _, _| {
+        started_tx.send(msg).unwrap();
+        finish_rx.lock().unwrap().recv().unwrap();
+        Ok(())
+    });
+    let m = Arc::new(Manager::new(Some(send)));
+    let id = m.add(test_message("a"));
+    m.set_draft(id, "reply");
+    m.send(id);
+    let original = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(original.message_id, "a");
+    let mut latest = test_message("a");
+    latest.message_id = "later".to_string();
+    assert_eq!(m.add(latest), id);
+    finish_tx.send(()).unwrap();
+    wait_until(
+        || {
+            m.snapshot()
+                .first()
+                .is_some_and(|c| c.status == Status::Idle)
+        },
+        "new card retained",
+    );
+    let retained = m.snapshot();
+    assert_eq!(retained[0].message.message_id, "later");
+    assert_eq!(
+        retained[0]
+            .messages
+            .iter()
+            .map(|msg| msg.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "later"]
+    );
+    assert_eq!(retained[0].draft, "reply");
+}
+
+#[test]
+fn active_history_keeps_every_arrival_in_receive_order_without_a_message_cap() {
+    let m = Manager::new(None);
+    let mut expected = Vec::new();
+    let mut id = 0;
+    for index in 0..512 {
+        let mut msg = test_message("room");
+        msg.message_id = index.to_string();
+        msg.text = format!("tin {index}\nfull body");
+        msg.timestamp = 512 - index; // arrival order, not server timestamp order
+        expected.push(msg.clone());
+        let added = m.add(msg);
+        if index == 0 {
+            id = added;
+        }
+        assert_eq!(added, id);
+    }
+    let mut snapshot = m.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].messages.as_slice(), expected.as_slice());
+    assert!(
+        Arc::ptr_eq(&snapshot[0].messages, &m.snapshot()[0].messages),
+        "frame snapshots must share retained history, not deep-clone it"
+    );
+    assert_eq!(snapshot[0].message, *expected.last().unwrap());
+    assert_eq!(snapshot[0].message_count, 512);
+    assert_eq!(m.overflow(), 0);
+    Arc::make_mut(&mut snapshot[0].messages).clear();
+    assert_eq!(
+        m.snapshot()[0].messages.len(),
+        512,
+        "snapshots cannot mutate owned history"
+    );
+    m.dismiss(id);
+    let fresh = m.add(test_message("room"));
+    assert_ne!(fresh, id);
+    assert_eq!(m.snapshot()[0].messages.as_slice(), [test_message("room")]);
+}
+
+#[test]
+fn history_isolates_each_private_reply_route_component() {
+    let m = Manager::new(None);
+    let incoming = |route: &str, account: &str, conversation: &str| {
+        Message::incoming(
+            "acct".into(),
+            "room".into(),
+            "Group".into(),
+            true,
+            "Alice".into(),
+            "body".into(),
+            "id".into(),
+            0,
+            route.into(),
+            account.into(),
+            conversation.into(),
+            "session".into(),
+        )
+    };
+    let first = incoming("group", "acct", "room");
+    let id = m.add(first.clone());
+    for msg in [
+        incoming("user", "acct", "room"),
+        incoming("group", "other", "room"),
+        incoming("group", "acct", "other"),
+    ] {
+        assert_ne!(m.add(msg), id);
+    }
+    assert_eq!(m.add(first), id);
+    let cards = m.snapshot();
+    assert_eq!(cards[0].messages.len(), 2);
+    assert!(cards[1..].iter().all(|c| c.messages.len() == 1));
+}
+
+#[test]
+fn send_failure_and_retry_keep_history_and_use_latest_provenance() {
+    let m = Manager::new(None);
+    let first = test_message("a");
+    let id = m.add(first.clone());
+    m.set_draft(id, "reply");
+    let (sent, _, idem) = m.begin_send(id).unwrap();
+    let mut second = first.clone();
+    second.text = "tin 2".into();
+    second.message_id = "2".into();
+    m.add(second.clone());
+    assert_eq!(sent, first);
+    m.send_failed(id, &failure("NETWORK", "retry"));
+    assert_eq!(
+        m.snapshot()[0].messages.as_slice(),
+        [first.clone(), second.clone()]
+    );
+    let (retry, _, retry_idem) = m.begin_send(id).unwrap();
+    assert_eq!(retry, second);
+    assert_eq!(retry_idem, idem);
+    m.send_succeeded(id);
+    assert!(m.snapshot().is_empty());
+}
+
 use super::*;
 use crate::engine::failure;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +285,7 @@ use std::time::Duration;
 fn test_message(id: &str) -> Message {
     Message::display_only(
         "acct",
-        "conv",
+        &format!("conv-{id}"),
         "Conv",
         "Sender",
         &format!("hello {}", id),

@@ -1,3 +1,8 @@
 /target
 /dist
 /artifacts
+
+# Local credentials and atomic-save temporary files, at any directory level.
+.env
+.env.*
+!.env.example

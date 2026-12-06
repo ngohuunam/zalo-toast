@@ -25,12 +25,9 @@ fn popup() -> Popup {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reply_text: String::new(),
-        pending_text: String::new(),
-        pending_idem: String::new(),
+        env_path: None,
+        settings_status: String::new(),
         status: String::new(),
-        recent: Vec::new(),
-        last_msg: None,
         editors: HashMap::new(),
         popup_open: true,
         toasts: ToastStack::default(),
@@ -53,7 +50,13 @@ fn static_context() -> Context {
 /// Let last-frame measurements and native size requests settle, as the real
 /// window runner does. Keep the same Context so widget IDs/layout survive.
 fn settle(app: &mut Popup, context: &mut Context) -> Offscreen {
-    let mut size = (380.0, 240.0);
+    // A click may already have emitted the resize request. Keep that native
+    // window size when settling the next frames rather than reverting to 240.
+    let mut size = if app.0.popup_size.0 > 0.0 {
+        app.0.popup_size
+    } else {
+        (380.0, 240.0)
+    };
     let mut target = Offscreen::new_transparent(size.0, size.1, 1.0).unwrap();
     for _ in 0..8 {
         let output = context.frame(&mut target, app);
@@ -117,24 +120,30 @@ fn two_demo_popups_paint_content_in_both_halves() {
     assert!(upper > 200, "first card is blank: {upper} bright pixels");
     assert!(lower > 200, "second card is blank: {lower} bright pixels");
     let tree = context.accessibility();
-    for label in ["Gửi", "✕"] {
-        let controls: Vec<_> = tree
-            .nodes
+    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    let demo = "Type a reply to test the popup input. This demo never sends a network request.";
+    assert_eq!(
+        tree.nodes
             .iter()
-            .filter(|(_, n)| n.label() == Some(label))
-            .collect();
-        assert_eq!(
-            controls.len(),
-            2,
-            "both cards need a visible {label} button"
+            .filter(|(_, n)| n.value() == Some(demo))
+            .count(),
+        2,
+        "compact cards still show every full message"
+    );
+    let controls: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.label() == Some("✕"))
+        .collect();
+    assert_eq!(controls.len(), 2, "both cards need a visible close button");
+    for (_, control) in controls {
+        let bounds = control.bounds().unwrap();
+        assert!(
+            bounds.y0 >= 6.0 && bounds.y1 <= f64::from(app.0.popup_size.1 - 6.0),
+            "close is clipped: {bounds:?}"
         );
-        for (_, control) in controls {
-            let bounds = control.bounds().unwrap();
-            assert!(
-                bounds.y0 >= 6.0 && bounds.y1 <= f64::from(app.0.popup_size.1 - 6.0),
-                "{label} is clipped: {bounds:?}"
-            );
-        }
     }
     println!(
         "two demos: {:?}, bright pixels upper={upper} lower={lower}",
@@ -156,7 +165,7 @@ fn overflow_footer_remains_visible_with_a_scrollable_stack() {
     assert_eq!(app.0.popup_mgr.snapshot().len(), 5);
     assert_eq!(app.0.popup_mgr.overflow(), 1);
     let tree = context.accessibility();
-    for label in ["+1 tin nữa — mở app để xem", "Tắt hết"] {
+    for label in ["+1 thẻ ngoài stack — mở app", "Tắt hết"] {
         let footer = tree
             .nodes
             .iter()
@@ -224,9 +233,22 @@ fn measured_height_accounts_for_explicit_newlines_not_character_estimates() {
     let mut context = static_context();
     settle(&mut multiline, &mut context);
     assert!(
-        multiline.0.popup_size.1 > short_height + 80.0,
-        "actual multiline height must grow: short={short_height}, multiline={:?}",
-        multiline.0.popup_size
+        !multiline.0.toasts.items[0].expanded,
+        "compact must remain collapsed"
+    );
+    let multiline_height = multiline.0.popup_size.1;
+    assert!(
+        multiline_height > short_height + 20.0 && multiline_height < short_height + 60.0,
+        "only three measured lines should grow: short={short_height}, multiline={multiline_height}"
+    );
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.value() == Some("a\nb\nc...")));
+    assert_eq!(
+        multiline.0.popup_mgr.snapshot()[0].message.text,
+        "a\nb\nc\nd\ne\nf\ng\nh"
     );
 }
 
@@ -323,4 +345,997 @@ fn ui_keeps_last_card_window_open_during_exit_and_closes_afterwards() {
     );
     app.0.toasts.items[0].exit.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(1);
     assert!(context.frame(&mut target, &mut app).close_window);
+}
+
+fn click_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, label: &str) {
+    let tree = context.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+        .unwrap_or_else(|| panic!("missing {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    context.input.pointer = Some((
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    ));
+    context.input.pressed = true;
+    let pressed = context.frame(target, app);
+    assert!(
+        pressed.open_windows.is_empty(),
+        "card controls cannot open another window"
+    );
+    context.input.released = true;
+    let released = context.frame(target, app);
+    assert!(
+        released.open_windows.is_empty(),
+        "card controls cannot open another window"
+    );
+}
+
+#[test]
+fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animation() {
+    let mut app = popup();
+    let mut msg =
+        Message::display_only("acct", "room", "Group", "Alice", "first body", "1", true, 0);
+    let id = app.0.popup_mgr.add(msg.clone());
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let compact_height = app.0.popup_size.1;
+    assert!(!app.0.toasts.items[0].expanded);
+    let compact = context.accessibility();
+    assert!(compact
+        .nodes
+        .iter()
+        .any(|(_, n)| n.value() == Some("Alice: first body")));
+    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+        assert!(!compact.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    click_label(&mut app, &mut context, &mut target, "Alice: first body");
+    target = settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(app.0.popup_size.1 > compact_height);
+    let focus = context.accessibility().focus;
+    context.input.text.push_str("nháp tiếng Việt");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp tiếng Việt");
+    let entered = app.0.toasts.items[0].entered;
+    msg.sender = "Bob".to_string();
+    msg.text = "newest body".to_string();
+    msg.message_id = "2".to_string();
+    msg.timestamp = 1_700_000_000;
+    assert_eq!(app.0.popup_mgr.add(msg), id);
+    target = settle(&mut app, &mut context);
+    assert_eq!(app.0.toasts.items.len(), 1);
+    assert_eq!(app.0.toasts.items[0].entered, entered);
+    assert_eq!(context.accessibility().focus, focus);
+    assert_eq!(app.0.editors[&id], "nháp tiếng Việt");
+    let tree = context.accessibility();
+    let first = tree
+        .nodes
+        .iter()
+        .position(|(_, n)| n.value() == Some("Alice: first body"))
+        .unwrap();
+    let second = tree
+        .nodes
+        .iter()
+        .position(|(_, n)| n.value() == Some("Bob: newest body"))
+        .unwrap();
+    assert!(
+        first < second,
+        "expanded history must render both senders in receive order"
+    );
+    assert!(tree.nodes[first].1.bounds().unwrap().y1 <= tree.nodes[second].1.bounds().unwrap().y0);
+    context.input.text.push('!');
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp tiếng Việt!");
+    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.toasts.items[0].expanded);
+    assert_eq!(app.0.editors[&id], "nháp tiếng Việt!");
+    let compact = context.accessibility();
+    for text in ["Alice: first body", "Bob: newest body"] {
+        assert!(
+            compact.nodes.iter().any(|(_, n)| n.value() == Some(text)),
+            "collapsed grouped card lost {text}"
+        );
+    }
+    assert!(!compact.nodes.iter().any(|(_, n)| n.label() == Some("Gửi")));
+    click_label(&mut app, &mut context, &mut target, "Bob: newest body");
+    settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    assert_eq!(app.0.editors[&id], "nháp tiếng Việt!");
+    let expanded = context.accessibility();
+    assert!(expanded
+        .nodes
+        .iter()
+        .any(|(_, n)| n.value() == Some("Alice: first body")));
+}
+
+#[test]
+fn compact_single_long_message_clamps_and_close_does_not_expand() {
+    let mut app = popup();
+    let long = "line\n".repeat(100);
+    app.0.popup_mgr.add(message(&long));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let tree = context.accessibility();
+    let body = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some("line\nline\nline..."))
+        .expect("compact single message needs a three-line preview and literal dots");
+    let bounds = body.1.bounds().unwrap();
+    assert!(
+        bounds.y1 - bounds.y0 < 70.0,
+        "preview is too tall: {bounds:?}"
+    );
+    assert!(app.0.popup_size.1 < 200.0);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
+    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    click_label(&mut app, &mut context, &mut target, "✕");
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+    assert!(app.0.toasts.items.iter().all(|t| !t.expanded));
+}
+
+#[test]
+fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.show_demo();
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    click_label(
+        &mut app,
+        &mut context,
+        &mut target,
+        "Type a reply to test the popup input. This demo never sends a network request.",
+    );
+    target = settle(&mut app, &mut context);
+    context.input.text.push_str("demo reply");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "demo reply");
+    click_label(&mut app, &mut context, &mut target, "Gửi");
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+    assert!(
+        !app.0.editors.contains_key(&id),
+        "successful dismissal cleans the editor"
+    );
+}
+
+#[test]
+fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.add(message("reply here"));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    click_label(&mut app, &mut context, &mut target, "reply here");
+    target = settle(&mut app, &mut context);
+    context.input.text.push_str("draft");
+    context.frame(&mut target, &mut app);
+    context.input.keys.push(cpui::Key::Enter);
+    context.frame(&mut target, &mut app);
+    // The real app's send callback completes on a background thread.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.0.popup_mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.0.popup_mgr.snapshot()[0].status, CardStatus::Failed);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft");
+    assert!(app.0.toasts.items[0].expanded);
+    assert_eq!(app.0.editors[&id], "draft");
+    target = settle(&mut app, &mut context);
+    click_label(&mut app, &mut context, &mut target, "✕");
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+}
+
+#[test]
+fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let send: zrust_notify_cpui::cards::SendFunc = Arc::new(move |_msg, _text, _idem| {
+        started_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+        Ok(())
+    });
+    let mgr = Arc::new(Manager::new(Some(send)));
+    mgr.set_defer_completion(true);
+    let mut app = popup();
+    app.0.popup_mgr = mgr.clone();
+    let id = mgr.add(Message::display_only(
+        "acct",
+        "conv",
+        "Conv",
+        "Alice",
+        "reply here",
+        "1",
+        false,
+        0,
+    ));
+    mgr.set_draft(id, "original draft");
+    app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+    app.0.toasts.items[0].expanded = true;
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert_eq!(app.0.editors[&id], "original draft");
+    click_label(&mut app, &mut context, &mut target, "Gửi");
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("send callback did not start");
+    // The editor holds this text while the manager still has the sent draft.
+    app.0
+        .editors
+        .insert(id, "typed in the same frame".to_string());
+    assert_eq!(mgr.snapshot()[0].draft, "original draft");
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !mgr.completion_pending(id) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(mgr.completion_pending(id), "success was not deferred");
+    assert_eq!(mgr.snapshot()[0].draft, "original draft");
+    settle(&mut app, &mut context);
+    let cards = mgr.snapshot();
+    assert_eq!(cards.len(), 1, "the UI-held draft must keep the card");
+    assert_eq!(cards[0].draft, "typed in the same frame");
+    assert_eq!(cards[0].status, CardStatus::Idle);
+    assert_eq!(app.0.editors[&id], "typed in the same frame");
+}
+
+#[test]
+fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
+    let mut app = popup();
+    let first = "tin 1\nfirst full line\nfirst final line";
+    let second = "tin 2\nsecond full line\nsecond final line";
+    for (index, text) in [first, second].iter().enumerate() {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            "room",
+            "Chat",
+            "Alice",
+            text,
+            &index.to_string(),
+            false,
+            0,
+        ));
+    }
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let compact_height = app.0.popup_size.1;
+    let tree = context.accessibility();
+    assert_eq!(app.0.toasts.items.len(), 1);
+    assert!(!app.0.toasts.items[0].expanded);
+    let first_index = tree
+        .nodes
+        .iter()
+        .position(|(_, n)| n.value() == Some(first))
+        .expect("compact must show tin 1");
+    let second_index = tree
+        .nodes
+        .iter()
+        .position(|(_, n)| n.value() == Some(second))
+        .expect("compact must show tin 2");
+    let first_bounds = tree.nodes[first_index].1.bounds().unwrap();
+    let second_bounds = tree.nodes[second_index].1.bounds().unwrap();
+    assert!(first_index < second_index && first_bounds.y1 <= second_bounds.y0);
+    assert!(
+        first_bounds.y1 - first_bounds.y0 > 40.0 && second_bounds.y1 - second_bounds.y0 > 40.0,
+        "compact messages must not be line-clamped: {first_bounds:?} {second_bounds:?}"
+    );
+    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "compact card exposed {label}"
+        );
+    }
+    assert!(!tree
+        .nodes
+        .iter()
+        .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+    click_label(&mut app, &mut context, &mut target, first);
+    target = settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(app.0.popup_size.1 > compact_height + 40.0);
+    let tree = context.accessibility();
+    for text in [first, second] {
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.value() == Some(text)),
+            "expanded card lost {text}"
+        );
+    }
+    for label in ["Gửi", "Thu gọn"] {
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "expanded card lacks {label}"
+        );
+    }
+    context.input.text.push_str("nháp giữ lại");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp giữ lại");
+    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.toasts.items[0].expanded);
+    assert_eq!(
+        app.0.editors[&app.0.popup_mgr.snapshot()[0].id],
+        "nháp giữ lại"
+    );
+    let tree = context.accessibility();
+    for text in [first, second] {
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.value() == Some(text)),
+            "collapsed card lost {text}"
+        );
+    }
+    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.len(), 2);
+    click_label(&mut app, &mut context, &mut target, second);
+    settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.value() == Some(first)));
+    assert_eq!(
+        app.0.editors[&app.0.popup_mgr.snapshot()[0].id],
+        "nháp giữ lại"
+    );
+}
+
+#[test]
+fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries() {
+    let mut app = popup();
+    let long_first = format!(
+        "tin 00\n{}end of first message",
+        "full earlier line\n".repeat(80)
+    );
+    for index in 0..40 {
+        let text = if index == 0 {
+            long_first.clone()
+        } else {
+            format!("tin {index:02}")
+        };
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            "room",
+            "Chat",
+            "Alice",
+            &text,
+            &index.to_string(),
+            false,
+            0,
+        ));
+    }
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(380.0, 360.0, 1.0).unwrap();
+    for _ in 0..8 {
+        context.frame(&mut target, &mut app);
+    }
+    assert!(!app.0.toasts.items[0].expanded);
+    let visible = |context: &Context, text: &str| {
+        context.accessibility().nodes.iter().any(|(_, node)| {
+            node.value() == Some(text)
+                && node.bounds().is_some_and(|b| b.y0 >= 6.0 && b.y1 <= 340.0)
+        })
+    };
+    assert!(
+        visible(&context, "tin 39"),
+        "compact latest history must be at scroll end"
+    );
+    let tree = context.accessibility();
+    assert!(!tree
+        .nodes
+        .iter()
+        .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Gửi")));
+    context.input.pointer = Some((100.0, 100.0));
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let first = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some("tin 00\nfull earlier line\nfull earlier line..."))
+        .expect("the earlier entry must keep its compact preview in the rendered tree");
+    let bounds = first.1.bounds().unwrap();
+    assert!(
+        bounds.y0 >= 6.0 && bounds.y0 < 300.0,
+        "earliest compact history must be reachable by scrolling up: {bounds:?}"
+    );
+    assert!(
+        bounds.y1 - bounds.y0 < 70.0,
+        "compact earlier text must fit three rendered lines: {bounds:?}"
+    );
+    context.input.scroll = 100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    assert!(visible(&context, "tin 39"));
+    click_label(&mut app, &mut context, &mut target, "tin 39");
+    target = settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Gửi")));
+    assert!(visible(&context, "tin 39"));
+    context.input.pointer = Some((100.0, 100.0));
+    // Expansion introduces the nested history. Begin a new wheel gesture so
+    // CPUI does not retain the compact outer-stack gesture's target.
+    context.input.scroll_began = true;
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let first = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some(long_first.as_str()))
+        .expect("expanded earlier entry must survive the input controls");
+    assert!(first.1.bounds().unwrap().y0 >= 6.0);
+    context.input.scroll = 100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    assert!(visible(&context, "tin 39"));
+    assert_eq!(app.0.toasts.items.len(), 1);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.len(), 40);
+    assert_eq!(app.0.popup_mgr.overflow(), 0);
+}
+
+#[test]
+fn compact_previews_measure_wrapped_unicode_per_message_and_only_mark_cuts() {
+    struct Preview(String, bool);
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let label = ui.text(&self.0).muted().w_fill();
+            if self.1 {
+                label.line_clamp(3);
+            }
+        }
+    }
+    let render = |text: &str, width: f32, clamp: bool| {
+        let mut app = Preview(text.to_string(), clamp);
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(width, 100.0, 1.0).unwrap();
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        target
+    };
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let font = cpui::Font::ui(dark_theme().font_size);
+    for text in ["", "ngắn", "một\nhai\nba", "Tiếng Việt 👩‍💻 e\u{301}"] {
+        assert_eq!(toast::compact_body(text, 348.0, &fonts, font), text);
+    }
+    let texts = [
+        "Một đoạn tiếng Việt dài tự động xuống dòng 👩‍💻 e\u{301} ".repeat(80),
+        "漢字👩‍💻e\u{301}".repeat(200),
+        "x".repeat(2000),
+        "một\nhai\nba\nbốn\nnăm".to_string(),
+        format!("a \u{0301}{}", "x".repeat(200)),
+    ];
+    for width in [120.0, 348.0] {
+        for text in &texts {
+            let preview = toast::compact_body(text, width, &fonts, font);
+            assert_eq!(preview.lines().count(), 3, "{preview:?}");
+            assert!(preview.ends_with("..."), "{preview:?}");
+            assert!(!preview.contains('…'));
+            if text.contains(" \u{0301}") {
+                assert!(
+                    preview.contains(" \u{0301}"),
+                    "soft wrap split the space/combining-mark cluster: {preview:?}"
+                );
+            }
+            let clamped = render(&preview, width, true);
+            let unbounded = render(&preview, width, false);
+            assert_eq!(
+                clamped.snapshot().pixels,
+                unbounded.snapshot().pixels,
+                "native wrapping hid a fourth line or replaced the literal dots: {preview:?}"
+            );
+            let without_dots = render(&preview[..preview.len() - 3], width, true);
+            let metrics = fonts.metrics(font);
+            let advance = (dark_theme().font_size * 1.5)
+                .max((metrics.ascent + metrics.descent).ceil())
+                .round();
+            let third_row = (2.0 * advance) as usize * width as usize;
+            assert_eq!(
+                &clamped.snapshot().pixels[..third_row],
+                &without_dots.snapshot().pixels[..third_row],
+                "dots changed the first two rendered lines"
+            );
+            assert_ne!(
+                &clamped.snapshot().pixels[third_row..],
+                &without_dots.snapshot().pixels[third_row..],
+                "literal dots are not painted on rendered line three"
+            );
+            for line in preview.lines() {
+                assert!(
+                    fonts.measure(font, line) <= width + 0.5,
+                    "line overflow: {line:?}"
+                );
+                assert!(!line.starts_with('\u{301}') && !line.starts_with('\u{200d}'));
+                assert!(!line.ends_with('\u{200d}'));
+            }
+        }
+    }
+    let mut app = popup();
+    for (index, text) in texts[..2].iter().enumerate() {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            "room",
+            "Chat",
+            "Alice",
+            text,
+            &index.to_string(),
+            true,
+            0,
+        ));
+    }
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    let tree = context.accessibility();
+    let previews: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.value().is_some_and(|s| s.starts_with("Alice:")))
+        .collect();
+    assert_eq!(
+        previews.len(),
+        2,
+        "every grouped message needs its own preview"
+    );
+    for (_, node) in previews {
+        assert!(node.value().unwrap().ends_with("..."));
+        let bounds = node.bounds().unwrap();
+        assert!(
+            bounds.y1 - bounds.y0 < 70.0,
+            "wrapped preview exceeds three lines: {bounds:?}"
+        );
+    }
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards[0].messages[0].text, texts[0]);
+    assert_eq!(cards[0].messages[1].text, texts[1]);
+}
+
+#[test]
+fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_reply() {
+    let mut app = popup();
+    let long = format!(
+        "đầu tin 👩‍💻\n{}cuối tin e\u{301}",
+        "nội dung đầy đủ\n".repeat(100)
+    );
+    let first_id = app.0.popup_mgr.add(message(&long));
+    app.0.popup_mgr.add(message("toast kế tiếp"));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let preview = context
+        .accessibility()
+        .nodes
+        .iter()
+        .find_map(|(_, n)| {
+            n.value()
+                .filter(|s| s.starts_with("đầu tin"))
+                .map(str::to_string)
+        })
+        .unwrap();
+    click_label(&mut app, &mut context, &mut target, &preview);
+    target = settle(&mut app, &mut context);
+    let size = app.0.popup_size;
+    assert!(
+        size.1 < 650.0,
+        "expanded body inflated popup measurement: {size:?}"
+    );
+    let bounds_of = |context: &Context, text: &str| {
+        context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let next = bounds_of(&context, "toast kế tiếp");
+    let send = bounds_of(&context, "Gửi");
+    assert!(next.y0 > send.y1 && next.y1 < f64::from(size.1));
+    assert!(send.y0 > 0.0 && send.y1 < f64::from(size.1));
+    let bottom = bounds_of(&context, &long);
+    assert!(
+        bottom.y1 - bottom.y0 > 1000.0,
+        "expanded must retain all lines"
+    );
+    // Point inside the history, above its fixed overflow cue/composer. Wheel
+    // must leave both the composer and the next toast in place.
+    context.input.pointer = Some((100.0, bottom.y1 as f32 - 20.0));
+    context.input.scroll_began = true;
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let top = bounds_of(&context, &long);
+    assert!(
+        top.y0 > bottom.y0 + 1000.0,
+        "inner history did not scroll: {top:?} {bottom:?}"
+    );
+    assert!(top.y0 >= 6.0 && top.y0 < send.y0);
+    assert_eq!(bounds_of(&context, "toast kế tiếp"), next);
+    assert_eq!(bounds_of(&context, "Gửi"), send);
+    context.input.scroll_began = true;
+    context.input.scroll = 100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    assert!((bounds_of(&context, &long).y1 - bottom.y1).abs() < 1.0);
+    assert_eq!(app.0.popup_size, size);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
+    assert!(
+        app.0
+            .toasts
+            .items
+            .iter()
+            .find(|t| t.card.id == first_id)
+            .unwrap()
+            .expanded
+    );
+    save_render(&target, "expanded-capped-history.bmp");
+    context.input.text.push_str("nháp sau khi cuộn");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp sau khi cuộn");
+    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    settle(&mut app, &mut context);
+    assert_eq!(app.0.editors[&first_id], "nháp sau khi cuộn");
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
+}
+
+#[test]
+fn compact_unread_history_starts_with_five_newest_and_scrolls_without_growing() {
+    let mut app = popup();
+    let add = |app: &mut Popup, index: usize| {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            "room",
+            "Chat",
+            "Alice",
+            &format!("unread {index:02}"),
+            &index.to_string(),
+            false,
+            0,
+        ));
+    };
+    for index in 0..5 {
+        add(&mut app, index);
+    }
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    let five_height = app.0.popup_size.1;
+    let bounds_of = |context: &Context, text: &str| {
+        context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+            .unwrap_or_else(|| panic!("missing {text}"))
+            .1
+            .bounds()
+            .unwrap()
+    };
+    assert!(!context.accessibility().nodes.iter().any(|(_, n)| {
+        n.value()
+            .is_some_and(|s| s.to_lowercase().contains("cuộn lên"))
+    }));
+    let first = bounds_of(&context, "unread 00");
+    let fifth = bounds_of(&context, "unread 04");
+    let five_extent = fifth.y1 - first.y0;
+    for index in 5..23 {
+        add(&mut app, index);
+    }
+    let mut target = settle(&mut app, &mut context);
+    let cue = "+18 tin cũ hơn — cuộn lên";
+    let cue_bounds = bounds_of(&context, cue);
+    let header = bounds_of(&context, "✕");
+    let visible: Vec<_> = (0..23)
+        .filter(|index| {
+            let b = bounds_of(&context, &format!("unread {index:02}"));
+            b.y0 >= header.y1 && b.y1 <= cue_bounds.y0
+        })
+        .collect();
+    assert_eq!(
+        visible,
+        vec![18, 19, 20, 21, 22],
+        "initial compact viewport"
+    );
+    let newest = bounds_of(&context, "unread 22");
+    let oldest_visible = bounds_of(&context, "unread 18");
+    assert!((newest.y1 - oldest_visible.y0 - five_extent).abs() < 1.0);
+    assert!(
+        (f64::from(app.0.popup_size.1 - five_height) - (cue_bounds.y1 - cue_bounds.y0 + 6.0)).abs()
+            < 1.0,
+        "only the older-message cue should grow a five-message card: five={five_height}, now={:?}, cue={cue_bounds:?}, extent={five_extent}",
+        app.0.popup_size
+    );
+    let size = app.0.popup_size;
+    let before_hover = target.snapshot().pixels.to_vec();
+    context.input.pointer = Some((100.0, newest.y0 as f32));
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let hovered = target.snapshot();
+    let scrollbar_x = 356..362;
+    assert!(
+        (oldest_visible.y0.ceil() as usize..newest.y1.floor() as usize).any(|y| scrollbar_x
+            .clone()
+            .any(|x| {
+                let i = y * hovered.width as usize + x;
+                before_hover[i] != hovered.pixels[i]
+            })),
+        "native scrollbar must paint on overflow/hover"
+    );
+    context.input.scroll_began = true;
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let oldest = bounds_of(&context, "unread 00");
+    assert!(oldest.y0 >= header.y1 && oldest.y1 < cue_bounds.y0);
+    assert_eq!(app.0.popup_size, size);
+    context.input.scroll_began = true;
+    context.input.scroll = 100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    assert_eq!(bounds_of(&context, "unread 22"), newest);
+    add(&mut app, 23);
+    settle(&mut app, &mut context);
+    assert_eq!(app.0.popup_size, size);
+    let latest = bounds_of(&context, "unread 23");
+    assert!(latest.y0 >= header.y1 && latest.y1 <= cue_bounds.y0);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.len(), 24);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, "unread 00");
+    assert_eq!(app.0.popup_mgr.overflow(), 0);
+}
+
+#[test]
+fn compact_wrapped_history_is_capped_and_keeps_the_next_toast_visible() {
+    let mut app = popup();
+    let body = "long preview\nsecond line\nthird line\nfourth original line";
+    for index in 0..23 {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            "room",
+            "Chat",
+            "Alice",
+            body,
+            &index.to_string(),
+            false,
+            0,
+        ));
+    }
+    app.0.popup_mgr.add(message("next compact toast"));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert!(
+        app.0.popup_size.1 < 550.0,
+        "compact history inflated the stack"
+    );
+    let bounds_of = |context: &Context, text: &str| {
+        context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+    };
+    let next = bounds_of(&context, "next compact toast");
+    let cue = bounds_of(&context, "+18 tin cũ hơn — cuộn lên");
+    assert!(next.y0 > cue.y1 && next.y1 < f64::from(app.0.popup_size.1));
+    let size = app.0.popup_size;
+    context.input.pointer = Some((100.0, cue.y0 as f32 - 20.0));
+    context.input.scroll_began = true;
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    assert_eq!(bounds_of(&context, "next compact toast"), next);
+    assert_eq!(app.0.popup_size, size);
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards[0].messages.len(), 23);
+    assert!(cards[0].messages.iter().all(|m| m.text == body));
+}
+
+struct MainForm(NotifyApp);
+impl App for MainForm {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.main_ui(ui);
+    }
+}
+
+#[test]
+fn main_form_has_settings_controls_without_history_or_inline_reply() {
+    let mut app = MainForm(popup().0);
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720.0, 760.0, 1.0).unwrap();
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    for label in [
+        "Lưu .env",
+        "Nạp .env",
+        "Kết nối",
+        "Ngắt kết nối",
+        "Thử thông báo",
+        "Ẩn vào khay",
+    ] {
+        assert!(labels.contains(&label), "missing form control: {label}");
+    }
+    assert!(!labels.iter().any(|label| label.contains("Tin gần đây")
+        || label.contains("Trả lời tin gần nhất")
+        || *label == "Gửi trả lời"));
+    assert!(
+        app.0.conn.lock().unwrap().is_none(),
+        "rendering must not connect"
+    );
+}
+
+#[test]
+fn form_load_errors_leave_current_values_unchanged_and_never_connect() {
+    let mut app = popup().0;
+    app.token = "synthetic-test-only".to_string();
+    app.account = "keep-account".to_string();
+    let before = app.form_settings();
+    app.load_settings();
+    assert!(app.form_settings() == before);
+    assert!(!app.settings_status.contains("synthetic-test-only"));
+    app.env_path = Some(std::env::temp_dir()); // a directory cannot be a dotenv file
+    app.load_settings();
+    assert!(app.form_settings() == before);
+    assert!(app.session.is_none());
+}
+
+#[test]
+fn form_save_and_explicit_reload_roundtrip_without_connecting() {
+    let dir = std::env::temp_dir().join(format!(
+        "zrust-form-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut app = popup().0;
+    app.env_path = Some(dir.join(".env"));
+    app.token = "synthetic-test-only".to_string();
+    app.trust_http = true;
+    let before = app.form_settings();
+    app.save_settings();
+    assert!(app.settings_status.starts_with("Đã lưu"));
+    app.apply_settings(Settings::default());
+    app.load_settings();
+    assert!(app.form_settings() == before);
+    assert!(app.session.is_none());
+    assert!(app.conn.lock().unwrap().is_none());
+    assert!(!app.settings_status.contains("synthetic-test-only"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn form_picker_loads_selected_file_and_preserves_form_on_cancel_or_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "zrust-form-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let selected = dir.join("cấu hình đã chọn.env");
+    let default_path = dir.join(".env");
+    let mut app = MainForm(popup().0);
+    app.0.env_path = Some(default_path.clone());
+    app.0.token = "synthetic-current-token".to_string();
+    app.0.account = "keep-account".to_string();
+    let before = app.0.form_settings();
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720.0, 900.0, 1.0).unwrap();
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Nạp .env"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    context.input.pointer = Some((
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    ));
+    context.input.pressed = true;
+    context.frame(&mut target, &mut app);
+    context.input.released = true;
+    let output = context.frame(&mut target, &mut app);
+    let (id, dialog) = output.file_dialog.expect("Nạp must open the native picker");
+    assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFile);
+    assert_eq!(dialog.directory.as_deref(), Some(dir.as_path()));
+    assert!(dialog.filters.is_empty(), "dotfiles must be selectable");
+    assert!(app.0.form_settings() == before);
+
+    // No result while waiting, then an empty selection (CPUI cancellation).
+    context.frame(&mut target, &mut app);
+    assert!(app.0.form_settings() == before);
+    context.input.file_dialog = Some((id.clone(), Vec::new()));
+    context.frame(&mut target, &mut app);
+    assert!(app.0.form_settings() == before);
+    assert!(app.0.settings_status.contains("Chưa chọn"));
+
+    // A selected file may disappear, be unreadable, or fail parsing.
+    for path in [&selected, &dir] {
+        context.input.file_dialog = Some((id.clone(), vec![path.clone()]));
+        context.frame(&mut target, &mut app);
+        assert!(app.0.form_settings() == before);
+        assert!(!app.0.settings_status.contains("Đã nạp"));
+    }
+    for input in [
+        b"ZRUST_NOTIFY_NODE_URL=https://changed.test\nZRUST_NOTIFY_TOKEN=\"synthetic-private-value"
+            .as_slice(),
+        b"\xff\xfe".as_slice(),
+    ] {
+        std::fs::write(&selected, input).unwrap();
+        context.input.file_dialog = Some((id.clone(), vec![selected.clone()]));
+        context.frame(&mut target, &mut app);
+        assert!(app.0.form_settings() == before);
+        assert!(!app.0.settings_status.contains("synthetic-private-value"));
+        assert!(!app.0.settings_status.contains("Đã nạp"));
+    }
+
+    let chosen = Settings {
+        node_url: "https://example.test/selected".to_string(),
+        token: "synthetic-selected-token".to_string(),
+        account: String::new(),
+        thread: "selected-conversation".to_string(),
+        trust_http: true,
+    };
+    std::fs::remove_file(&selected).unwrap();
+    settings::save(&selected, &chosen).unwrap();
+    let selected_bytes = std::fs::read(&selected).unwrap();
+    context.input.file_dialog = Some((id, vec![selected.clone()]));
+    context.frame(&mut target, &mut app);
+    assert!(app.0.form_settings() == chosen);
+    assert!(app.0.settings_status.starts_with("Đã nạp"));
+    assert!(!app.0.settings_status.contains("synthetic-selected-token"));
+    assert!(app.0.session.is_none());
+    assert!(app.0.conn.lock().unwrap().is_none());
+    assert_eq!(app.0.epoch, 0, "loading must not reconnect");
+    assert_eq!(app.0.env_path.as_ref(), Some(&default_path));
+    assert!(!default_path.exists(), "import must not save implicitly");
+    app.0.save_settings();
+    assert!(settings::load(&default_path).unwrap().unwrap() == chosen);
+    assert_eq!(std::fs::read(&selected).unwrap(), selected_bytes);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -2,7 +2,74 @@
 //! drawable (but inert) just long enough to finish their exit transition.
 use std::time::{Duration, Instant};
 
+use cpui::{Font, FontSystem, TextDirection};
 use zrust_notify_cpui::cards::Card;
+
+/// CPUI's built-in clamp uses `…`; the compact preview needs literal `...`.
+/// Measure with the same font as the label, keeping shaped Unicode clusters intact.
+/// Insert measured wraps explicitly so a long word cannot grow the preview's width.
+pub(super) fn compact_body(text: &str, width: f32, fonts: &FontSystem, font: Font) -> String {
+    let width = width.max(fonts.measure(font, "..."));
+    let mut lines = Vec::new();
+    let mut base = 0;
+    for paragraph in text.split('\n') {
+        let mut ends = vec![0];
+        fonts.clusters(font, paragraph, TextDirection::of(paragraph), |cluster| {
+            ends.push(cluster.range.end);
+        });
+        ends.sort_unstable();
+        ends.dedup();
+        let mut start = 0;
+        loop {
+            let mut end = start;
+            for &next in ends.iter().filter(|&&end| end > start) {
+                if fonts.measure(font, paragraph[start..next].trim_end_matches(' ')) > width {
+                    break;
+                }
+                end = next;
+            }
+            // Even a cluster wider than the viewport must make forward progress.
+            if end == start && start < paragraph.len() {
+                end = *ends.iter().find(|&&end| end > start).unwrap();
+            }
+            if end < paragraph.len() {
+                if let Some(space) = paragraph[start..end].rfind(' ') {
+                    // A space can share a shaped cluster with combining marks.
+                    if space > 0 && ends.binary_search(&(start + space + 1)).is_ok() {
+                        end = start + space + 1;
+                    }
+                }
+            }
+            let line = &paragraph[start..end];
+            lines.push(line.trim_end_matches(' ').to_string());
+            if lines.len() == 3 && !text[base + end..].trim().is_empty() {
+                let mut cut = end;
+                while fonts.measure(
+                    font,
+                    &format!("{}...", paragraph[start..cut].trim_end_matches(' ')),
+                ) > width
+                {
+                    cut = *ends.iter().rev().find(|&&end| end < cut).unwrap_or(&start);
+                    if cut == start {
+                        break;
+                    }
+                }
+                *lines.last_mut().unwrap() =
+                    format!("{}...", paragraph[start..cut].trim_end_matches(' '));
+                return lines.join("\n");
+            }
+            if end == paragraph.len() {
+                break;
+            }
+            start = end;
+        }
+        base += paragraph.len() + 1;
+        if lines.len() >= 3 {
+            break;
+        }
+    }
+    text.to_string()
+}
 
 pub(super) const ENTER: Duration = Duration::from_millis(180);
 pub(super) const EXIT: Duration = Duration::from_millis(140);
@@ -12,6 +79,10 @@ pub(super) struct Toast {
     pub card: Card,
     pub entered: Instant,
     pub exit: Option<(Instant, f32)>,
+    pub expanded: bool,
+    pub focus_editor: bool,
+    /// Last laid-out height of the five newest compact previews, including gaps.
+    pub compact_history_height: f32,
 }
 
 impl Toast {
@@ -58,6 +129,9 @@ impl ToastStack {
                     card: card.clone(),
                     entered: now,
                     exit: None,
+                    expanded: false,
+                    focus_editor: false,
+                    compact_history_height: 0.0,
                 });
             }
         }

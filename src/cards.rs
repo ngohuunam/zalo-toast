@@ -8,7 +8,7 @@
 //! click anywhere can lose a draft — cards leave only through an
 //! explicit dismiss, a successful send, the card cap, or Clear.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,12 +30,19 @@ pub enum Status {
     Failed,
 }
 
-/// One popup: a received message plus the reply being composed for it.
+/// One popup: an active conversation's arrivals plus the reply being composed.
 /// Snapshots are copies; mutate cards only through Manager methods.
 #[derive(Clone, Debug)]
 pub struct Card {
     pub id: u64,
+    /// Latest arrival, used for reply provenance.
     pub message: Message,
+    /// Every arrival in receive order, retained until the card leaves the manager.
+    /// The shared immutable copy keeps per-frame snapshots cheap; a new arrival
+    /// clones it once only when another snapshot still holds the previous value.
+    pub messages: Arc<Vec<Message>>,
+    /// Number of arrivals represented by this card, including the latest message.
+    pub message_count: u64,
     pub draft: String,
     /// The idempotency key of the most recent send attempt for this
     /// card. It is reused while the retried text is unchanged and
@@ -47,6 +54,9 @@ pub struct Card {
     pub err: String,
     pub demo: bool,
     attempted_text: String,
+    attempted_draft: String,
+    sending_count: u64,
+    completion_pending: bool,
 }
 
 struct Inner {
@@ -63,6 +73,9 @@ pub struct Manager {
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_status: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
     send: Option<SendFunc>,
+    /// When set, a successful send waits for the UI to persist its current
+    /// editor draft before the card can be removed.
+    defer_completion: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -72,6 +85,7 @@ impl Manager {
             on_change: Mutex::new(None),
             on_status: Mutex::new(None),
             send,
+            defer_completion: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
                 next_id: 0,
@@ -94,6 +108,24 @@ impl Manager {
         *self.on_status.lock().unwrap() = Some(f);
     }
 
+    /// Defer successful-send removal until the UI has written its current
+    /// editor buffer into the manager. The UI calls [`Manager::resolve_completion`]
+    /// after that write; direct manager users keep the immediate behavior.
+    pub fn set_defer_completion(&self, defer: bool) {
+        self.defer_completion.store(defer, Ordering::SeqCst);
+    }
+
+    /// Whether a successful send is waiting for the UI frame to reconcile.
+    pub fn completion_pending(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .cards
+            .iter()
+            .find(|c| c.id == id)
+            .is_some_and(|c| c.completion_pending)
+    }
+
     fn changed(&self) {
         let cb = self.on_change.lock().unwrap().clone();
         if let Some(cb) = cb {
@@ -108,7 +140,8 @@ impl Manager {
         }
     }
 
-    /// Append a card for a newly received message and return its ID.
+    /// Update an active conversation's card, or append one, and return its ID.
+    /// Updates keep the card's position, draft and send lifecycle.
     /// When the stack is full the oldest card is dropped first (a send
     /// already in flight for it simply completes into a card that no
     /// longer exists).
@@ -140,6 +173,21 @@ impl Manager {
             if g.closed {
                 return 0;
             }
+            if !demo {
+                if let Some(card) = g
+                    .cards
+                    .iter_mut()
+                    .find(|c| !c.demo && c.message.same_conversation(&msg))
+                {
+                    Arc::make_mut(&mut card.messages).push(msg.clone());
+                    card.message = msg;
+                    card.message_count = card.message_count.saturating_add(1);
+                    let id = card.id;
+                    drop(g);
+                    self.changed();
+                    return id;
+                }
+            }
             while g.cards.len() >= MAX_CARDS {
                 g.cards.remove(0);
                 g.overflow += 1;
@@ -148,13 +196,18 @@ impl Manager {
             let id = g.next_id;
             g.cards.push(Card {
                 id,
+                messages: Arc::new(vec![msg.clone()]),
                 message: msg,
+                message_count: 1,
                 draft: String::new(),
                 idem: String::new(),
                 status: Status::Idle,
                 err: String::new(),
                 demo,
                 attempted_text: String::new(),
+                attempted_draft: String::new(),
+                sending_count: 0,
+                completion_pending: false,
             });
             id
         };
@@ -208,7 +261,10 @@ impl Manager {
                 }
                 let c = &mut g.cards[idx];
                 c.attempted_text = text.clone();
+                c.attempted_draft = c.draft.clone();
+                c.sending_count = c.message_count;
                 c.status = Status::Sending;
+                c.completion_pending = false;
                 c.err = String::new();
                 Some((c.message.clone(), text, c.idem.clone()))
             }
@@ -222,17 +278,70 @@ impl Manager {
         result
     }
 
-    /// Remove the card: the reply was accepted by the node.
+    /// Remove an answered card unless newer arrivals or draft edits need it.
+    /// With deferred completion, only record that the send succeeded.
     pub fn send_succeeded(&self, id: u64) {
-        let removed = {
+        self.complete_send(id, false);
+    }
+
+    /// Reconcile a deferred successful send after the UI persisted its current
+    /// editor draft with [`Manager::set_draft`]. New arrivals still win.
+    pub fn resolve_completion(&self, id: u64) {
+        {
             let mut g = self.inner.lock().unwrap();
-            let before = g.cards.len();
-            g.cards.retain(|c| c.id != id);
-            g.cards.len() != before
-        };
-        if removed {
-            self.changed();
+            let Some(idx) = g.cards.iter().position(|c| c.id == id) else {
+                return;
+            };
+            if !g.cards[idx].completion_pending {
+                return;
+            }
+            g.cards[idx].completion_pending = false;
+            let c = &mut g.cards[idx];
+            if c.status != Status::Sending {
+                return;
+            }
+            if c.message_count == c.sending_count && c.draft == c.attempted_draft {
+                g.cards.remove(idx);
+            } else {
+                // The old reply cannot dismiss a message/draft that arrived in flight.
+                c.status = Status::Idle;
+                c.err.clear();
+                c.idem.clear();
+                c.attempted_text.clear();
+                c.attempted_draft.clear();
+            }
         }
+        self.changed();
+    }
+
+    fn complete_send(&self, id: u64, force: bool) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(idx) = g.cards.iter().position(|c| c.id == id) else {
+                return;
+            };
+            let c = &mut g.cards[idx];
+            if c.status != Status::Sending {
+                return;
+            }
+            if !force && self.defer_completion.load(Ordering::SeqCst) {
+                c.completion_pending = true;
+                drop(g);
+                self.changed();
+                return;
+            }
+            if c.message_count == c.sending_count && c.draft == c.attempted_draft {
+                g.cards.remove(idx);
+            } else {
+                // The old reply cannot dismiss a message/draft that arrived in flight.
+                c.status = Status::Idle;
+                c.err.clear();
+                c.idem.clear();
+                c.attempted_text.clear();
+                c.attempted_draft.clear();
+            }
+        }
+        self.changed();
     }
 
     /// Return the card to a visible failed state. The draft and the
@@ -243,6 +352,7 @@ impl Manager {
             let mut g = self.inner.lock().unwrap();
             if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
                 c.status = Status::Failed;
+                c.completion_pending = false;
                 c.err = err.to_string();
             }
         }
@@ -261,7 +371,7 @@ impl Manager {
             return;
         };
         if demo.unwrap_or(false) {
-            self.send_succeeded(id);
+            self.complete_send(id, true);
             self.status("Đã trả lời ở popup thử — không gửi lên node.");
             return;
         }
@@ -306,8 +416,8 @@ impl Manager {
         self.inner.lock().unwrap().cards.clone()
     }
 
-    /// How many cards the cap has dropped since the last Clear. The
-    /// renderer shows it as a "+N tin nữa" footer.
+    /// How many cards (one per conversation) the cap has dropped since the last
+    /// Clear. The renderer shows it as a "+N thẻ ngoài stack" footer.
     pub fn overflow(&self) -> usize {
         self.inner.lock().unwrap().overflow
     }

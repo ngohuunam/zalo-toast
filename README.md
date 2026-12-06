@@ -6,7 +6,8 @@ Engine (`src/engine/`) và state machine thẻ popup (`src/cards.rs`) được *
 
 ## Khác gì so với hai bản Go
 
-- **Không Windows toast, không WinRT/COM, không AUMID/CLSID** — giống bản Go custom: popup là cửa sổ CPUI không viền, topmost, neo góc dưới-phải vùng làm việc; tối đa **5 thẻ**, thẻ thứ 6 đến thì thẻ cũ nhất bị bỏ và chân stack hiện "+N tin nữa — mở app để xem"; thẻ mới nhất nằm dưới cùng.
+- **Không Windows toast, không WinRT/COM, không AUMID/CLSID** — giống bản Go custom: popup là cửa sổ CPUI không viền, topmost, neo góc dưới-phải vùng làm việc; tối đa **5 thẻ hội thoại**, hội thoại thứ 6 đến thì thẻ cũ nhất bị bỏ và chân stack hiện "+N thẻ ngoài stack — mở app" (N là số thẻ/hội thoại bị cap bỏ, không phải số tin; chỉ mở form, không có history); thẻ mới nhất nằm dưới cùng.
+- **Gom theo hội thoại, mặc định thu gọn**: tin cùng account + Conversation ID + loại user/group cập nhật một thẻ đang có, kể cả nhóm đổi người gửi; không gom theo tên hiển thị. Giữ vị trí/ID, nháp, focus và trạng thái mở rộng. Thẻ lưu đủ từng tin theo thứ tự nhận trong RAM. **Thu gọn** ban đầu hiện khoảng **5 tin mới nhất** trong vùng cuộn riêng, theo đúng thứ tự nhận; nhãn **+N tin cũ hơn — cuộn lên** báo các tin trước 5 preview cuối. Cuộn lên để xem đầy đủ các tin cũ; scrollbar native xuất hiện khi hover/cuộn, còn nhãn chỉ dẫn vẫn hiện khi idle. Mỗi tin tối đa **3 dòng đã wrap**, gồm tên người gửi của tin nhóm; nếu còn nội dung, dòng thứ ba kết thúc bằng **`...`**. Tin ngắn không thêm dấu cắt. Ô soạn và nút **Gửi/Thu gọn** được ẩn. Bấm thân thẻ để **mở rộng**: toàn bộ nội dung gốc nằm trong vùng lịch sử có scrollbar khi overflow, cao tối đa **240 logical px hoặc 30% chiều cao vùng làm việc** (lấy số nhỏ hơn); ô reply ở ngoài vùng cuộn này để còn chỗ cho toast khác. **Thu gọn** giữ nháp và lịch sử gốc. Cả hai mode dùng chung history scroll với trần **min(240 logical px, 30% logical work-area height)**; compact còn giới hạn theo chiều cao đo thật của 5 preview cuối, nên tin wrap/desktop thấp có thể hiện ít hơn 5 tin. Danh sách ngắn giữ chiều cao tự nhiên; không cắt dữ liệu Manager. Demo/ID thiếu không gom. Không có auto-dismiss timer. Chi tiết kiểm tra tại [docs/toast-layout.md](docs/toast-layout.md).
 - **Layout đo thật, nền trong suốt theo pixel**: CPUI đo nội dung text/xuống dòng/ô trả lời/lỗi gửi sau layout, không ước lượng số dòng. Từng thẻ có nền riêng; khoảng ngoài thẻ và khe hở để lộ desktop. Stack chỉ bị giới hạn bởi vùng làm việc thực (có lề), không còn trần 70% hoặc đuôi trống tối thiểu; nội dung vượt vùng khả dụng được cuộn, footer vẫn ở ngoài vùng cuộn.
 - **Animation có reduced motion**: thẻ fade/slide ngang tối đa 12 logical pixel, entry cấu hình **180 ms**, exit **140 ms**. Snapshot exit còn vẽ nhưng không tương tác, cửa sổ chỉ đóng sau thẻ cuối. Khi Windows tắt animation/không đọc được tùy chọn, hoặc theme tắt motion, UI chuyển trạng thái ngay; các thời lượng trên là hằng số thiết kế, không phải số đo độ trễ desktop.
 - **Popup hiện mà không cướp focus**: cửa sổ popup mở với `Options::focused(false)` — CPUI ánh xạ xuống `winit::WindowAttributes::with_active(false)` — nên thẻ tới không giật bàn phím khỏi app đang dùng. Bấm vào thẻ thì ô trả lời của thẻ đó được focus. (Bản Go custom gỡ `WS_EX_NOACTIVATE` bằng Win32 sau cú bấm đầu; bản này không có lớp style đó — xem mục chưa kiểm chứng.)
@@ -32,17 +33,41 @@ Cả ba dùng **chung một địa chỉ node và một operator token** (token 
 ## Cách dùng
 
 1. Nhập địa chỉ node + token, điền Account ID / Conversation ID nếu muốn lọc, nhấn **Kết nối** (app kiểm tra manifest node trước khi mở SSE, như hai bản Go).
-2. Tin đến sẽ bật thẻ popup ở góc dưới-phải. Bấm vào thẻ để gõ trả lời ngay trong thẻ, nhấn **Enter** hoặc nút **Gửi**. Đích trả lời luôn là đúng tài khoản/hội thoại của tin nguồn. HTTP thành công nghĩa là node đã nhận yêu cầu, không xác nhận đã giao tận người nhận.
+2. Tin đến sẽ bật thẻ popup thu gọn ở góc dưới-phải; tin tiếp theo cùng hội thoại cập nhật thẻ đó, không tăng overflow. Thẻ thu gọn ban đầu hiện khoảng 5 preview mới nhất, tối đa 3 dòng mỗi tin; dấu `...` báo phần text còn lại, còn nhãn tin cũ/scrollbar báo lịch sử phía trên. Cuộn lên trong thân thẻ để xem các tin cũ; bấm nội dung để đọc đủ text trong vùng cuộn có giới hạn chiều cao, mở input và focus ô nhập, nhấn **Enter** hoặc **Gửi**. Nút đóng/Gửi/Thu gọn không kích hoạt thao tác bấm thẻ hay mở chat bên ngoài. Đích trả lời luôn là đúng tài khoản/hội thoại của tin nguồn. HTTP thành công nghĩa là node đã nhận yêu cầu, không xác nhận đã giao tận người nhận. Nếu có tin mới trong lúc gửi, thẻ và lịch sử vẫn giữ; nếu nháp trong editor khác bản đã gửi (kể cả sửa trong cùng frame), UI ghi buffer đó vào Manager trước khi đánh giá kết quả gửi, nên thẻ giữ lại về Idle, nháp được bảo toàn và lần gửi tiếp dùng idem mới. Thẻ chỉ tự xóa khi send thành công, không có tin mới và nháp vẫn đúng như bản đã gửi.
 3. Nút **Thử thông báo** (trong cửa sổ hoặc menu khay) tạo một thẻ demo; reply demo hoàn tất cục bộ, không gửi lên mạng. Nút **Tắt hết** ở chân popup xóa các thẻ, nháp và bộ đếm tràn hiện tại, nhưng thông báo đến sau vẫn hoạt động. Đóng cửa sổ popup cũng xóa stack, không mở lại thẻ cũ.
-4. Cửa sổ chính có danh sách 12 tin gần nhất (chỉ trong RAM) và ô **Trả lời tin gần nhất** (Enter để gửi; gửi lỗi thì bản nháp được khôi phục vào ô và `idem` được giữ nguyên nếu nội dung không đổi).
+4. Cửa sổ chính chỉ còn form kết nối, lưu/nạp `.env`, status và các nút demo/khay; **không còn danh sách tin gần đây hoặc ô trả lời inline**. Trả lời trực tiếp trên popup như trước.
 5. Đóng cửa sổ / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; menu chuột phải → **Thoát** để dừng. Chạy với `--demo` mở cửa sổ chính kèm một thẻ demo, không chạm mạng. Chạy với `--tray` khởi động ẩn ở khay.
 
-Token chỉ ở RAM và ô nhập bị xóa sau khi tạo kết nối; khởi động lại phải nhập lại token. App lưu cursor mờ và hash chống trùng trong `%LOCALAPPDATA%\ZrustNotifyCpui\state`; không lưu token, nội dung chat hay bản nháp ra đĩa.
+### Lưu/nạp credential `.env`
+
+- Nhập form rồi bấm **Lưu .env** trước hoặc sau kết nối. File luôn ở **cạnh executable thực đang chạy**, không theo working directory: bản deploy dùng `%LOCALAPPDATA%\ZrustNotifyCpui\.env`; bản `dist` dùng `D:\Code\zrust-notify-cpui\dist\.env`. Đường dẫn cụ thể hiện trên form. Có thể copy `.env.example` cạnh executable rồi đổi tên thành `.env`.
+- Startup tự nạp file cạnh executable vào form, **không tự kết nối**. **Nạp .env** mở hộp chọn file native để chọn `.env` có sẵn ở bất kỳ thư mục nào (không lọc extension, nên chọn được dotfile `.env`). Hủy/không chọn file giữ nguyên form; file thiếu, lỗi đọc/UTF-8 hoặc cú pháp báo lỗi không kèm credential và không nạp một phần.
+- **Lưu .env** vẫn ghi vào đường dẫn cạnh executable đang hiện trên form, **không ghi đè file vừa chọn để nạp**; gồm token, hai ID rỗng và lựa chọn HTTP. Muốn dùng file vừa chọn ở lần mở app sau, bấm Lưu .env. Nạp/lưu không đổi session đang kết nối; bấm **Kết nối** để áp dụng cấu hình mới.
+- Token vẫn được che và giữ trong RAM sau kết nối để có thể lưu/reconnect. Chỉ bấm **Lưu .env** mới ghi ra đĩa; token trong file là **plaintext, không mã hóa**. Dùng thư mục cá nhân có quyền truy cập phù hợp, không chia sẻ/in nội dung file. Unix tạo file mode `0600`; Windows dùng ACL kế thừa của thư mục đích.
+- Năm key là `ZRUST_NOTIFY_NODE_URL`, `ZRUST_NOTIFY_TOKEN`, `ZRUST_NOTIFY_ACCOUNT_ID`, `ZRUST_NOTIFY_CONVERSATION_ID`, `ZRUST_NOTIFY_TRUST_PRIVATE_HTTP` (`true`/`false`). Dùng UTF-8/quoted strings; không nội suy `$VAR` hay nạp từ process environment. Quy tắc đầy đủ xem [SPEC.md](SPEC.md).
+- Lưu giữ nguyên dòng/biến ngoài năm key app (thêm newline nếu dòng cuối chưa có); key app trùng được gom về một giá trị. File hỏng ở key app, UTF-8 sai hoặc lỗi quyền sẽ báo lỗi không kèm credential, không nạp một phần/ghi đè. File thiếu giữ form hiện tại. Không sửa file đồng thời từ app khác.
+- Git bỏ qua `.env` và `.env.*` kể cả file tạm; `.env.example` không chứa credential vẫn được track. Ignore chỉ bảo vệ trong repo này, không ngăn backup hoặc app khác đọc file.
+
+Cursor mờ và hash chống trùng vẫn ở `%LOCALAPPDATA%\ZrustNotifyCpui\state`, tách khỏi `.env`; không lưu nội dung chat hoặc bản nháp ra đĩa.
+
+## Đo CPU/RAM live trên Windows
+
+Khi app đang chạy, mở PowerShell riêng và chạy bộ đo ngoài app (không cần build/restart):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:/Code/zrust-notify-cpui/scripts/monitor-resources.ps1
+# Nếu có nhiều bản chạy: chọn PID; lấy hữu hạn 5 mẫu để kiểm nhanh.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:/Code/zrust-notify-cpui/scripts/monitor-resources.ps1 -ProcessId 15632 -Samples 5
+```
+
+Thay `15632` bằng PID hiện tại. Mặc định nhận cả tên Cargo `zrust-notify-cpui` và bản deploy `Zrust.NotifyCpui`; tên trùng yêu cầu chọn PID. Mỗi khoảng 1 giây hiện CPU theo delta thời gian thực, chia cho số logical CPU, và RAM Working Set MiB (resident, gồm trang shared). Ctrl+C dừng monitor; target thoát thì monitor cũng dừng, không restart app. [Hướng dẫn/định nghĩa/kiểm chứng](docs/resource-monitor.md) có cách chọn tên, đổi chu kỳ và kiểm tra lỗi.
+
+2026-12-06: **6/6 scoped checks của script pass**, độc lập các Rust tests bên dưới. App đang chạy PID 15632 lúc 12:30:34–12:30:36 ghi 3 mẫu **CPU 0,00%, RAM 29,30–29,31 MiB** trên máy 4 logical CPU; đây là snapshot không tương tác UI, không phải benchmark workload. Chưa đo GPU/I/O hoặc overhead monitor.
 
 ## Giới hạn của bản này (0.1.0, nói thẳng)
 
 - **Chưa có thumbnail ảnh trong thẻ** — tin media hiện nhãn chữ do engine suy ra, giống hai bản Go. Vẽ ảnh thật là việc của vòng sau.
-- **Thẻ chỉ ở RAM**: tắt app là mất thẻ và nháp chưa gửi.
+- **Thẻ chỉ ở RAM, lịch sử không có trần**: giữ đủ mọi tin trong đời thẻ; RAM tăng theo số tin/nội dung. Lịch sử là `Arc<Vec<Message>>` copy-on-write, nên snapshot/toast mỗi frame chỉ clone metadata và Message mới nhất của từng card, không clone toàn bộ lịch sử; chi phí O(số card), không O(số tin đã giữ). Chi phí clone lớn xảy ra một lần khi tin mới đến nếu snapshot/UI còn giữ bản trước, tức tổng công copy tăng theo bình phương độ dài lịch sử của thẻ active. Compact chỉ cắt phần trình bày mỗi tin thành tối đa 3 dòng, giới hạn viewport khoảng 5 preview cuối và ẩn input; cuộn vẫn đọc được mọi entry, dữ liệu tin không bị cắt. Dismiss, gửi thành công khi không có tin/nháp mới, Tắt hết, disconnect, vượt cap 5 hội thoại hoặc tắt app sẽ bỏ lịch sử và nháp của thẻ.
 - **Không tích hợp Notification Center / Focus Assist / Do Not Disturb**, không hiện trên màn hình khóa Windows hay desktop bảo mật (UAC).
 - **Chiều cao đo từ layout cần vài frame để ổn định**; nội dung vượt vùng làm việc phải cuộn. Geometry dùng vùng làm việc do Win32 cung cấp, chưa có chọn monitor theo cửa sổ; kiểm tra offscreen không chứng minh hành vi multi-monitor/DPI thực.
 - Chưa có tự chạy cùng Windows; build chưa được ký số.
@@ -73,7 +98,74 @@ Toolchain cross nằm hoàn toàn trong `~/workspace/tools/`: rustup/cargo tại
 
 ## Đã kiểm chứng / chưa kiểm chứng
 
-**Bằng chứng hiện tại — 2026-12-06, snapshot popup trên Windows:**
+**Chuẩn bị commit, 2026-12-06, Windows MSVC: 54/54 scoped Rust tests passing** = settings 9 + cards 21 + engine reply routing/provenance 1 + app/offscreen 23; không failed/ignored, compile check và format exit0. Đây là kết quả attempt 1 trong cùng session; revision harness không đổi Rust source nên không chạy lại các Rust tests không bị ảnh hưởng.
+
+**Revision harness monitor, 2026-12-06: 6/6 scoped checks pass, exit0**, độc lập số Rust tests. Đã sửa đúng measurement boundaries theo ngoại lệ người dùng duyệt: reference CPU đọc từ Process object riêng ngay sau baseline đầu và mỗi cặp CPU/time reads của monitor; dùng Stopwatch timestamps độc lập và kiểm hai elapsed windows, không suy reference từ phần trăm đã báo. CPU tái dựng **0,562631 s**, reference **0,562500 s**, lệch **0,000131 s**; monitor/reference windows **1,016/0,966 s**. Giữ ngưỡng **0,15 s** và mọi assertions normalization/row-count/CPU/RAM/cleanup; breakpoint test được tìm bằng AST và dọn trong `finally`, không đổi API/output/công thức monitor. Negative control nhân CPU_pct lên bốn lần bị raw-counter assertion từ chối (exit1 như mong đợi). Chi tiết và lỗi cũ tại [docs/resource-monitor.md](docs/resource-monitor.md).
+
+Đã nói sai → đúng: attempt 1 so outer invocation delta với sample delta nên fail (0,796875 s so counter trong mẫu 0,640625 s, thêm 0,156250 s CPU ngoài mẫu); blocker đó đã được revision harness xử lý, không sửa công thức monitor để bù. Không release/deploy/launch app, full suite hoặc cross-target trong đợt chuẩn bị này.
+
+Đợt chuẩn bị commit chung ngày **2026-12-06** kiểm source settings + grouped toast + scroll và monitor hiện có, dùng các lệnh dưới đây từ repo root `D:/Code/zrust-notify-cpui`. Những đợt kiểm/build tiếp theo trong mục này là bằng chứng lịch sử theo từng thay đổi; không cộng các số đó thành số test mới và không mặc định executable cũ khớp source đang chuẩn bị commit.
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib settings::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests::exact_reply_routing_idempotency_and_provenance
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app::tests
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File D:/Code/zrust-notify-cpui/scripts/test-monitor-resources.ps1
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+Nếu test fail/0 tests hoặc source đổi sau kiểm tra thì dừng commit để điều tra/kiểm lại phần bị ảnh hưởng. Không dùng credential thật để chẩn đoán. Các giới hạn GUI/TLS/cross-target ở cuối mục vẫn áp dụng.
+
+**Bằng chứng toast-scroll, 2026-12-06, Windows MSVC: 45/45 scoped tests passing = app/offscreen 23 + cards 21 + engine reply routing/provenance 1**, không failed/ignored trong final runs. Viewport compact 23 tin ban đầu hiện đúng 5 tin mới nhất; cue +18 vẫn hiện khi idle; pixel check xác nhận scrollbar native paint khi hover. Cuộn về tin đầu/cuối, thêm tin mới không tăng chiều cao, 23 tin wrap không đẩy toast kế tiếp; reply/draft/focus và expanded cap vẫn pass. Hai mode dùng cùng nested history scroll, mọi tin gốc giữ nguyên. Check/fmt/whitespace exit0. Release đầu vào output cũ exit101 do executable đang chạy khóa file; build output riêng `D:/Code/zrust-notify-cpui/target/toast-scroll/release/zrust-notify-cpui.exe` exit0 (**4 phút 57 giây**, **6.486.016 byte**), 0 cargo/rustc/link sau build. Lệnh, SHA256 và chi tiết lỗi trước/sau xem [docs/toast-layout.md](docs/toast-layout.md). Không full suite, deploy/launch hoặc GUI thật; GNU/Linux/macOS chưa chạy lại.
+
+**Bằng chứng lịch sử — revision attempt 3, 2026-12-06, Windows MSVC: 21/21 app/offscreen tests passing**, gồm regression mới cho dấu tổ hợp gắn với khoảng trắng tại widths 120/348 logical px. Exact regression đã fail trước sửa (1 failed, exit101): soft-wrap cắt space khỏi mark làm dòng sau bắt đầu bằng mark rời. Nay fallback chỉ chọn shaped boundary; assert giữ space+mark và pixel assertions dots trên dòng3 đều pass. Cards21/engine1 không chạy lại; 43/43 bên dưới là attempt trước. Fmt/check/release exit0; check 1,52 giây, release incremental 20,50 giây. Artifact hiện tại `D:/Code/zrust-notify-cpui/target/grouped-toast-history/release/zrust-notify-cpui.exe`, **6.476.288 byte**, SHA256 `6120dc3bbedb1f957aab4cf64bcf01934283cc50bf4e56335ea063b9a061c381`; build kết thúc, 0 cargo/rustc/link. Không full suite, deploy/launch hay GUI/cross-target; chi tiết tại [docs/toast-layout.md](docs/toast-layout.md).
+
+**Bằng chứng attempt trước revision 3 — giới hạn tin dài, 2026-12-06, Windows MSVC: 43/43 scoped tests passing = app/offscreen 21 + cards 21 + engine routing/provenance 1.** Preview có wrap/newline, từ dài không có khoảng trắng, tiếng Việt, CJK, emoji ZWJ và dấu tổ hợp; tin vừa 3 dòng không thêm dấu cắt. So sánh pixel CPUI xác nhận `...` được vẽ trên dòng thứ ba, không bị native clamp giấu/thay thế. Expanded giữ full body trong nested scroll; cuộn lên/xuống không dịch toast kế tiếp hoặc composer, giữ full history và nháp/collapse/reopen. Hai app runs trung gian lần lượt 19/21 và 20/21: harness tìm `Alice: ` không nhận wrap ngay sau dấu `:`, và wheel gesture cũ còn bám outer stack; sửa lookup/settle resize/bắt đầu gesture mới, không xóa/hạ/skip assertion. Lệnh chạy và giới hạn tại [docs/toast-layout.md](docs/toast-layout.md). Không full suite hoặc GUI thật; chỉ target Windows MSVC có sẵn, chưa kiểm lại GNU/Linux/macOS.
+
+Thay đổi giới hạn tin dài: `cargo fmt --check`, `git diff --check`, `cargo check` và release build offline/locked đều exit0. Release incremental 12,17 giây, artifact `D:/Code/zrust-notify-cpui/target/grouped-toast-history/release/zrust-notify-cpui.exe`, **6.469.120 byte**, SHA256 `68ab90855ffd7302a15682344707f40f7efc15da7fca600def565a2bcc4590c7`; không deploy/launch. Build process đã kết thúc. Artifact retained-history bên dưới là snapshot cũ, không phải binary clamp hiện tại.
+
+**Bằng chứng lịch sử — retained history trước giới hạn 3 dòng, 2026-12-06, Windows MSVC: 41/41 scoped tests passing = cards 21 + app/offscreen 19 + engine routing/provenance 1; `cargo fmt --check`, `git diff --check` pass.** Các regression kiểm tra 512 arrivals giữ đủ theo receive order và snapshot `Arc` chia sẻ lịch sử; compact thấy text thật tin 1+tin 2, thứ tự/bounds, không clamp, không placeholder/Gửi/Thu gọn; thẻ một tin dài 100 dòng hiện đủ; expanded thêm input và vẫn giữ cả hai tin; collapse/reopen giữ nháp; group Alice/Bob giữ focus/nháp/order; lịch sử 40 tin cuộn được cả compact lẫn expanded; deferred completion giữ nháp UI cùng frame. App run đầu của revision đạt 17/19: phần long/single dùng viewport cố định nên header và tin cuối bị ngoài ngưỡng kiểm tra; sửa harness cuộn tới control và dùng đúng biên viewport, không hạ assertion hay skip; rerun 19/19. Bản 40/40 trước revision là bằng chứng lịch sử.
+
+**Bằng chứng trước sửa giữ lịch sử — grouped compact toast, 2026-12-06, Windows MSVC: 34/34 scoped tests passing = cards 18 + app/offscreen 15 + engine routing/provenance 1; `cargo fmt --check` pass.** Không phải full suite; settings tests độc lập giữ bằng chứng recovery bên dưới. Test Enter chờ callback nền có deadline 2 giây; test offscreen không chứng minh focus/IME trên desktop thật.
+
+Lệnh của thay đổi grouped toast (PowerShell; cwd `D:/Code/zrust-notify-cpui`, không launch/deploy):
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests::exact_reply_routing_idempotency_and_provenance
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --release --target-dir D:/Code/zrust-notify-cpui/target/grouped-toast-history --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+Release retained toast history + compact ẩn input MSVC offline/locked ngày 2026-12-06: exit0, cargo báo **16,43 giây** incremental trên cùng target-dir, artifact `D:/Code/zrust-notify-cpui/target/grouped-toast-history/release/zrust-notify-cpui.exe`, **6,449,152 byte**, SHA256 `a3301a18cbc8ca67d71a09fa4d93d2323b4c4d9ef44a851272a637ab5892b9ef`. Command release cũ trỏ `target/grouped-toast` exit101 `failed to remove ...zrust-notify-cpui.exe: Access is denied. (os error 5)` vì một executable cũ từ chính thư mục đó đang chạy; không kill/launch lại. Build revision không còn process cargo/rustc/link; không deploy, không sửa release cũ. Bản 6,446,592 byte hash `d01c...` là artifact trước revision.
+
+Release grouped toast trước sửa lịch sử MSVC offline/locked trong **6 phút 21 giây**: `D:/Code/zrust-notify-cpui/target/grouped-toast/release/zrust-notify-cpui.exe`, **6,440,448 byte**, SHA256 `23492c168ea23989ec38c6ee343bec19eb0e51d1220431f6349674027e5a2afd`.
+
+**Bằng chứng trước thay đổi grouped toast — recovery settings 2026-12-06, Windows MSVC: 32/32 scoped tests passing.**
+
+- Working tree ổn định qua fingerprint source trước/sau kiểm tra; HEAD `b8bc684315111f7316ba72a3d911fe1a8729f47e`, index trống. Không reset/index/commit hoặc ghi đè thay đổi có sẵn.
+- Build mới vào `target/settings-final` từ manifest/source repo thật: **11/11 app UI** (8 popup + 3 form), **9/9 settings**, **12/12 cards** pass, không fail/ignored; `cargo fmt --check` pass. Đây không phải full suite; engine tests không chạy lại.
+- Đã nói sai → đúng: **8 app tests** là snapshot popup cũ, không phải số test của source settings hiện tại. Fresh `--list` liệt kê đủ 11 và execution chạy đủ 11; không có cfg loại bỏ 3 form tests trên Windows. Không đủ evidence để xác định nguyên nhân cache/đường source của lần chạy cũ.
+- Release mới build offline/locked thành công ở `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`: **6,443,520 byte**, SHA256 `ce222aaa7f73ec25f87efa79b08626032a9fb0e23026c692dfed6d6b5be16f79` (2026-12-06). Không launch/deploy, không chạm output release cũ đang bị khóa. `scripts/build.ps1 -SkipDeploy` không chọn được output riêng nên recovery dùng cargo trực tiếp.
+- Ignore checks xác nhận `.env`, `.env.local`, `dist/.env`, file tạm nested bị ignore; `.env.example` không bị ignore. Chỉ đọc tên/ignore rules, không đọc/in credential thật.
+
+Lệnh recovery đúng phạm vi (PowerShell; chạy từ repo root, không launch/deploy):
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app::tests -- --list
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib settings::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --release --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+```
+
+**Bằng chứng lịch sử — snapshot popup trước settings, 2026-12-06 (không phải số test/build hiện tại):**
 
 - `cargo test --locked --offline`: **37/37 test pass** (**29 library + 8 Windows UI**) trước các thay đổi settings độc lập trong working tree; `cargo fmt --check` pass. Trước commit kiểm lại **8/8 Windows UI** bằng `cargo test --locked --offline --bin zrust-notify-cpui` và format trên snapshot chính xác của staged tree trong `target/`, không lấy kết quả từ working tree đang được sửa đồng thời.
 - 8 test mới dùng **CPUI offscreen + accessibility tree**: hai thẻ/nút đều được vẽ, footer khi overflow, alpha nền, geometry/scale, xuống dòng thật, Tắt hết/nhận tin mới, transition/reduced motion, và cửa sổ giữ thẻ cuối trong exit. Test UI last-card exit trở về sớm nếu Windows tắt animation; test transition thuần luôn kiểm cả motion/reduced motion. Đây không phải xác nhận GUI desktop trực tiếp.
