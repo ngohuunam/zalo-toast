@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETWORKAREA,
+    FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
 };
 
 /// UTF-16 string with a terminating NUL, for Win32 W APIs. Embedded
@@ -69,6 +69,21 @@ pub fn work_area() -> Option<(i32, i32, i32, i32)> {
         None
     } else {
         Some((rc.left, rc.top, rc.right, rc.bottom))
+    }
+}
+
+/// Windows' Accessibility → Animation effects preference. Fail closed: if the
+/// setting cannot be read, present the final state without decorative motion.
+pub fn animations_enabled() -> bool {
+    let mut enabled: i32 = 0;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut enabled as *mut i32 as *mut c_void,
+            0,
+        ) != 0
+            && enabled != 0
     }
 }
 

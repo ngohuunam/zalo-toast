@@ -6,7 +6,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+mod toast;
+use toast::ToastStack;
 
 use cpui::{App, AppControl, Appearance, Color, Options, Theme, Ui, Waker, Window};
 
@@ -92,6 +95,9 @@ fn popup_options() -> Options {
     Options::new("Zrust Notify CPUI")
         .size(380.0, 240.0)
         .decorations(false)
+        // CPUI keeps per-pixel alpha on Windows; blank stack space and gaps
+        // must show the desktop, not the opaque dark window background.
+        .transparent(true)
         .always_on_top(true)
         // The no-activate-on-show route that shipped: CPUI maps
         // Options::focused(false) to winit's with_active(false), so
@@ -200,6 +206,7 @@ pub struct NotifyApp {
     last_msg: Option<Message>,
     editors: HashMap<u64, String>,
     popup_open: bool,
+    toasts: ToastStack,
     popup_size: (f32, f32),
     popup_pos: (f32, f32),
     started: bool,
@@ -395,7 +402,12 @@ impl App for NotifyApp {
             }
         }
         // Reconcile the popup window with the card stack.
-        let has_cards = !self.popup_mgr.snapshot().is_empty();
+        self.toasts.sync(
+            &self.popup_mgr.snapshot(),
+            Instant::now(),
+            winutil::animations_enabled(),
+        );
+        let has_cards = !self.toasts.items.is_empty();
         if has_cards && !self.popup_open {
             app.open_window(popup_window(), popup_options());
             self.popup_open = true;
@@ -413,6 +425,8 @@ impl App for NotifyApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if window == popup_window() {
             self.popup_open = false;
+            self.popup_mgr.clear();
+            self.toasts.items.clear();
         }
         if window == Window::MAIN && !self.tray_ready {
             // Without a tray icon a closed main window would strand
@@ -530,33 +544,78 @@ impl NotifyApp {
     fn popup_ui(&mut self, ui: &mut Ui<'_>) {
         let cards = self.popup_mgr.snapshot();
         let overflow = self.popup_mgr.overflow();
-        let ids: HashSet<u64> = cards.iter().map(|c| c.id).collect();
+        let now = Instant::now();
+        let motion = ui.theme().motion > 0.0 && winutil::animations_enabled();
+        self.toasts.sync(&cards, now, motion);
+        let toasts = self.toasts.items.clone();
+        let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
+        if toasts.is_empty() {
+            self.popup_open = false;
+            ui.close_window();
+            return;
+        }
         let mut open_main = false;
-        ui.column().w_fill().p(6.0).gap(6.0).children(|ui| {
-            ui.scroll().children(|ui| {
-                ui.column().gap(6.0).children(|ui| {
-                    for card in &cards {
-                        self.card_ui(ui, card);
+        let mut dismiss_all = false;
+        let mut stack_height = 0.0;
+        let mut footer_height = 0.0;
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(6.0)
+            .gap(6.0)
+            .children(|ui| {
+                // The viewport is bounded by the actual window; its CONTENT is
+                // intrinsic/unbounded vertically, so CPUI measures wrapped text,
+                // newlines, editor and error controls instead of guessing lines.
+                ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
+                    let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
+                        for toast in &toasts {
+                            let progress = toast.progress(now, motion);
+                            if (toast.exit.is_none() && progress < 1.0) || toast.exit.is_some() {
+                                ui.request_repaint();
+                            }
+                            self.card_ui(ui, &toast.card, progress, toast.exit.is_some());
+                        }
+                    });
+                    stack_height = content.rect().h;
+                });
+                let (_, footer) = ui.row().w_fill().gap(6.0).children_with_response(|ui| {
+                    if overflow > 0 {
+                        if ui
+                            .button(format!("+{} tin nữa — mở app để xem", overflow))
+                            .ghost()
+                            .clicked()
+                        {
+                            open_main = true;
+                        }
+                    } else {
+                        ui.spacer();
+                    }
+                    if ui.button("Tắt hết").clicked() {
+                        dismiss_all = true;
                     }
                 });
+                footer_height = footer.rect().h;
             });
-            if overflow > 0
-                && ui
-                    .button(format!("+{} tin nữa — mở app để xem", overflow))
-                    .ghost()
-                    .clicked()
-            {
-                open_main = true;
-            }
-        });
+        if dismiss_all {
+            // Explicit bulk dismissal discards current drafts/overflow, but does
+            // not close the manager or disable notifications arriving later.
+            self.popup_mgr.clear();
+            ui.request_repaint();
+        }
         if open_main {
             ui.open_window(Window::MAIN, main_options());
         }
-        self.layout_popup_window(ui, &cards, overflow);
+        if stack_height > 0.0 && footer_height > 0.0 {
+            self.layout_popup_window(ui, stack_height + footer_height + 18.0);
+        } else {
+            // Response rectangles come from the preceding laid-out frame.
+            ui.request_repaint();
+        }
     }
 
-    fn card_ui(&mut self, ui: &mut Ui<'_>, card: &Card) {
+    fn card_ui(&mut self, ui: &mut Ui<'_>, card: &Card, progress: f32, exiting: bool) {
         let mgr = self.popup_mgr.clone();
         let editor = self
             .editors
@@ -578,50 +637,59 @@ impl NotifyApp {
         let mut focus_editor = false;
         let mut editor_resp = None;
         ui.key(card.id, |ui| {
-            let (_, head_resp) = ui.column().gap(2.0).children_with_response(|ui| {
-                ui.row().gap(6.0).children(|ui| {
-                    ui.text(title);
-                    ui.spacer();
-                    if !time.is_empty() {
-                        ui.text(time).muted();
+            ui.card()
+                .w_fill()
+                .p(10.0)
+                .gap(6.0)
+                .opacity(progress)
+                .offset(12.0 * (1.0 - progress), 0.0)
+                .disabled(exiting)
+                .children(|ui| {
+                    let (_, head_resp) =
+                        ui.column().w_fill().gap(2.0).children_with_response(|ui| {
+                            ui.row().w_fill().gap(6.0).children(|ui| {
+                                ui.text(title);
+                                ui.spacer();
+                                if !time.is_empty() {
+                                    ui.text(time).muted();
+                                }
+                                if ui.button("✕").ghost().clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                            ui.text(body).muted();
+                        });
+                    let resp = ui
+                        .text_input(editor)
+                        .placeholder("Trả lời…")
+                        .max_length(900)
+                        .response();
+                    if resp.submitted() {
+                        send = true;
                     }
-                    if ui.button("✕").ghost().clicked() {
-                        dismiss = true;
+                    editor_resp = Some(resp);
+                    if head_resp.clicked() {
+                        focus_editor = true;
                     }
+                    ui.row().gap(6.0).children(|ui| {
+                        if ui.button("Gửi").primary().clicked() {
+                            send = true;
+                        }
+                        match card.status {
+                            CardStatus::Sending => {
+                                ui.text("Đang gửi…").muted();
+                            }
+                            CardStatus::Failed => {
+                                ui.text(format!(
+                                    "Gửi lỗi: {} — sửa hoặc gửi lại, bản nháp vẫn giữ.",
+                                    card.err
+                                ))
+                                .muted();
+                            }
+                            CardStatus::Idle => {}
+                        }
+                    });
                 });
-                ui.text(body).muted();
-            });
-            let resp = ui
-                .text_input(editor)
-                .placeholder("Trả lời…")
-                .max_length(900)
-                .response();
-            if resp.submitted() {
-                send = true;
-            }
-            editor_resp = Some(resp);
-            if head_resp.clicked() {
-                focus_editor = true;
-            }
-            ui.row().gap(6.0).children(|ui| {
-                if ui.button("Gửi").primary().clicked() {
-                    send = true;
-                }
-                match card.status {
-                    CardStatus::Sending => {
-                        ui.text("Đang gửi…").muted();
-                    }
-                    CardStatus::Failed => {
-                        ui.text(format!(
-                            "Gửi lỗi: {} — sửa hoặc gửi lại, bản nháp vẫn giữ.",
-                            card.err
-                        ))
-                        .muted();
-                    }
-                    CardStatus::Idle => {}
-                }
-            });
-            ui.separator();
         });
         if focus_editor {
             if let Some(resp) = &editor_resp {
@@ -631,7 +699,7 @@ impl NotifyApp {
         // Keep the manager's draft in sync with the editor, as the
         // Gio shell did each frame.
         let current = self.editors.get(&card.id).cloned().unwrap_or_default();
-        if current != card.draft {
+        if !exiting && current != card.draft {
             mgr.set_draft(card.id, &current);
         }
         if dismiss {
@@ -642,40 +710,18 @@ impl NotifyApp {
         }
     }
 
-    /// Estimate the stack height and pin the popup window to the
-    /// bottom-right of the primary work area. CPUI does not report a
-    /// laid-out height for a not-yet-presented window, so the height
-    /// is estimated per card (the Gio shell measured real layout).
-    fn layout_popup_window(&mut self, ui: &mut Ui<'_>, cards: &[Card], overflow: usize) {
-        let scale = ui.scale_factor().max(1.0);
-        let Some((left, top, right, bottom)) = winutil::work_area() else {
+    /// Fit the measured content, retaining scrolling only when the physical
+    /// desktop cannot contain it. Never impose a 70% cap or a minimum blank tail.
+    fn layout_popup_window(&mut self, ui: &mut Ui<'_>, content_height: f32) {
+        let Some(work_area) = winutil::work_area() else {
             return;
         };
-        let wa_w = (right - left) as f32 / scale;
-        let wa_h = (bottom - top) as f32 / scale;
-        let mut est: f32 = 12.0;
-        for card in cards {
-            let body = if card.message.is_group && !card.message.sender.is_empty() {
-                format!("{}: {}", card.message.sender, card.message.text)
-            } else {
-                card.message.text.clone()
-            };
-            let lines = ((body.chars().count() as f32 / 46.0).ceil() as u32).max(1);
-            est += 24.0 + lines as f32 * 17.0 + 40.0 + 8.0;
-            if card.status != CardStatus::Idle {
-                est += 18.0;
-            }
-        }
-        if overflow > 0 {
-            est += 26.0;
-        }
-        let width = 380.0f32.min(wa_w);
-        let height = est.min(wa_h * 0.7).max(120.0);
-        let x = (left as f32 / scale) + wa_w - width - 10.0;
-        let y = (top as f32 / scale) + wa_h - height - 10.0;
+        let ((width, height), (x, y)) =
+            toast::geometry(work_area, ui.scale_factor(), content_height);
         if (width - self.popup_size.0).abs() > 0.5 || (height - self.popup_size.1).abs() > 0.5 {
             ui.set_window_size(width, height);
             self.popup_size = (width, height);
+            ui.request_repaint();
         }
         if (x - self.popup_pos.0).abs() > 0.5 || (y - self.popup_pos.1).abs() > 0.5 {
             ui.set_window_position(x, y);
@@ -683,6 +729,9 @@ impl NotifyApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 // ---------------------------------------------------------------------------
 // Entry point.
@@ -737,6 +786,7 @@ pub fn run() {
         last_msg: None,
         editors: HashMap::new(),
         popup_open: false,
+        toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
         started: false,
