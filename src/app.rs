@@ -88,13 +88,14 @@ fn main_options() -> Options {
         .themes(dark_theme(), dark_theme())
 }
 
-fn popup_options() -> Options {
-    Options::new(crate::APP_TITLE)
+fn popup_options(bounds: Option<(i32, i32, i32, i32)>, scale: f32) -> Options {
+    let options = Options::new(crate::APP_TITLE)
         .size(380.0, 240.0)
         .decorations(false)
         // CPUI keeps per-pixel alpha on Windows; blank stack space and gaps
         // must show the desktop, not the opaque dark window background.
         .transparent(true)
+        .click_through(true)
         .always_on_top(true)
         // The no-activate-on-show route that shipped: CPUI maps
         // Options::focused(false) to winit's with_active(false), so
@@ -103,7 +104,15 @@ fn popup_options() -> Options {
         .skip_taskbar(true)
         .resizable(false)
         .appearance(Appearance::Dark)
-        .themes(dark_theme(), dark_theme())
+        .themes(dark_theme(), dark_theme());
+    if let Some(bounds) = bounds {
+        // shortcut: CPUI accepts only logical initial coordinates; mixed-DPI
+        // placement still needs native scale feedback before revealing content.
+        let ((width, height), (x, y)) = toast::geometry(bounds, scale, 240.0);
+        options.size(width, height).position(x, y)
+    } else {
+        options
+    }
 }
 
 fn state_dir() -> PathBuf {
@@ -167,6 +176,7 @@ pub struct NotifyApp {
     status: String,
     editors: HashMap<u64, String>,
     popup_open: bool,
+    popup_ready: bool,
     toasts: ToastStack,
     popup_size: (f32, f32),
     popup_pos: (f32, f32),
@@ -428,13 +438,21 @@ impl App for NotifyApp {
         );
         let has_cards = !self.toasts.items.is_empty();
         if has_cards && !self.popup_open {
-            app.open_window(popup_window(), popup_options());
+            app.open_window(
+                popup_window(),
+                popup_options(
+                    winutil::work_area(&self.monitor),
+                    winutil::system_scale_factor(),
+                ),
+            );
             self.popup_open = true;
+            self.popup_ready = false;
             self.popup_size = (0.0, 0.0);
             self.popup_pos = (0.0, 0.0);
         } else if !has_cards && self.popup_open {
             app.close_window(popup_window());
             self.popup_open = false;
+            self.popup_ready = false;
         }
         if self.want_quit {
             app.quit();
@@ -444,8 +462,9 @@ impl App for NotifyApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if window == popup_window() {
             self.popup_open = false;
+            self.popup_ready = false;
             self.popup_mgr.clear();
-            self.toasts.items.clear();
+            self.toasts = ToastStack::default();
         }
         if window == Window::MAIN && !self.tray_ready {
             // Without a tray icon a closed main window would strand
@@ -587,29 +606,57 @@ impl NotifyApp {
     }
 
     fn popup_ui(&mut self, ui: &mut Ui<'_>) {
+        let motion = ui.theme().motion > 0.0 && winutil::animations_enabled();
+        self.popup_ui_at(ui, Instant::now(), motion);
+    }
+
+    fn popup_ui_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
         let cards = self.popup_mgr.snapshot();
         let overflow = self.popup_mgr.overflow();
-        let now = Instant::now();
-        let motion = ui.theme().motion > 0.0 && winutil::animations_enabled();
         self.toasts.sync(&cards, now, motion);
         let toasts = self.toasts.items.clone();
         let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
         if toasts.is_empty() {
             self.popup_open = false;
+            self.popup_ready = false;
             ui.close_window();
             return;
         }
+        if !self.popup_ready {
+            // CPUI presents/shows before applying frame position/size requests.
+            // Keep ALL content transparent until the native window reports them
+            // back; another layout pass in the same frame is not confirmation.
+            self.popup_ready = ui.window_position().is_none_or(|(x, y)| {
+                let (width, height) = ui.window_size();
+                let tolerance = 1.0 / ui.scale_factor();
+                self.popup_size.0 > 0.0
+                    && (width - self.popup_size.0).abs() <= tolerance
+                    && (height - self.popup_size.1).abs() <= tolerance
+                    && (x - self.popup_pos.0).abs() <= tolerance
+                    && (y - self.popup_pos.1).abs() <= tolerance
+            });
+            if !self.popup_ready {
+                ui.request_repaint();
+            }
+        }
+        let ready = self.popup_ready;
+        ui.set_click_through(!ready);
         let mut open_main = false;
         let mut dismiss_all = false;
+        let mut bulk_hovered = false;
+        let highlighted = self.toasts.highlighted();
+        let presentation_now = self.toasts.time(now);
         let mut stack_height = 0.0;
         let mut footer_height = 0.0;
-        let stack_lift = ui.theme().control_height * 1.5 + 42.0;
+        let footer_slot_height = ui.theme().control_height;
+        let stack_lift = footer_slot_height * 1.5 + 42.0;
         ui.column()
             .w_fill()
             .h_fill()
             .p(6.0)
             .gap(6.0 + stack_lift)
+            .opacity(if ready { 1.0 } else { 0.0 })
             .children(|ui| {
                 // The viewport is bounded by the actual window; its CONTENT is
                 // intrinsic/unbounded vertically, so CPUI measures wrapped text,
@@ -617,8 +664,15 @@ impl NotifyApp {
                 ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
                         for toast in &toasts {
-                            let progress = toast.progress(now, motion);
-                            if (toast.exit.is_none() && progress < 1.0) || toast.exit.is_some() {
+                            let progress = if highlighted {
+                                1.0
+                            } else {
+                                toast.progress(presentation_now, motion)
+                            };
+                            if !highlighted
+                                && ((toast.exit.is_none() && progress < 1.0)
+                                    || toast.exit.is_some())
+                            {
                                 ui.request_repaint();
                             }
                             self.card_ui(
@@ -633,24 +687,42 @@ impl NotifyApp {
                     });
                     stack_height = content.rect().h;
                 });
-                let (_, footer) = ui.row().w_fill().gap(6.0).children_with_response(|ui| {
-                    if overflow > 0 {
-                        if ui
-                            .button(format!("+{} thẻ ngoài stack — mở app", overflow))
-                            .ghost()
-                            .clicked()
-                        {
-                            open_main = true;
+                // Reserve the footer slot even with no actions so a single
+                // toast stays at the same desktop anchor as the bottom of a stack.
+                let (_, footer) = ui
+                    .row()
+                    .w_fill()
+                    .h(footer_slot_height)
+                    .gap(6.0)
+                    .children_with_response(|ui| {
+                        if overflow > 0 {
+                            if ui
+                                .button(format!("+{} thẻ ngoài stack — mở app", overflow))
+                                .ghost()
+                                .clicked()
+                            {
+                                open_main = true;
+                            }
+                        } else {
+                            ui.spacer();
                         }
-                    } else {
-                        ui.spacer();
-                    }
-                    if ui.button("Tắt hết").clicked() {
-                        dismiss_all = true;
-                    }
-                });
+                        if cards.len() > 1 {
+                            let dismiss = ui.button("Tắt hết").response();
+                            bulk_hovered = dismiss.hovered();
+                            dismiss_all = dismiss.clicked();
+                        }
+                    });
                 footer_height = footer.rect().h;
             });
+        if self
+            .toasts
+            .bulk_hover(bulk_hovered && !cards.is_empty() && !dismiss_all, now)
+        {
+            ui.request_repaint();
+        }
+        if let Some(at) = self.toasts.restore_at() {
+            ui.request_repaint_after(at.saturating_duration_since(now));
+        }
         if dismiss_all {
             // Explicit bulk dismissal discards current drafts/overflow, but does
             // not close the manager or disable notifications arriving later.
@@ -660,8 +732,9 @@ impl NotifyApp {
         if open_main {
             ui.open_window(Window::MAIN, main_options());
         }
-        if stack_height > 0.0 && footer_height > 0.0 {
-            self.layout_popup_window(ui, stack_height + footer_height + 18.0 + stack_lift);
+        if stack_height > 0.0 {
+            let footer_extra = footer_height + 18.0 + stack_lift;
+            self.layout_popup_window(ui, stack_height + footer_extra);
         } else {
             // Response rectangles come from the preceding laid-out frame.
             ui.request_repaint();
@@ -678,6 +751,9 @@ impl NotifyApp {
         motion: bool,
     ) {
         let mgr = self.popup_mgr.clone();
+        let highlighted = self.toasts.highlighted();
+        let presentation_now = self.toasts.time(now);
+        let motion = motion && ui.theme().motion > 0.0;
         // Both modes cap history, leaving the header/composer and next toast
         // outside its scroll. Use the desktop, never the resized popup height.
         let history_max_height = winutil::work_area(&self.monitor)
@@ -698,7 +774,7 @@ impl NotifyApp {
         let mut send = false;
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
-        let dimmed = toast.is_some_and(|t| t.dimmed(now));
+        let dimmed = toast.is_some_and(|t| t.dimmed(presentation_now));
         let theme = ui.theme();
         let content_height = toast.map_or(0.0, |t| t.content_height);
         let focus_editor = toast.is_some_and(|t| t.focus_editor);
@@ -715,19 +791,22 @@ impl NotifyApp {
         let mut hovered = false;
         let mut editor_resp = None;
         let mut measured_height = 0.0;
+        let (dim, height, animating) = self
+            .toasts
+            .items
+            .iter_mut()
+            .find(|t| t.card.id == card.id)
+            .map_or((0.0, content_height, false), |t| {
+                t.visuals(presentation_now, motion)
+            });
+        if animating && !highlighted {
+            ui.request_repaint();
+        }
         ui.key(card.id, |ui| {
-            let transition = cpui::Motion::new(if motion { 0.18 } else { 0.0 });
-            let dim = ui.animate_with("dim", if dimmed { 1.0 } else { 0.0 }, transition);
+            let dim = if highlighted { 0.0 } else { dim };
             let text_opacity = 1.0 - 0.5 * dim;
             // Container opacity multiplies its surface as well as its children.
             let surface_opacity = (1.0 - 0.9 * dim) / text_opacity;
-            // CPUI scalar duration scales with distance. A fixed 200 logical px
-            // range gives 180 ms at that distance and continuous retargeting.
-            let height = if content_height > 0.0 {
-                ui.animate_with("height", content_height / 200.0, transition) * 200.0
-            } else {
-                0.0
-            };
             let (_, response) = ui
                 .card()
                 .w_fill()
@@ -884,7 +963,7 @@ impl NotifyApp {
         }
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
             if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
-                toast.content_height = measured_height;
+                toast.measure_height(measured_height, presentation_now, motion);
                 ui.request_repaint();
             }
             if !expanded && previews_measured && (newest_height - compact_height).abs() > 0.5 {
@@ -899,12 +978,17 @@ impl NotifyApp {
                     toast.expanded = true;
                     toast.focus_editor = true;
                 }
-                toast.interact(hovered, now);
-                if collapse || expand || toast.dimmed(now) != dimmed {
-                    ui.request_repaint();
+                if !highlighted {
+                    toast.interact(hovered, now);
+                    if toast.dimmed(now) != dimmed {
+                        ui.request_repaint();
+                    }
+                    if let Some(at) = toast.dim_at.filter(|&at| at > now) {
+                        ui.request_repaint_after(at.duration_since(now));
+                    }
                 }
-                if let Some(at) = toast.dim_at.filter(|&at| at > now) {
-                    ui.request_repaint_after(at.duration_since(now));
+                if collapse || expand {
+                    ui.request_repaint();
                 }
             }
         }
@@ -930,11 +1014,12 @@ impl NotifyApp {
     /// Fit the measured content, retaining scrolling only when the physical
     /// desktop cannot contain it. Never impose a 70% cap or a minimum blank tail.
     fn layout_popup_window(&mut self, ui: &mut Ui<'_>, content_height: f32) {
-        let Some(work_area) = winutil::work_area(&self.monitor) else {
+        let Some(bounds) = winutil::work_area(&self.monitor) else {
+            // Without desktop geometry, retain the system-default fallback.
+            self.popup_ready = true;
             return;
         };
-        let ((width, height), (x, y)) =
-            toast::geometry(work_area, ui.scale_factor(), content_height);
+        let ((width, height), (x, y)) = toast::geometry(bounds, ui.scale_factor(), content_height);
         if (width - self.popup_size.0).abs() > 0.5 || (height - self.popup_size.1).abs() > 0.5 {
             ui.set_window_size(width, height);
             self.popup_size = (width, height);
@@ -1007,6 +1092,7 @@ pub fn run() {
         status,
         editors: HashMap::new(),
         popup_open: false,
+        popup_ready: false,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),

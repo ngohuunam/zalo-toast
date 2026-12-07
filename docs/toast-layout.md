@@ -1,6 +1,164 @@
 # Giới hạn nội dung toast
 
-Cập nhật 2026-12-07; package 0.1.0. Workspace `D:/Code/zrust-notify-cpui`. Agent ZCode, ref `zcode/20261207-100038`. Bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+Cập nhật 2026-12-07; package 0.1.0. Workspace `D:/Code/zrust-notify-cpui`. Agent ZCode, ref `zcode/sess_4e369311-ad14-4d9b-9109-b6fe85fe43f7`. Contract giữ vị trí toast đơn ở đầu là hiện tại và đính chính phần bỏ slot của TOAST-017; bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+
+## Sửa vị trí toast đơn khi ẩn Tắt hết — 2026-12-07
+
+Contract hiện tại: Tắt hết vẫn chỉ render khi `cards.len() > 1`, overflow vẫn hiện độc lập. Luôn giữ một slot footer cao `theme.control_height` và khe `6 + 1,5 × control_height + 42` logical px, kể cả khi không có action. Slot rỗng trong suốt và không tạo nút ẩn. Cộng cùng phần chiều cao vào geometry để đáy toast đơn trùng đáy stack khi có nút; vẫn neo cửa sổ vào work-area đã chọn.
+
+Regression pixel/offscreen `single_toast_keeps_the_same_desktop_anchor_when_dismiss_all_is_hidden` fail trước sửa: đáy toast đơn y1026, stack y898, lệch128 logical px với nút32. Sau sửa kiểm 1 → 2 → 1 toast ở nút32/48, đáy desktop không đổi (sai số tối đa1 logical px), slot rỗng alpha0 và nút ẩn khỏi accessibility. Windows MSVC: `cargo test --locked --offline --target-dir target/toast-taskbar --bin zrust-notify-cpui app:: -- --test-threads=1` đạt **54/54 pass**, 0 failed/ignored; `cargo check --locked --offline --target-dir target/toast-taskbar --lib --bins` pass. Đây là renderer offscreen; chưa xác minh desktop GUI/mixed-DPI trực tiếp.
+
+Release Windows MSVC: `cargo build --release --locked --offline --target-dir target/settings-final` pass (14,89 giây theo Cargo), executable `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, 6.579.712 byte, timestamp 2026-12-07 22:54:26 +07:00. `cargo fmt --check` pass. Chưa deploy/restart process đang chạy ở `dist`; cần thoát bản cũ rồi mở executable mới để nhận sửa.
+
+Quy tắc bỏ footer/gap/clearance khi nút ẩn của TOAST-017 bên dưới đã bị thay thế bởi yêu cầu giữ vị trí này. Các kết quả cũ giữ làm lịch sử.
+
+## TOAST-017 — work-area và footer theo thẻ live — 2026-12-07 (lịch sử phần bỏ slot trống)
+
+Agent **ZCode**, ref `zcode/sess_4e369311-ad14-4d9b-9109-b6fe85fe43f7`; package **0.1.0**. Đây là contract hiện tại; bằng chứng bên dưới giữ nguyên theo từng revision lịch sử. Kiểm TOAST-017 ngày 2026-12-07 trên Windows MSVC được ghi dưới đây.
+
+**Đính chính hiện tại:** neo popup vào **work-area màn hình đã chọn** để tránh vùng taskbar/đồng hồ. Cả `popup_options` trước `open_window` lẫn `layout_popup_window` sau đo layout đều lấy `winutil::work_area`, không dùng `monitor_bounds`/`rcMonitor`. Với work-area physical `(left,top,right,bottom)` và scale `s`, `x=right/s-width`, `y=bottom/s-height`; right/bottom exclusive, không trừ1. Width tối đa380 logical px, height clamp1..work-area height/scale. Không lề ngoài; padding trong6 logical px. Bootstrap size/position, DPI hệ thống rồi scale thực và readiness feedback trước reveal vẫn áp dụng; history cap tiếp tục theo work-area màn hình chọn. Monitor không còn thì fallback primary theo lựa chọn sẵn có. Không suy frame0 mixed-DPI hoặc taskbar live từ geometry/offscreen.
+
+**Tắt hết và footer:** số đếm là `cards.len()` từ snapshot Manager gồm các thẻ hội thoại live. Một thẻ chứa nhiều tin vẫn chỉ là một thẻ; snapshot đã rời Manager và còn vẽ exit không được tính. Tắt hết chỉ render khi `cards.len() > 1`. Footer render khi `cards.len() > 1 || overflow > 0`; overflow mở form vẫn hiện độc lập dù nút ẩn. Không footer thì không dành chiều cao footer, gap hoặc clearance cho stack. Có footer (kể cả overflow-only) thì giữ khe `6 + 1,5 × control_height + 42` logical px: nút32 cho96, nút48 cho120; cộng cùng phần nâng `1,5 × control_height + 42` vào content height, giữ khoảng trống alpha0. Nút ẩn trả hovered=false qua nhánh `bulk_hover(..., false, ...)` sẵn có, nên leave/grace2 giây và restore tiếp tục bình thường; không giữ pause kẹt hoặc tạo đường reset timer mới. Manager rỗng vẫn dùng đường giải phóng pause hiện có.
+
+**Đã nói sai → contract mới:** “neo toàn màn hình/`rcMonitor`, tính cả taskbar” của TOAST-016 và “luôn có nút Tắt hết/footer/clearance” trước đây đã **bị thay thế**. Chỉ initial placement trước frame native đầu và cơ chế readiness của các revision đó còn áp dụng. Các con số53/53, bounds/work-area đo thật và release artifact cũ dưới đây là bằng chứng lịch sử, không xác nhận TOAST-017.
+
+Lệnh tái lập kiểm TOAST-017 từ bất kỳ CWD nào trong PowerShell:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/toast-taskbar --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/toast-taskbar --bin zrust-notify-cpui winutil::tests -- --test-threads=1 --nocapture
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/toast-taskbar --lib --bins
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+**Kết quả kiểm TOAST-017, 2026-12-07, Windows MSVC:** `app::` chạy **53/53 pass**, 0 failed/ignored (**11,39 giây** test execution theo Cargo ở lần chạy cuối sau khi thêm case overflow-only). Regression bao gồm một thẻ/nhóm nhiều tin/2 hội thoại, giảm từ2 còn1 khi toast cũ vẫn trong exit, nút ẩn nhả bulk-hover và khôi phục clock, không giữ đuôi trống khi nút ẩn, overflow-only vẫn hiện link nhưng ẩn nút, overflow footer và clearance khi footer có mặt. `winutil::tests` chạy **3/3 pass**, 0 failed/ignored (**0,01 giây**); native enumeration thấy DISPLAY1 work-area `(0,0,1920,1032)` và DISPLAY2 `(0,1080,1920,2112)` physical px. Geometry tests áp dụng đúng work-area ở các scale1/1,25/1,5/2 và cả tọa độ âm; đây là kiểm logic/offscreen, không xác nhận HWND popup trên desktop thật.
+
+`cargo check --lib --bins` exit0 (**1,38 giây** theo Cargo), `cargo fmt --check` và `git diff --check` exit0. Chỉ target `x86_64-pc-windows-msvc` có cài. Không chạy release build, deploy, launch/restart app, GNU cross-build hoặc Linux/macOS library/stub tests. **Chưa xác minh live** vị trí popup với taskbar/đồng hồ, z-order shell hoặc mixed-DPI; việc enum monitor thật chỉ xác nhận dữ liệu work-area đầu vào. Không full suite, commit hoặc push.
+
+**Đã nói sai → đúng / lỗi test trung gian:** lần đầu regression exit-snapshot kỳ vọng exit animation trong lúc bulk-hover đang pause; behavior hiện có loại removal khỏi presentation khi pause, nên tách thành test “nút ẩn khi snapshot exit còn tồn tại” và test hover-release riêng. Lần đầu test hover-release chưa di chuyển pointer vào nút nên `restore_at` vẫn mang thời điểm cũ; harness nay lấy accessibility bounds, hover nút thật qua CPUI rồi mới giảm count. Một lệnh exploratory `winutil::tests` lọc trong `--lib` chạy0 tests và không được tính; lệnh đúng dùng `--bin zrust-notify-cpui`, chạy đủ3 tests. Các lần exact harness fail này đã được sửa và final runs ở trên pass; không hạ/xóa/skip assertions.
+
+**Matrix đã kiểm:** một thẻ một tin; một thẻ nhiều tin; hai hội thoại live; từ hai xuống một live khi exit snapshot còn vẽ; bulk-hover được giải phóng khi nút ẩn; overflow-only với1 live vẫn hiện link và ẩn nút; không footer không giữ đuôi; có footer giữ khe96/120; initial Options và layout đo thật neo work-area ở các scale/tọa độ âm. Chưa kiểm live taskbar/đồng hồ hoặc mixed-DPI nhiều màn hình.
+
+**Chưa làm / chưa verify:** không chạy release build, deploy/launch/restart app, GNU cross-build hoặc Linux/macOS library/stub. Chưa xác minh live z-order với taskbar/đồng hồ, popup trên hai màn hình DPI khác nhau, IME/click-through hoặc node live. Đã đọc `docs/resource-monitor.md`, giữ nguyên vì không đổi bộ đo/counters/CLI hoặc benchmark; đã đọc `docs/message-actions-plan.md`, giữ nguyên vì không triển khai reaction/quote hoặc đổi backend/action contract, kế hoạch đã dẫn tới layout hiện hành ở tài liệu này.
+
+## Neo cửa sổ vào mép toàn màn hình ngay khi tạo — 2026-12-07
+
+**LỊCH SỬ — TOAST-016: phần neo full-screen/rcMonitor đã bị TOAST-017 thay thế bằng work-area; không dùng quy tắc taskbar hoặc luôn có footer dưới đây cho hiện tại. Kết quả đo/test/build giữ nguyên làm bằng chứng của revision cũ.**
+
+Agent ZCode, ref `zcode/sess_326d20c0-c9cb-4da4-a699-3ccb9bc36f55`; package **0.1.0**. Mục này thay quy tắc work-area/lề10 của geometry ở các mục lịch sử bên dưới.
+
+**Yêu cầu và đường sửa:** mép phải/dưới của cửa sổ toast trùng biên toàn màn hình đã chọn, gồm phần taskbar/system tray. `winutil::Monitor.bounds` lấy `GetMonitorInfoW.rcMonitor`, còn `work_area`/`rcWork` giữ riêng cho history cap. `toast::geometry` bỏ lề ngoài10 logical px; `(x+width)*scale=right`, `(y+height)*scale=bottom`. RECT dùng right/bottom exclusive: không trừ thêm1 để tìm pixel cuối, nếu trừ sẽ hở1 physical px. Width=min(380 logical px, screen width/scale), height=ceil(content height) clamp1..screen height/scale. Nội dung vượt chiều cao vẫn cuộn. Padding root6 logical px, clearance `6+1,5×button_height+42`, reply/history/timers không đổi; footer cũng theo điểm neo mới nên không giữ vị trí work-area cũ.
+
+`popup_options(bounds, scale)` truyền `.size(...)` và `.position(...)` ngay trước `AppControl::open_window`, dùng height bootstrap240 logical px đã clamp. CPUI ghim rev `d16c826` nhận position theo logical px và tạo HWND hidden trước frame đầu; `Ui::set_window_position` riêng lẻ là quá trễ vì View::frame present/show trước apply frame output. Windows layered presenter giữ nguyên native position khi present. Scale bootstrap lấy `GetDpiForSystem()/96`, fallback1 khi API trả0; chỉ bật feature `Win32_UI_HiDpi` của windows-sys0.59 đã có, không thêm crate/đổi lockfile. Cửa sổ vẫn chờ native feedback để reveal theo cơ chế TOAST-015, sau đó geometry đo thật dùng `Ui::scale_factor()`.
+
+**Giới hạn DPI/taskbar:** AppControl không có getter scale; CPUI pin không có initial physical-position/native pre-show hook. winit0.30.13 tạo HWND với CW_USEDEFAULT, lấy DPI của HWND đó rồi chuyển tọa độ logical ban đầu, nên DPI hệ thống chỉ là bootstrap best-effort; không bảo đảm native frame0 đúng tuyệt đối khi mixed-DPI. Readiness gate giữ nội dung alpha0 tới khi window position/size thật khớp trong1 physical px. `rcMonitor` cho phép cửa sổ chồng vùng taskbar, không chứng minh thứ tự z-order so với taskbar hay shell khác. Không sửa CPUI cache hoặc thêm hook/thread/delay.
+
+Lệnh PowerShell từ bất kỳ CWD nào; không deploy/launch app:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui winutil::tests -- --test-threads=1 --nocapture
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib --bins
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --release --lib --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+**Bằng chứng 2026-12-07, Windows MSVC:** regression mới `geometry_anchors_to_the_last_screen_pixel_at_every_scale` fail trước sửa, exit101, vì mép phải còn hụt10 logical px. Sau sửa **53/53 scoped tests pass** = app/offscreen/helpers **50** (**11,44 giây** execution theo Cargo) + winutil **3** (**0,02 giây**),0 failed/ignored. Bao phủ initial options trước mở, geometry DPI100/125/150/200%, negative-origin, màn hình nhỏ và content quá cao; các regression readiness/reopen/pixel/focus/draft/clearance/monitor cũ pass. Native enumeration thật báo DISPLAY1 bounds `(0,0,1920,1080)`, work-area `(0,0,1920,1032)` và DISPLAY2 bounds `(0,1080,1920,2160)`, work-area `(0,1080,1920,2112)` physical px. Chênh48 physical px là số đo môi trường này, không hard-code vào app. `cargo check --lib --bins` exit0 (**26,55 giây** theo Cargo).
+
+Release Windows MSVC locked/offline library+binary **exit0, 1 phút36 giây** theo Cargo ngày2026-12-07; executable `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`. Chưa deploy hoặc thay process đang chạy; dùng menu **Thoát** bản cũ trước khi mở artifact mới và kiểm `.env` cạnh executable. Không copy/đọc credential.
+
+**Sai → đúng:** chỉ dùng alpha0 hoặc `Ui::set_window_position` không đặt native frame đầu; cần initial Options position. `rcWork` trừ taskbar và lề10 không khớp mép toàn màn hình; dùng `rcMonitor`, bỏ lề ngoài nhưng giữ padding trong6. Không tuyên bố frame0 mixed-DPI được bảo đảm bằng GetDpiForSystem hoặc coi offscreen là kiểm desktop.
+
+**Điều kiện dừng:** fail/0 tests, initial options thiếu position, mép phải/dưới lệch bounds, readiness reveal trước feedback, mất draft hoặc history cap bị đổi sang full bounds phải điều tra. **Chưa làm / chưa verify:** chưa GUI/compositor/taskbar stacking, hai màn hình mixed-DPI live, node/IME hoặc full suite/core tests độc lập không đổi. Chỉ target `x86_64-pc-windows-msvc` được cài; Windows GNU dùng chung source GUI nhưng chưa build, Linux/macOS chỉ library/stub chưa kiểm lại. Không deploy/restart/launch/đọc credential, stage/commit/push. `docs/resource-monitor.md` và `docs/message-actions-plan.md` không đổi vì không sửa bộ đo hoặc triển khai reaction/quote. Các mục dưới là lịch sử.
+
+## Chặn nhá sai vị trí khi mở popup — 2026-12-07
+
+Agent ZCode, ref `zcode/sess_7d869a54-a150-4907-ad99-efc07e9a98ae`; package **0.1.0**.
+
+**Nguyên nhân:** `popup_options` tạo cửa sổ ở vị trí mặc định của hệ thống. CPUI ghim rev `d16c826` tạo HWND ẩn nhưng `View::frame` gọi draw/present rồi show trước khi áp dụng `FrameOutput.window_position/window_size`. Trong app, geometry còn đợi response rect từ layout. Vì vậy cả card và footer có thể được paint ở vị trí mặc định trước khi di chuyển xuống góc màn hình. Đây không phải animation slide ngang12 logical px của card.
+
+**Đường sửa:** `NotifyApp.popup_ready` bắt đầu false ở mỗi lần mở popup và reset khi stack rỗng/close. Root column gồm stack **và footer Tắt hết** có opacity0 trong lúc vẫn render/đo layout; cửa sổ bắt đầu click-through và giữ như vậy khi chờ. Chỉ mở opacity1 và trả tương tác khi `Ui::window_position` cùng `Ui::window_size` thực khớp geometry đã yêu cầu, sai số tối đa **1 physical px** (`1 / scale` logical px). Một layout pass khác trong cùng frame không đủ xác nhận. Sau lần hiện đầu, latch giữ true để arrival/expand/height animation không làm cả stack nhấp nháy. Không hard-code tọa độ hoặc thêm delay/thread/dependency. Không đọc được work-area hoặc host không báo vị trí thì giữ fallback cũ; không để cửa sổ vô hình vô hạn vì thiếu thông tin geometry.
+
+GUI ứng dụng chỉ có Windows, source chung cho MSVC/GNU; Linux/macOS là library/stub, không có cửa sổ toast riêng cần vá. Không sửa CPUI checkout/cache hoặc nâng dependency. Geometry âm/DPI và chọn monitor dùng đường sẵn có.
+
+Lệnh PowerShell từ bất kỳ CWD nào; không deploy/launch app:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui winutil::tests -- --test-threads=1
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib --bins
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --release --lib --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+**Bằng chứng trước/sau:** regression `first_popup_paint_waits_for_native_position_and_size` fail trước sửa, **frame0/scale1 có pixel khác alpha0**, exit101. Sau sửa, **51/51 scoped tests pass** ngày2026-12-07 trên Windows MSVC = app/offscreen/helpers **48** (**8,60 giây** execution theo Cargo) + winutil **3** (**0,01 giây**), không failed/ignored. Hai test mới giữ feedback vị trí trễ qua nhiều frame, kiểm mọi pixel alpha0 trước xác nhận cả size lẫn position, bật tương tác sau reveal, scale1/1,25/2 và motion bật/tắt; mở lại sau hết stack hoặc close vẫn staging và giữ nháp. Arrival sau reveal vẫn có pixels. Các regression cũ giữ reply/focus/nháp/history/fade/height/scroll/footer/monitor và geometry negative-origin. Đây là feedback mô phỏng quanh CPU renderer thật, **không phải quan sát HWND/compositor live** hoặc thử hai màn hình mixed-DPI thật.
+
+`cargo check --lib --bins` exit0 (**3,26 giây**), fmt/whitespace pass. Release locked/offline library+binary **exit0, 20,26 giây** theo Cargo; artifact `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.579.712 byte**, timestamp **2026-12-07 18:35:59 +07:00**, SHA256 `db0794425187afcb06bd43e589de18e4887670f116a21dea62361f96c6f6796c`. Executable đang chạy ở `dist` được giữ nguyên; muốn dùng bản mới, thoát app cũ rồi mở artifact mới và kiểm `.env` cạnh executable. Không đọc/copy credential.
+
+**Sai → đúng / lỗi trung gian:** đặt `.disabled(true)` lên root làm CPUI không đăng ký interactive response rect cần cho phép đo, popup_size giữ0; bỏ disabled và dùng native click-through trong staging, giữ opacity0 và toàn bộ assertions. Lần app run đầu sau đó **47/48 pass**: fixture mới set draft trong Manager sau khi UI đã có editor buffer rỗng, nên UI flush buffer đúng thiết kế. Chuyển việc chuẩn bị draft lên trước frame đầu để kiểm bảo toàn nháp đã tồn tại, giữ nguyên assertion và chạy lại đủ48 pass; không sửa logic draft hoặc hạ/xóa/skip test.
+
+**Điều kiện dừng:** 0 tests/fail, pixel xuất hiện trước native feedback, chỉ position đúng nhưng size cũ đã hiện, không reveal sau khi feedback khớp, click-through không tắt hoặc popup mở lại dùng readiness cũ đều phải điều tra. **Chưa làm / chưa verify:** không full suite hoặc tests độc lập engine/cards/settings/resource-monitor, không GUI Windows thật/IME/node live hoặc mixed-DPI nhiều màn hình; chỉ cài target `x86_64-pc-windows-msvc`, chưa build GNU/Linux/macOS. Không deploy/restart app, stage/commit/push. `docs/resource-monitor.md` và kế hoạch message actions giữ nguyên vì không đổi bộ đo hay reaction/quote; package/dependency/schema đĩa không đổi. Các mục dưới là lịch sử trước sửa nhá frame đầu.
+
+## Chặn delivery lặp trong toast đang mở — 2026-12-07
+
+`src/cards.rs::Manager::add_inner` nay kiểm `message_id` khác rỗng trong toàn bộ history của card đã khớp đầy đủ `Message::same_conversation` (account/conversation/user-group/namespace/private route). Nếu đã có, trả lại card ID ngay dưới mutex, không append/clone history, đổi latest message/reply provenance, tăng count/overflow hoặc phát `on_change`. Vì count không đổi nên ToastStack không reset entry/dim deadline; draft/send/idem/error cũng không bị sửa. Không thêm state/dependency hoặc đổi schema trên đĩa. Guard tồn tại trong đời thẻ active; sau dismiss/clear/cap/send completion thì history thẻ đó không còn làm dedupe. Engine vẫn chịu trách nhiệm replay state lâu dài.
+
+Tin cùng text nhưng ID khác là hai tin thật và phải giữ cả hai; ID rỗng không dùng để dedupe theo text. Nhóm đổi sender vẫn gom đúng hội thoại; account/loại nhóm/conversation/provenance khác vẫn cách ly. GUI duy nhất là Windows, gồm native MSVC và Windows GNU từ `scripts/build-cross.sh`; Linux/macOS chỉ có core library/stub. Sửa ở Manager chung, không có renderer/adapter riêng khác cần vá.
+
+**Bằng chứng trước/sau:** hai exact regressions mới ở Manager và UI đều fail trước sửa source (exit101, count3 thay vì2). Sau guard, **70/70 scoped tests pass** trên Windows MSVC ngày2026-12-07: cards **23** (**0,06 giây** execution theo Cargo), app/offscreen/helpers **46** (**6,44 giây**), engine streaming/restart **1** (**0,08 giây**); không failed/ignored. `cargo check --lib --bins` exit0 (**3,19 giây**). Baseline và các lần exact render lại không cộng thêm vào70. Fixtures cũ mô phỏng tin mới nhưng reuse ID được cấp ID mới, giữ nguyên mọi assertions về count/history/nháp/idem/timer, không hạ/xóa/skip test.
+
+- Manager regression replay cả tin mới nhất lẫn tin cũ sau một arrival khác; giữ nguyên Arc/history/latest/draft/Sending/idem/overflow, không phát change callback, send success không bị replay giữ card lại. Tám thread giao cùng ID chỉ nhận một entry; hai ID khác hoặc hai ID rỗng cùng text vẫn được giữ.
+- UI regression giữ cùng một CPUI Context qua ảnh → text ba dòng → replay text/ảnh/text khi toast đang hiện. Cả compact/expanded có đúng2 entries và một cụm text; giữ focus/draft/expanded/entered/dim deadline và toàn bộ pixels/kích thước. Một ID mới cùng body được thêm thành entry thứ3. Đã xem ảnh offscreen `target/toast-replay-renders/live-replay-compact.png` và `live-replay-expanded.png`: header2 tin, một ảnh và một cụm ba dòng; expanded giữ composer/nháp. Đây là renderer offscreen, không phải test GUI desktop.
+
+Lệnh PowerShell từ bất kỳ CWD nào, dùng output hiện có; không deploy/launch app:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests::streaming_invalid_unknown_self_backlog_and_restart -- --exact
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib --bins
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --release --lib --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+# Tạo lại BMP bằng exact regression; biến chỉ bật xuất ảnh offscreen.
+$env:ZRUST_POPUP_RENDER_DIR = 'D:/Code/zrust-notify-cpui/target/toast-replay-renders'
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app::tests::live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts -- --exact --test-threads=1
+Remove-Item Env:ZRUST_POPUP_RENDER_DIR
+```
+
+Release Windows MSVC locked/offline **exit0, 18,61 giây** theo Cargo, gồm library và binary; executable `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.579.712 byte**, timestamp local **2026-12-07 14:32:23 +07:00**, mới hơn source `src/cards.rs`. SHA256 `0bc515cfe6a3fba1ed0a7860743eb0610a5cc2a357dc01b026e65f6dd2b10575`. Final `cargo fmt --check` và `git diff --check` pass. Không deploy/restart/launch hoặc copy/đọc `.env`. Muốn áp dụng vào app đang chạy, dùng menu **Thoát** rồi mở executable mới; kiểm cấu hình cạnh executable vì loader không đọc từ CWD. Nếu executable bị khóa khi rebuild, dùng output khác, không tự kill app hoặc ghi đè credential.
+
+**Sai → đúng / giới hạn kết luận:** ảnh báo lỗi có header4 tin và ba entry text lặp; đó là dấu hiệu count/history, chưa phải bằng chứng CPUI paint lặp một entry. Source và regression chứng minh Manager trước vá chấp nhận lại cùng identity. SSE vốn serial và đã dedupe account/conversation/msgId trong một Session; không đổi parser/cursor/ack. Chưa có payload/IDs live để khẳng định đường phát sinh delivery trong ảnh. Hai ID khác nhau cùng text không bị xóa chỉ vì trông giống nhau. Queued `AppMsg::Arrived` cũ chưa có epoch, nên session replacement vẫn là tuyến delivery cũ tiềm năng; thay đổi này chỉ chặn replay cùng ID trong thẻ, không mở rộng sửa vòng đời session.
+
+**Điều kiện dừng:** 0 tests/fail, thiếu regression mới, replay làm tăng count/thay latest/reset deadline/mất nháp hoặc pixel khác, hai ID thật bị nuốt, provenance bị trộn hoặc build fail đều phải điều tra. **Chưa làm / chưa verify:** không full suite/settings/resource-monitor độc lập, GUI Windows thật/compositing/IME/DPI, node live hoặc trigger chính xác của ảnh. Chỉ cài `x86_64-pc-windows-msvc`; GNU/Linux/macOS chưa build/test hoặc cài thêm target, không suy cross-build từ test core trên MSVC. Không stage/commit/push. `docs/resource-monitor.md` và kế hoạch message actions giữ nguyên vì không đổi công cụ đo hoặc triển khai reaction/quote; package vẫn0.1.0. Các mục dưới là lịch sử trước guard này.
+
+## Hover Tắt hết và pause-resume — 2026-12-07
+
+Hành vi hiện tại trong `src/app/toast.rs` và `src/app.rs`, package **0.1.0**:
+
+- Hover đúng nút **Tắt hết** làm mọi toast hiện rõ bình thường. `ToastStack.paused_at` giữ presentation clock; deadline riêng và phase fade/height/entry/exit đang chạy không trôi. Chỉ phủ opacity/progress hiển thị, không thay Card/draft/history/send state hoặc retarget fade gốc về sáng.
+- Rời nút đặt `restore_at = now + 2 giây`, vẫn giữ rõ và giữ phase cũ trong grace. Đúng hạn khôi phục từng toast bằng cách dịch entered/exit/dim_at và last của transition theo thời gian pause. Toast đã mờ lại mờ; toast đang countdown hoặc giữa transition tiếp tục phần còn lại; expanded vẫn expanded/rõ. Hover lại trong grace hủy restore, giữ phase snapshot ban đầu.
+- Tin mới và tin gom vào hội thoại đang có vẫn cập nhật Manager/Toast Card thật. `pending_bright` giữ **7 giây** trong hover; bắt đầu đếm ngay khi rời nút, nên **2 giây grace nằm trong 7 giây** và khi khôi phục còn **5 giây** nếu không re-enter. Re-enter giữ phần còn lại, không reset về7. Tin mới tới trong grace tính7 giây từ arrival. Thẻ mới trong hover hiện đầy đủ, không chạy lại entry sau restore.
+- Khi pause, thẻ bị dismiss/completion/cap mới loại khỏi presentation ngay; chỉ những exit đã bắt đầu trước pause được giữ phase. Regression bơm **50 hội thoại mới** vào stack có **5 active + 1 exit cũ**: Manager luôn5, presentation luôn6, sau restore/exit còn5; không tích lũy snapshot bị đóng băng. Tắt hết vẫn clear nháp/overflow, không close Manager; snapshot rỗng giải phóng pause và cho exit cuối kết thúc. Close popup reset toàn ToastStack để thông báo tương lai không nhận state cũ.
+- CPUI ở git rev ghim chỉ cho animate_with, không có API pause native animator. `Toast.dim`/`height` nay giữ scalar `Transition { from, to, progress, shown, last }`, dùng **cpui::Easing::EaseOut** và cùng mốc **180 ms/full opacity range**, **180 ms/200 logical px height**. Không đổi layout/geometry/footer/history cap, dependencies hoặc schema đĩa. `measure_height` retarget ngay lúc nhận intrinsic measurement; trước phép đo đầu vẫn fit tự nhiên. Chỉ request repaint trong transition đang chạy/không pause; grace/deadline dùng request_repaint_after. Button hover animation CPUI vẫn hoạt động bình thường.
+
+Kiểm cuối ngày **2026-12-07**, Windows MSVC: **45/45 scoped app/offscreen + helpers pass**, **0 failed/ignored**, **10,90 giây** execution, **13,11 giây** compile theo Cargo. Bảy regression mới: mixed deadlines/expanded; phase fade/height/entry/exit; arrivals/gom/grace/re-entry/draft; bounded snapshots khi vượt cap; pixel toàn stack + idle wake; popup close/reset; retarget sau idle. Các assertion cũ về reply/completion/focus/history/scroll/reduced motion/clearance giữ nguyên và pass. `cargo check` exit0 (**1,96 giây**), fmt/whitespace pass. Không cộng số này với các bằng chứng lịch sử.
+
+Lệnh PowerShell từ bất kỳ CWD nào, dùng output debug sẵn có; không deploy/launch:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+**Sai → đúng / lỗi đã gặp:** chỉ clone Toast hoặc đổi target animator gốc về sáng không giữ phase fade/height. Transition mới phải reset last=now khi retarget, tránh cộng cả quãng idle trước deadline vào fade180ms; regression nhảy trực tiếp từ frame đã ổn định tới deadline7s, incoming/height sau idle giữ mức trung gian. Chiều cao phải retarget ngay ở lúc nhận phép đo: dời sang frame render sau làm target đo lại liên tục reset progress về0; lần app run trung gian **42/44 pass** đã bắt lỗi này, sửa source rồi **44/44**, cuối cùng thêm regression overflow thành **45/45**. Pixel harness ban đầu borrow snapshot qua lần render tiếp gây E0502; giữ bản sao pixel độc lập để so. Harness native button hover không được lặp cùng timestamp để chờ animation kết thúc: CPUI advance bằng frame delta có clamp, nên cho clock chạy từng16ms trước kiểm idle; giữ nguyên assertion không busy-loop, không hạ/xóa/skip test.
+
+**Điều kiện dừng:** fail/0 tests/thiếu bảy regression mới, mất nháp/tin hoặc reset timer vì double sync, re-enter restart7, restore trước/sau sai mốc2s, snap fade sau idle, snapshot tăng theo arrivals khi hover lâu, hoặc repaint không dừng sau settle đều cần điều tra. **Chưa làm / chưa verify:** không full suite, release build/deploy/restart, GUI Windows/compositing/IME/resize/DPI hoặc node live; ảnh/pixel chỉ là renderer offscreen, không coi là desktop test. Windows MSVC đã compile/test; Windows GNU dùng chung source GUI nhưng chỉ MSVC được cài nên chưa cross-build; Linux/macOS chỉ library/stub không đổi, không chạy lại hoặc cài thêm target. Engine/cards/settings/resource-monitor độc lập không đổi nên không kiểm lại. Không đọc credential, stage/commit/push hoặc sửa kế hoạch reaction/quote. Các mục native animator và số test/build phía dưới là lịch sử triển khai trước bulk pause.
 
 ## Kiểm mới trước commit monitor/startup/version — 2026-12-07
 

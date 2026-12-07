@@ -142,6 +142,7 @@ impl Manager {
 
     /// Update an active conversation's card, or append one, and return its ID.
     /// Updates keep the card's position, draft and send lifecycle.
+    /// Replayed nonempty message IDs already in that card are a no-op.
     /// When the stack is full the oldest card is dropped first (a send
     /// already in flight for it simply completes into a card that no
     /// longer exists).
@@ -179,6 +180,11 @@ impl Manager {
                     .iter_mut()
                     .find(|c| !c.demo && c.message.same_conversation(&msg))
                 {
+                    if !msg.message_id.is_empty()
+                        && card.messages.iter().any(|m| m.message_id == msg.message_id)
+                    {
+                        return card.id;
+                    }
                     Arc::make_mut(&mut card.messages).push(msg.clone());
                     card.message = msg;
                     card.message_count = card.message_count.saturating_add(1);

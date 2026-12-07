@@ -262,6 +262,52 @@ pub(super) const EXIT: Duration = Duration::from_millis(140);
 pub(super) const ARRIVAL_BRIGHT: Duration = Duration::from_secs(7);
 pub(super) const LEAVE_BRIGHT: Duration = Duration::from_secs(2);
 
+// Match CPUI's scalar EaseOut transition, but keep its clock in presentation
+// state so bulk hover can freeze a partially completed fade or height change.
+#[derive(Clone)]
+struct Transition {
+    from: f32,
+    to: f32,
+    progress: f32,
+    shown: f32,
+    last: Instant,
+}
+
+impl Transition {
+    fn new(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            to: value,
+            progress: 1.0,
+            shown: value,
+            last: now,
+        }
+    }
+
+    fn step(&mut self, target: f32, now: Instant, motion: bool, range: f32) -> f32 {
+        if self.to != target {
+            self.from = self.shown;
+            self.to = target;
+            self.progress = 0.0;
+            self.last = now;
+        }
+        let duration = 0.18 * (self.to - self.from).abs() / range;
+        self.progress = if motion && duration > 0.0 {
+            (self.progress + now.saturating_duration_since(self.last).as_secs_f32() / duration)
+                .min(1.0)
+        } else {
+            1.0
+        };
+        self.last = now;
+        self.shown = self.from + (self.to - self.from) * cpui::Easing::EaseOut.at(self.progress);
+        self.shown
+    }
+
+    fn active(&self) -> bool {
+        self.progress < 1.0
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Toast {
     pub card: Card,
@@ -275,9 +321,58 @@ pub(super) struct Toast {
     pub compact_history_height: f32,
     /// Intrinsic inner height; the card animates toward this without constraining measurement.
     pub content_height: f32,
+    dim: Option<Transition>,
+    height: Option<Transition>,
+    // Remaining arrival time; its wall clock starts as soon as bulk hover ends.
+    pending_bright: Option<(Duration, Option<Instant>)>,
 }
 
 impl Toast {
+    pub fn measure_height(&mut self, height: f32, now: Instant, motion: bool) {
+        self.content_height = height;
+        self.height
+            .get_or_insert_with(|| Transition::new(height, now))
+            .step(height, now, motion, 200.0);
+    }
+
+    pub fn visuals(&mut self, now: Instant, motion: bool) -> (f32, f32, bool) {
+        let target = if self.dimmed(now) { 1.0 } else { 0.0 };
+        let dim = self.dim.get_or_insert_with(|| Transition::new(target, now));
+        let opacity = dim.step(target, now, motion, 1.0);
+        let mut active = dim.active();
+        let height = if self.content_height > 0.0 {
+            let height = self
+                .height
+                .get_or_insert_with(|| Transition::new(self.content_height, now));
+            let shown = height.step(self.content_height, now, motion, 200.0);
+            active |= height.active();
+            shown
+        } else {
+            0.0
+        };
+        (opacity, height, active)
+    }
+
+    fn resume(&mut self, at: Instant, shift: Duration) {
+        self.entered += shift;
+        if let Some((start, _)) = &mut self.exit {
+            *start += shift;
+        }
+        if let Some(deadline) = &mut self.dim_at {
+            *deadline += shift;
+        }
+        for animation in [&mut self.dim, &mut self.height].into_iter().flatten() {
+            animation.last += shift;
+        }
+        if let Some((remaining, started)) = self.pending_bright.take() {
+            let left = remaining.saturating_sub(
+                started.map_or(Duration::ZERO, |start| at.saturating_duration_since(start)),
+            );
+            self.dim_at = Some(at + left);
+            self.dim = Some(Transition::new(0.0, at));
+        }
+    }
+
     pub fn dimmed(&self, now: Instant) -> bool {
         !self.expanded && self.dim_at.is_some_and(|at| now >= at)
     }
@@ -310,14 +405,93 @@ impl Toast {
 #[derive(Default)]
 pub(super) struct ToastStack {
     pub items: Vec<Toast>,
+    paused_at: Option<Instant>,
+    restore_at: Option<Instant>,
 }
 
 impl ToastStack {
+    pub fn highlighted(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub fn time(&self, now: Instant) -> Instant {
+        self.paused_at.unwrap_or(now)
+    }
+
+    pub fn restore_at(&self) -> Option<Instant> {
+        self.restore_at
+    }
+
+    pub fn bulk_hover(&mut self, hovered: bool, now: Instant) -> bool {
+        self.resume_due(now);
+        if hovered {
+            if self.paused_at.is_none() {
+                self.paused_at = Some(now);
+                return true;
+            }
+            if self.restore_at.take().is_some() {
+                for toast in &mut self.items {
+                    if let Some((remaining, started)) = &mut toast.pending_bright {
+                        *remaining = remaining.saturating_sub(
+                            started.take().map_or(Duration::ZERO, |start| {
+                                now.saturating_duration_since(start)
+                            }),
+                        );
+                    }
+                }
+                return true;
+            }
+        } else if self.paused_at.is_some() && self.restore_at.is_none() {
+            self.restore_at = Some(now + LEAVE_BRIGHT);
+            for toast in &mut self.items {
+                if let Some((_, started)) = &mut toast.pending_bright {
+                    *started = Some(now);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn resume_due(&mut self, now: Instant) {
+        if let Some(at) = self.restore_at.filter(|&at| now >= at) {
+            self.resume(at);
+        }
+    }
+
+    fn resume(&mut self, at: Instant) {
+        if let Some(paused) = self.paused_at.take() {
+            for toast in &mut self.items {
+                toast.resume(at, at.saturating_duration_since(paused));
+            }
+        }
+        self.restore_at = None;
+    }
+
     pub fn sync(&mut self, cards: &[Card], now: Instant, motion: bool) {
+        // Explicit dismissal/disconnect must finish even while the button is hovered.
+        if cards.is_empty() {
+            self.resume(now);
+        } else {
+            self.resume_due(now);
+        }
+        let paused = self.highlighted();
+        let counting = self.restore_at.map(|_| now);
+        let now = self.time(now);
+        if paused {
+            // Keep exits already in progress, but respect new removals/overflow
+            // immediately instead of accumulating frozen exit snapshots forever.
+            self.items.retain(|toast| {
+                toast.exit.is_some() || cards.iter().any(|card| card.id == toast.card.id)
+            });
+        }
         for toast in &mut self.items {
             if let Some(card) = cards.iter().find(|c| c.id == toast.card.id) {
                 if card.message_count != toast.card.message_count {
                     toast.dim_at = Some(now + ARRIVAL_BRIGHT);
+                    if paused {
+                        toast.pending_bright = Some((ARRIVAL_BRIGHT, counting));
+                    }
                 }
                 toast.card = card.clone();
                 toast.exit = None;
@@ -334,36 +508,36 @@ impl ToastStack {
             if !self.items.iter().any(|t| t.card.id == card.id) {
                 self.items.push(Toast {
                     card: card.clone(),
-                    entered: now,
+                    entered: if paused { now - ENTER } else { now },
                     exit: None,
                     expanded: false,
                     dim_at: Some(now + ARRIVAL_BRIGHT),
                     focus_editor: false,
                     compact_history_height: 0.0,
                     content_height: 0.0,
+                    dim: None,
+                    height: None,
+                    pending_bright: paused.then_some((ARRIVAL_BRIGHT, counting)),
                 });
             }
         }
     }
 }
 
-/// The only height limit is the actual available desktop, not a fraction of it.
-/// Keep a small margin on every edge; oversized content remains scrollable.
+/// Anchor the outer window to the selected work area's bottom-right edge.
+/// Content taller than the work area remains scrollable; card padding is internal.
 pub(super) fn geometry(
-    work_area: (i32, i32, i32, i32),
+    bounds: (i32, i32, i32, i32),
     scale: f32,
     content_height: f32,
 ) -> ((f32, f32), (f32, f32)) {
-    let (left, top, right, bottom) = work_area;
+    let (left, top, right, bottom) = bounds;
     let scale = scale.max(f32::EPSILON);
     let available_w = ((right - left) as f32 / scale).max(1.0);
     let available_h = ((bottom - top) as f32 / scale).max(1.0);
-    let margin = 10.0f32
-        .min((available_w - 1.0) / 2.0)
-        .min((available_h - 1.0) / 2.0);
-    let width = 380.0f32.min(available_w - margin * 2.0);
-    let height = content_height.ceil().clamp(1.0, available_h - margin * 2.0);
-    let x = right as f32 / scale - width - margin;
-    let y = bottom as f32 / scale - height - margin;
+    let width = 380.0f32.min(available_w);
+    let height = content_height.ceil().clamp(1.0, available_h);
+    let x = right as f32 / scale - width;
+    let y = bottom as f32 / scale - height;
     ((width, height), (x, y))
 }

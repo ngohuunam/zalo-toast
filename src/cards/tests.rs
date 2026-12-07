@@ -46,7 +46,9 @@ fn conversation_updates_keep_id_draft_and_send_state_without_overflow() {
 fn groups_coalesce_different_senders_but_accounts_conversations_and_types_are_isolated() {
     let m = Manager::new(None);
     let group = m.add(conversation_message("a", "room", true, "Alice"));
-    assert_eq!(m.add(conversation_message("a", "room", true, "Bob")), group);
+    let mut next = conversation_message("a", "room", true, "Bob");
+    next.message_id = "bob-message".into();
+    assert_eq!(m.add(next), group);
     assert_ne!(
         m.add(conversation_message("a", "room", false, "Alice")),
         group
@@ -124,7 +126,9 @@ fn send_completion_keeps_new_arrival_and_edited_draft_then_uses_fresh_idem() {
     let id = m.add(test_message("a"));
     m.set_draft(id, "first reply");
     let (_, _, old_idem) = m.begin_send(id).unwrap();
-    assert_eq!(m.add(test_message("a")), id);
+    let mut next = test_message("a");
+    next.message_id = "next".into();
+    assert_eq!(m.add(next), id);
     assert_eq!(m.snapshot()[0].status, Status::Sending);
     assert!(m.begin_send(id).is_none());
     m.set_draft(id, "next draft");
@@ -178,6 +182,81 @@ fn asynchronous_send_cannot_remove_a_message_arriving_in_flight() {
         vec!["a", "later"]
     );
     assert_eq!(retained[0].draft, "reply");
+}
+
+#[test]
+fn replayed_message_ids_do_not_append_or_replace_newer_history_and_send_state() {
+    let m = Manager::new(None);
+    let changes = Arc::new(AtomicUsize::new(0));
+    let changed = changes.clone();
+    m.set_on_change(Arc::new(move || {
+        changed.fetch_add(1, Ordering::SeqCst);
+    }));
+    let first = test_message("room");
+    let id = m.add(first.clone());
+    let mut latest = first.clone();
+    latest.message_id = "newer".into();
+    latest.text = "@Hữu Nam\nKế toán đã ra hóa đơn 8 kiện\nNhờ kho chỉnh lại còn 7 kiện".into();
+    m.add(latest.clone());
+    m.set_draft(id, "keep draft");
+    let (_, _, idem) = m.begin_send(id).unwrap();
+    let before = m.snapshot().remove(0);
+    let changed_before = changes.load(Ordering::SeqCst);
+    for replay in [latest.clone(), first.clone(), latest.clone()] {
+        assert_eq!(m.add(replay), id);
+        let card = m.snapshot().remove(0);
+        assert_eq!(
+            card.message_count, 2,
+            "replay must not become another entry"
+        );
+        assert_eq!(card.messages.as_slice(), [first.clone(), latest.clone()]);
+        assert!(Arc::ptr_eq(&card.messages, &before.messages));
+        assert_eq!(
+            card.message, latest,
+            "old replay must not change reply provenance"
+        );
+        assert_eq!(card.status, Status::Sending);
+        assert_eq!(card.draft, "keep draft");
+        assert_eq!(card.idem, idem);
+        assert_eq!(m.overflow(), 0);
+    }
+    assert_eq!(changes.load(Ordering::SeqCst), changed_before);
+    m.send_succeeded(id);
+    assert!(
+        m.snapshot().is_empty(),
+        "replays cannot keep an answered card alive"
+    );
+}
+
+#[test]
+fn concurrent_replays_append_one_message_but_distinct_or_missing_ids_are_kept() {
+    let m = Arc::new(Manager::new(None));
+    let msg = test_message("room");
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let m = m.clone();
+            let msg = msg.clone();
+            std::thread::spawn(move || m.add(msg))
+        })
+        .collect();
+    let ids: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(m.snapshot()[0].message_count, 1);
+    let mut next = msg.clone();
+    next.message_id = "next".into();
+    assert_eq!(m.add(next), ids[0]);
+    let mut unidentified = msg;
+    unidentified.message_id.clear();
+    for _ in 0..2 {
+        assert_eq!(m.add(unidentified.clone()), ids[0]);
+    }
+    let cards = m.snapshot();
+    assert_eq!(cards[0].message_count, 4);
+    assert_eq!(cards[0].messages.len(), 4);
+    assert!(cards[0]
+        .messages
+        .iter()
+        .all(|msg| msg.text == unidentified.text));
 }
 
 #[test]
@@ -247,7 +326,9 @@ fn history_isolates_each_private_reply_route_component() {
     ] {
         assert_ne!(m.add(msg), id);
     }
-    assert_eq!(m.add(first), id);
+    let mut next = first;
+    next.message_id = "next".into();
+    assert_eq!(m.add(next), id);
     let cards = m.snapshot();
     assert_eq!(cards[0].messages.len(), 2);
     assert!(cards[1..].iter().all(|c| c.messages.len() == 1));

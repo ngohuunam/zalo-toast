@@ -4,6 +4,102 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed — giữ vị trí toast đơn khi Tắt hết ẩn (2026-12-07)
+
+- Luôn dành slot footer cao `theme.control_height` và clearance như khi có nút để đáy toast đơn trùng đáy stack nhiều thẻ. Slot rỗng trong suốt; Tắt hết vẫn chỉ render cho hơn một thẻ live và overflow độc lập. Thay thế phần bỏ footer/gap/clearance của TOAST-017 bên dưới.
+- Regression trước sửa lệch128 logical px với nút32; sau sửa kiểm 1 → 2 → 1 thẻ ở nút32/48, vị trí desktop ổn định, slot rỗng alpha0 và không có nút ẩn. Windows MSVC app/offscreen **54/54 pass**, compile check pass; chưa kiểm desktop GUI/mixed-DPI trực tiếp.
+
+### Lịch sử — TOAST-017
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_4e369311-ad14-4d9b-9109-b6fe85fe43f7` (TOAST-017, work-area và footer theo thẻ live, 2026-12-07)
+
+### Fixed — TOAST-017: tránh đồng hồ taskbar, chỉ hiện Tắt hết cho nhiều thẻ live
+
+- Contract sửa lỗi ở `src/app.rs`: Tắt hết chỉ hiện khi `cards.len() > 1` thẻ hội thoại live từ Manager; số tin trong một thẻ và snapshot đang exit không được tính. Footer render khi có hơn một thẻ live **hoặc** `overflow > 0`; overflow vẫn hiện độc lập khi nút ẩn. Không footer thì không dành chiều cao footer, gap hoặc clearance; khi có footer giữ khe `6 + 1,5 × control_height + 42` logical px. Nút ẩn đi qua nhánh `bulk_hover(..., false, ...)` sẵn có để giải phóng hover/pause theo leave/grace, không để pause kẹt.
+- Initial Options placement và layout đo thật ở `src/app.rs` cùng dùng `winutil::work_area` của màn hình chọn, thay `monitor_bounds`/`rcMonitor`, để không che taskbar/đồng hồ. Giữ padding trong 6 logical px, không lề ngoài; readiness, scale thực và history cap tiếp tục áp dụng. Quy tắc full-screen/`rcMonitor` của TOAST-016 và quy tắc Tắt hết luôn hiện trước đây đã bị **thay thế**; bằng chứng cũ bên dưới là lịch sử.
+
+### Docs and Tests — contract TOAST-017 và kiểm mới
+
+- Đã khảo sát toàn bộ sáu tài liệu tracked bằng `git ls-files` và đọc nội dung: `README.md`, `SPEC.md` (TOAST-017), `docs/toast-layout.md`, `CHANGELOG.md` được đồng bộ; giữ mọi chỉnh sửa chưa commit và số đo/kết quả lịch sử. Đã đọc `docs/resource-monitor.md`, giữ nguyên vì không đổi công thức/counters/CLI bộ đo và không có benchmark mới. Đã đọc `docs/message-actions-plan.md`, giữ nguyên vì không triển khai reaction/quote hoặc đổi contract/backend/action; kế hoạch dẫn tới toast-layout cho giới hạn layout hiện hành.
+- Kiểm ngày 2026-12-07 trên Windows MSVC: app/offscreen **53/53 pass**, winutil **3/3 pass**; `cargo check --lib --bins`, `cargo fmt --check` và `git diff --check` exit0. Cargo app test 11,39 giây (lần chạy cuối), winutil 0,01 giây, check1,38 giây. Regression và test fixture fail trung gian đã ghi tại `docs/toast-layout.md`; các lần fail là harness setup, final runs pass.
+
+### Lịch sử — TOAST-016 và các revision trước
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_326d20c0-c9cb-4da4-a699-3ccb9bc36f55` (neo mép toàn màn hình từ lúc tạo cửa sổ, 2026-12-07)
+
+### Fixed — đặt cửa sổ toast trước frame đầu, tính cả taskbar
+
+- `src/app.rs`: `popup_options` nhận bounds/scale và truyền size/position bootstrap vào Options trước open_window; không chờ frame output sau present/show. Vẫn chờ feedback native để reveal và dùng scale cửa sổ thật khi đo layout. `src/winutil.rs` giữ riêng `Monitor.bounds` từ rcMonitor và work-area từ rcWork; `GetDpiForSystem()/96` là bootstrap, fallback1 khi trả0. `Cargo.toml` chỉ bật thêm feature Win32_UI_HiDpi của windows-sys sẵn có, không thêm crate hoặc đổi lockfile.
+- `src/app/toast.rs`: geometry neo mép phải/dưới của cửa sổ vào toàn màn hình đã chọn, gồm system tray/taskbar, bỏ lề ngoài10 logical px; width/height clamp theo full bounds. Padding trong6 logical px, clearance stack/footer và history cap dùng work-area giữ nguyên. Footer theo điểm neo màn hình mới. CPUI chỉ nhận logical initial position nên mixed-DPI vẫn cần readiness/hiệu chỉnh, chưa bảo đảm native frame0 đúng tuyệt đối.
+
+### Tests / Build — full bounds và initial options
+
+- `src/app/tests.rs`: regression sát mép fail trước vá (exit101); sau vá bao phủ creation options, scale100/125/150/200%, negative-origin, tiny/oversized, readiness/reopen/clearance/focus/draft cũ. `src/winutil.rs`: kiểm bounds chứa work-area, monitor selection/fallback và scale bootstrap. Windows MSVC **53/53 scoped pass** = app/offscreen/helpers **50** (**11,44 giây**) + winutil **3** (**0,02 giây**),0 failed/ignored. Enumeration native: primary1920×1080 physical px, work-area cao1032; monitor thứ hai bounds `(0,1080,1920,2160)`, work-area bottom2112. Không hard-code48 physical px taskbar.
+- `cargo check --lib --bins` exit0 (**26,55 giây**). Release Windows MSVC locked/offline library+binary **exit0, 1 phút36 giây** theo Cargo; executable `target/settings-final/release/zrust-notify-cpui.exe`. Không deploy/restart app đang chạy hoặc đọc/copy credential.
+
+### Docs — quy tắc điểm neo và giới hạn xác minh
+
+- Đã khảo sát toàn bộ tài liệu tracked và callers; cập nhật `README.md`, `SPEC.md` (TOAST-016), `docs/toast-layout.md` với contract mới, lệnh tái lập,53/53 và sai→đúng/giới hạn DPI. `docs/resource-monitor.md` giữ nguyên vì không đổi công cụ đo; `docs/message-actions-plan.md` giữ nguyên vì không triển khai reaction/quote. Package/docs vẫn0.1.0, CPUI pin và schema đĩa không đổi.
+- Windows MSVC/GNU dùng chung source GUI; chỉ MSVC được cài/build/test, chưa GNU/Linux/macOS (library/stub). Chưa GUI/compositor/taskbar stacking/mixed-DPI live hoặc node thật; không full suite/core tests độc lập không đổi, stage/commit/push. Các mục sau là lịch sử.
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_7d869a54-a150-4907-ad99-efc07e9a98ae` (chặn nhá sai vị trí khi mở toast, 2026-12-07)
+
+### Fixed — chờ native placement trước khi hiện toast đầu
+
+- `src/app.rs`: thêm readiness riêng cho mỗi lần mở popup. CPUI ghim draw/show trước khi áp dụng yêu cầu move/resize; giữ root gồm cả stack và Tắt hết alpha0 cho tới khi vị trí/kích thước native khớp yêu cầu trong1 physical px. Trong staging cửa sổ click-through nhưng layout vẫn đo bình thường; reveal trả tương tác, không lấy số layout pass hoặc delay cố định làm xác nhận. Reset khi mở/đóng/stack rỗng; sau reveal không ẩn lại khi arrival/height animation. Host thiếu thông tin geometry giữ fallback cũ. Không sửa cache/dependency CPUI.
+
+### Tests / Build — first paint và mở lại popup
+
+- `src/app/tests.rs`: hai regressions kiểm pixel alpha0 khi native feedback trễ, chỉ move chưa resize, reveal/tương tác, scale1/1,25/2, motion bật/tắt; mở lại sau clear/close giữ staging và nháp, arrival sau reveal không làm ẩn stack. Exact first-paint regression fail trước vá ở frame0, exit101. Final Windows MSVC **51/51 scoped pass** = app/offscreen/helpers **48** (**8,60 giây**) + winutil **3** (**0,01 giây**),0 failed/ignored. `cargo check --lib --bins` exit0 (**3,26 giây**); fmt/whitespace pass. Lỗi measurement do disabled root và fixture draft được ghi tại `docs/toast-layout.md`, giữ nguyên assertions.
+- Release Windows MSVC locked/offline library+binary **exit0,20,26 giây** theo Cargo, artifact `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.579.712 byte**, timestamp **2026-12-07 18:35:59 +07:00**. App chạy ở `dist` giữ nguyên, không deploy/restart hoặc đọc/copy credential.
+
+### Docs — vòng đời hiển thị đầu và phạm vi xác minh
+
+- `README.md`, `SPEC.md`, `docs/toast-layout.md`: đồng bộ hành vi chờ native geometry, RAM readiness, TOAST-015, lệnh tái lập, kết quả51/51 và giới hạn. Đã rà danh sách tài liệu tracked; `docs/resource-monitor.md` giữ nguyên vì không đổi bộ đo/benchmark, `docs/message-actions-plan.md` giữ nguyên vì không triển khai reaction/quote. Package vẫn0.1.0, không đổi target support/protocol/schema đĩa/build scripts/dependencies.
+- GUI Windows MSVC/GNU dùng chung đường sửa; Linux/macOS chỉ library/stub. Chỉ MSVC được cài/build/test; chưa GNU/Linux/macOS hoặc GUI/compositor/mixed-DPI Windows thật/node live. Không full suite, test độc lập core không đổi, stage/commit/push.
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_54bb2209-9cd9-4d02-b9d2-cf002e938e31` (chặn tin lặp trong toast đang mở, 2026-12-07)
+
+### Fixed — mỗi message ID chỉ thêm một lần vào thẻ đang mở
+
+- `src/cards.rs::Manager::add_inner`: trong thẻ đã khớp đầy đủ account/conversation/user-group/namespace/route, bỏ qua `message_id` khác rỗng đã có ở bất kỳ vị trí nào trong history. Trả lại card ID trước mọi mutation/callback; không tăng count, append history, thay latest reply provenance hoặc reset nháp/send state/timer. Cùng nội dung nhưng ID khác vẫn giữ đủ; ID rỗng không dùng để dedupe. Guard ở core dùng chung cho mọi target, không sửa renderer hoặc thêm dependency/state bền vững.
+
+### Tests — tái hiện replay khi toast đang hiện
+
+- `src/cards/tests.rs`: thêm regression replay sau tin mới hơn, giữ Arc/history/latest/draft/status/idem và không phát on_change; tám thread giao cùng ID chỉ tạo một entry, cùng text khác ID và ID rỗng vẫn nhận. `src/app/tests.rs`: giữ một CPUI Context qua từng lần tin ảnh → text ba dòng → replay xen kẽ; compact/expanded kiểm count/history/accessibility/pixel, focus, nháp, entry time và dim deadline. Fixtures mô phỏng tin mới thật được cấp ID khác; giữ nguyên assertions cũ.
+- Cả regression Manager và UI đều fail trước vá (count **3**, kỳ vọng **2**, exit101). Sau vá, Windows MSVC ngày2026-12-07: **70/70 scoped tests pass** = cards **23** + app/offscreen/helpers **46** + engine streaming/restart **1**, không failed/ignored; execution theo Cargo **0,06/6,44/0,08 giây**. `cargo check --lib --bins` exit0 (**3,19 giây**); final fmt/whitespace checks pass. Không dùng các lần baseline hoặc exact run trùng để cộng số tests.
+
+### Build — bản release có guard chống lặp
+
+- Windows MSVC locked/offline `cargo build --release --lib --bin zrust-notify-cpui` **exit0, 18,61 giây** theo Cargo, ngày2026-12-07. Artifact `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.579.712 byte**. Đã xem ảnh render compact/expanded ở `target/toast-replay-renders`; đúng2 tin (ảnh + một text ba dòng), expanded giữ composer/nháp. Không deploy/launch/restart hoặc đọc/copy credential.
+
+### Docs — phạm vi và giới hạn chống trùng
+
+- Đã khảo sát tài liệu tracked bằng git; cập nhật `README.md`, `SPEC.md`, `docs/toast-layout.md` với hành vi, TOAST-014, lệnh kiểm và bằng chứng trước/sau. `docs/resource-monitor.md` không đổi vì không sửa bộ đo process hoặc benchmark; `docs/message-actions-plan.md` không đổi vì reaction/quote chưa triển khai. Package/lockfile/docs vẫn **0.1.0**, không đổi giao thức, replay/credential schema, build scripts hoặc target support.
+- Không có payload/ID live của ảnh lỗi để kết luận trigger cụ thể. SSE đã chống trùng trong một Session; guard mới bảo vệ thẻ active khi một delivery được đưa lại tới Manager. Không chặn hai message ID khác nhau chỉ vì text giống nhau; không mở rộng sang stale-session epoch hoặc dedupe sau khi thẻ bị xóa. Không đọc credential, deploy/restart app, stage/commit/push hoặc chạy full suite. GNU/Linux/macOS chưa build/test ở môi trường này, chỉ cài target Windows MSVC; library core dùng chung, GUI chỉ Windows.
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_a49bf814-112c-4a49-b1bf-986e0642a622` (hover Tắt hết và pause/resume toast, 2026-12-07)
+
+### Added — hover Tắt hết để xem rõ toàn stack
+
+- `src/app.rs`: đọc hovered/clicked từ response của đúng nút Tắt hết; hover hiển thị rõ toàn stack, rời nút hẹn khôi phục sau2 giây, hover lại hủy hẹn. Thêm `popup_ui_at` để test toàn popup bằng clock giả, giữ layout/geometry/scroll/footer như cũ. Close popup reset cả bulk-pause state, clear vẫn nhận được thông báo tương lai; UI tiếp tục flush nháp trước deferred completion.
+- `src/app/toast.rs`: ToastStack giữ paused_at/restore_at; đóng băng countdown và phase entry/exit/fade/height cũ tới lúc khôi phục, dịch timestamps theo thời gian pause. Pending arrivals gồm cả tin gom giữ7 giây trong hover, bắt đầu đếm ngay leave và trừ2 giây grace khi restore; re-enter giữ remaining, tin mới trong grace tính từ arrival. Đồng bộ Card thật thay vì restore Card snapshot để giữ incoming/history/draft/send state.
+
+### Fixed — giữ continuity và giới hạn snapshot khi pause
+
+- `src/app/toast.rs`, `src/app.rs::card_ui`: scalar Transition thuộc Toast thay native animator không có API pause; vẫn dùng cpui::Easing::EaseOut,180ms/full fade range và180ms/200logical px height, cùng reduced-motion. Retarget reset clock để không cộng idle vào transition mới; measure_height retarget ngay lúc có phép đo intrinsic để chiều cao không bị reset/đứng yên do layout liên tiếp. Request repaint chỉ khi cần, deadline/grace dùng timed wake.
+- Khi bulk pause, removals/completion/cap mới loại thẻ presentation ngay; giữ phase các exit đã chạy trước pause. Tránh tích lũy vô hạn frozen snapshots lúc nhiều hội thoại mới tới. Snapshot Manager rỗng giải phóng pause để Tắt hết/disconnect không giữ cửa sổ mở.
+
+### Tests — pause/resume và hồi quy toast
+
+- `src/app/tests.rs`: thêm7 regressions cho mixed deadlines/expanded, phase fade/height/entry/exit, new/grouped/grace arrivals + re-entry + drafts,50 arrivals vượt cap, pixel alpha toàn stack/idle wake, close/reset và idle retarget. Giữ nguyên các assertion cũ, không hạ/xóa/skip tests. Harness copy pixels trước render tiếp và cho native hover animation tiến theo clock từng16ms; lỗi compile E0502 và lần42/44 được ghi cụ thể trong docs/toast-layout.md.
+- Kiểm cuối2026-12-07 Windows MSVC: **45/45 scoped app/offscreen + helper tests pass**,0 failed/ignored; compile **13,11 giây**, execution **10,90 giây** theo Cargo. `cargo check` exit0 **1,96 giây**; `cargo fmt --check`/`git diff --check` pass. Không full suite, release build/deploy/restart hoặc GUI/node live. Windows GNU cùng source GUI chưa cross-build; Linux/macOS chỉ library/stub không đổi và không chạy lại.
+
+### Docs — đồng bộ hành vi và giới hạn kiểm chứng
+
+- Đã khảo sát danh sách tracked bằng git; cập nhật `README.md`, `SPEC.md`, `docs/toast-layout.md` với semantics7/2 giây, model/schema RAM, TOAST-012/013, commands tuyệt đối, lỗi trước/sau và bằng chứng45/45. Giữ kết quả/build cũ dưới dạng lịch sử. `docs/resource-monitor.md` không đổi vì công cụ đo process/benchmark không đổi; `docs/message-actions-plan.md` giữ nguyên vì reaction/quote/backend không thuộc phạm vi. Không có tài liệu tracked khác bị ảnh hưởng; không đổi hướng dẫn agent/build/target support.
+- Package/lockfile/docs vẫn **0.1.0**, UI lấy Cargo làm nguồn version duy nhất; không thêm dependency, đổi schema credential/replay hoặc chạm credential thật. Không stage/commit/push.
+
 > Agent: **ZCode** · Session Ref: `zcode/20261207-100038` (kiểm chứng và commit monitor/startup/version, 2026-12-07)
 
 ### Docs — đồng bộ trước commit

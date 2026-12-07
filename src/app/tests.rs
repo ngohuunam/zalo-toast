@@ -33,6 +33,7 @@ fn popup() -> Popup {
         status: String::new(),
         editors: HashMap::new(),
         popup_open: true,
+        popup_ready: false,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
@@ -155,6 +156,223 @@ fn two_demo_popups_paint_content_in_both_halves() {
 }
 
 #[test]
+fn dismiss_all_visibility_tracks_live_conversation_count() {
+    let mut single = popup();
+    single.0.popup_mgr.show_demo();
+    let mut context = static_context();
+    settle(&mut single, &mut context);
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+
+    let mut grouped = popup();
+    grouped.0.popup_mgr.add(Message::display_only(
+        "acct", "room", "Chat", "Alice", "first", "1", true, 0,
+    ));
+    grouped.0.popup_mgr.add(Message::display_only(
+        "acct", "room", "Chat", "Bob", "second", "2", true, 1,
+    ));
+    assert_eq!(grouped.0.popup_mgr.snapshot().len(), 1);
+    assert_eq!(grouped.0.popup_mgr.snapshot()[0].messages.len(), 2);
+    let mut context = static_context();
+    settle(&mut grouped, &mut context);
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+
+    let mut context = static_context();
+    settle(&mut single, &mut context);
+    let single_height = single.0.popup_size.1;
+    let second = single.0.popup_mgr.show_demo();
+    settle(&mut single, &mut context);
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+    single.0.popup_mgr.dismiss(second);
+    settle(&mut single, &mut context);
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+    assert_eq!(
+        single.0.popup_size.1, single_height,
+        "footer slot stays reserved"
+    );
+
+    let mut overflow_only = popup();
+    let ids: Vec<_> = (0..6)
+        .map(|_| overflow_only.0.popup_mgr.show_demo())
+        .collect();
+    for id in &ids[1..5] {
+        overflow_only.0.popup_mgr.dismiss(*id);
+    }
+    assert_eq!(overflow_only.0.popup_mgr.snapshot().len(), 1);
+    assert_eq!(overflow_only.0.popup_mgr.overflow(), 1);
+    let mut context = static_context();
+    settle(&mut overflow_only, &mut context);
+    let tree = context.accessibility();
+    assert!(tree
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("+1 thẻ ngoài stack — mở app")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Tắt hết")));
+}
+
+#[test]
+fn single_toast_keeps_the_same_desktop_anchor_when_dismiss_all_is_hidden() {
+    for button_height in [32.0, 48.0] {
+        let mut app = popup();
+        app.0.popup_mgr.show_demo();
+        let mut theme = dark_theme();
+        theme.motion = 0.0;
+        theme.control_height = button_height;
+        let mut context = Context::new(theme);
+        let desktop_bottom = |app: &Popup, target: &Offscreen| {
+            let image = target.snapshot();
+            let width = image.width as usize;
+            let card_bottom = (0..image.height as usize)
+                .rfind(|&y| image.pixels[y * width + width / 2] >> 24 > 200)
+                .unwrap()
+                + 1;
+            (app.0.popup_pos.1 + card_bottom as f32, card_bottom)
+        };
+        let single = settle(&mut app, &mut context);
+        let (single_bottom, card_bottom) = desktop_bottom(&app, &single);
+        let image = single.snapshot();
+        assert!(
+            image.pixels[(card_bottom + 1) * image.width as usize..]
+                .iter()
+                .all(|pixel| pixel >> 24 == 0),
+            "hidden footer must stay transparent"
+        );
+
+        let second = app.0.popup_mgr.show_demo();
+        let multiple = settle(&mut app, &mut context);
+        let (multiple_bottom, _) = desktop_bottom(&app, &multiple);
+        assert!((single_bottom - multiple_bottom).abs() <= 1.0,
+            "hiding Tắt hết moved the toast: single={single_bottom}, multiple={multiple_bottom}, control_height={button_height}");
+        let work_bottom = winutil::work_area(&app.0.monitor).unwrap().3 as f32;
+        let clearance = 6.0 + button_height + 6.0 + button_height * 1.5 + 42.0;
+        assert!((single_bottom - (work_bottom - clearance)).abs() <= 1.0);
+
+        app.0.popup_mgr.dismiss(second);
+        let single_again = settle(&mut app, &mut context);
+        let (restored_bottom, _) = desktop_bottom(&app, &single_again);
+        assert!((single_bottom - restored_bottom).abs() <= 1.0);
+        assert!(!context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Tắt hết")));
+    }
+}
+
+#[test]
+fn dismiss_all_hides_while_the_second_card_is_exiting() {
+    let start = Instant::now();
+    let mut popup = popup();
+    let exiting_id = popup.0.popup_mgr.show_demo();
+    popup.0.popup_mgr.show_demo();
+    popup
+        .0
+        .toasts
+        .sync(&popup.0.popup_mgr.snapshot(), start, true);
+    let mut app = TimedPopup {
+        app: popup.0,
+        now: start,
+        motion: true,
+    };
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+    for _ in 0..8 {
+        timed_popup_frame(&mut app, &mut context, &mut target, start);
+    }
+
+    app.app.popup_mgr.dismiss(exiting_id);
+    let leave = start + Duration::from_millis(50);
+    timed_popup_frame(&mut app, &mut context, &mut target, leave);
+
+    assert_eq!(app.app.popup_mgr.snapshot().len(), 1);
+    assert!(app
+        .app
+        .toasts
+        .items
+        .iter()
+        .any(|toast| toast.card.id == exiting_id && toast.exit.is_some()));
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+}
+
+#[test]
+fn dismiss_all_hide_releases_bulk_hover_and_restores_remaining_toast() {
+    let start = Instant::now();
+    let mut popup = popup();
+    popup.0.popup_mgr.show_demo();
+    popup.0.popup_mgr.show_demo();
+    popup
+        .0
+        .toasts
+        .sync(&popup.0.popup_mgr.snapshot(), start, true);
+    let mut app = TimedPopup {
+        app: popup.0,
+        now: start,
+        motion: true,
+    };
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+    for _ in 0..8 {
+        timed_popup_frame(&mut app, &mut context, &mut target, start);
+    }
+    let bounds = context
+        .accessibility()
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Tắt hết"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    context.input.pointer = Some((
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    ));
+    for _ in 0..7 {
+        timed_popup_frame(&mut app, &mut context, &mut target, start);
+    }
+    let id = app.app.popup_mgr.snapshot()[0].id;
+    app.app.popup_mgr.dismiss(id);
+    let leave = start + Duration::from_millis(50);
+    timed_popup_frame(&mut app, &mut context, &mut target, leave);
+
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tắt hết")));
+    assert_eq!(
+        app.app.toasts.restore_at(),
+        Some(leave + toast::LEAVE_BRIGHT)
+    );
+    timed_popup_frame(
+        &mut app,
+        &mut context,
+        &mut target,
+        leave + toast::LEAVE_BRIGHT,
+    );
+    assert!(!app.app.toasts.highlighted());
+}
+
+#[test]
 fn overflow_footer_remains_visible_with_a_scrollable_stack() {
     let mut app = popup();
     for _ in 0..6 {
@@ -189,8 +407,8 @@ fn overflow_footer_remains_visible_with_a_scrollable_stack() {
 
 #[test]
 fn popup_surface_keeps_outer_pixels_transparent_and_cards_readable() {
-    assert!(popup_options().transparent);
-    assert!(!popup_options().focused);
+    assert!(popup_options(None, 1.0).transparent);
+    assert!(!popup_options(None, 1.0).focused);
     let mut app = popup();
     app.0.popup_mgr.show_demo();
     let mut context = static_context();
@@ -206,9 +424,139 @@ fn popup_surface_keeps_outer_pixels_transparent_and_cards_readable() {
 }
 
 #[test]
+fn popup_creation_options_already_anchor_the_hidden_window() {
+    for (bounds, scale, expected) in [
+        ((0, 0, 1920, 1080), 1.0, (1540.0, 840.0)),
+        ((0, 0, 1920, 1080), 1.25, (1156.0, 624.0)),
+        ((-1920, -200, 0, 880), 2.0, (-380.0, 200.0)),
+        ((1920, 100, 4480, 1540), 2.0, (1860.0, 530.0)),
+        ((0, 0, 320, 200), 1.0, (0.0, 0.0)),
+    ] {
+        let options = popup_options(Some(bounds), scale);
+        assert_eq!(options.position, Some(expected));
+        assert!(options.transparent && options.click_through && options.always_on_top);
+        assert!(!options.focused && !options.decorations && !options.resizable);
+    }
+    assert_eq!(popup_options(None, 1.0).position, None);
+}
+
+#[test]
+fn first_popup_paint_waits_for_native_position_and_size() {
+    for (scale, motion) in [(1.0, false), (1.25, true), (2.0, false)] {
+        let mut app = popup();
+        app.0.popup_mgr.show_demo();
+        let mut theme = dark_theme();
+        theme.motion = if motion { 1.0 } else { 0.0 };
+        let mut context = Context::new(theme);
+        // Report the HWND's initial position, keeping native feedback delayed
+        // even if CPUI builds the UI several times within a single frame.
+        context.set_window_position(Some((160.0, 80.0)));
+        let mut target = Offscreen::new_transparent(380.0, 240.0, scale).unwrap();
+        let now = Instant::now();
+        for frame in 0..3 {
+            context.input.time = Some(now + Duration::from_millis(frame * 16));
+            let output = context.frame(&mut target, &mut app);
+            assert!(!output.focus_window);
+            assert_eq!(output.click_through, Some(true));
+            assert!(
+                target
+                    .snapshot()
+                    .pixels
+                    .iter()
+                    .all(|pixel| pixel >> 24 == 0),
+                "popup painted before native placement at scale {scale}, frame {frame}"
+            );
+        }
+        assert!(app.0.popup_size.0 > 0.0);
+        // Position alone is not enough: the old 240px surface would still move
+        // its footer when the measured size is applied after presentation.
+        context.set_window_position(Some(app.0.popup_pos));
+        context.frame(&mut target, &mut app);
+        assert!(target
+            .snapshot()
+            .pixels
+            .iter()
+            .all(|pixel| pixel >> 24 == 0));
+
+        let mut painted = false;
+        for frame in 3..12 {
+            let size = app.0.popup_size;
+            let pos = app.0.popup_pos;
+            context.set_window_position(Some(pos));
+            target = Offscreen::new_transparent(size.0, size.1, scale).unwrap();
+            context.input.time = Some(now + Duration::from_millis(frame * 16));
+            let output = context.frame(&mut target, &mut app);
+            assert!(!output.focus_window);
+            if target.snapshot().pixels.iter().any(|pixel| pixel >> 24 > 0) {
+                assert_eq!(output.click_through, Some(false));
+                let (_, expected) =
+                    toast::geometry(winutil::work_area(&app.0.monitor).unwrap(), scale, size.1);
+                assert!((pos.0 - expected.0).abs() <= 1.0 / scale);
+                assert!((pos.1 - expected.1).abs() <= 1.0 / scale);
+                painted = true;
+                break;
+            }
+        }
+        assert!(painted, "popup never appeared at scale {scale}");
+        // Once shown, a new arrival/resize must not hide the existing stack.
+        app.0.popup_mgr.show_demo();
+        context.frame(&mut target, &mut app);
+        assert!(target.snapshot().pixels.iter().any(|pixel| pixel >> 24 > 0));
+    }
+}
+
+#[test]
+fn reopened_popup_waits_for_placement_after_empty_stack_or_close() {
+    for close_requested in [false, true] {
+        let mut app = popup();
+        app.0.popup_mgr.show_demo();
+        settle(&mut app, &mut static_context());
+        assert!(app.0.popup_ready);
+        if close_requested {
+            assert!(app.0.close_requested(popup_window()));
+        } else {
+            app.0.popup_mgr.clear();
+            let mut target = Offscreen::new_transparent(380.0, 240.0, 1.0).unwrap();
+            assert!(static_context().frame(&mut target, &mut app).close_window);
+        }
+        assert!(!app.0.popup_open);
+        assert!(!app.0.popup_ready);
+        app.0.popup_mgr.show_demo();
+        cpui::doctest::update(|control| app.0.update(control));
+        assert!(app.0.popup_open);
+        assert!(!app.0.popup_ready);
+        assert_eq!(app.0.popup_size, (0.0, 0.0));
+        let id = app.0.popup_mgr.snapshot()[0].id;
+        app.0.popup_mgr.set_draft(id, "giữ nháp khi chờ vị trí");
+        let mut context = static_context();
+        context.set_window_position(Some((-1600.0, 80.0)));
+        let mut target = Offscreen::new_transparent(380.0, 240.0, 1.0).unwrap();
+        context.frame(&mut target, &mut app);
+        assert!(target
+            .snapshot()
+            .pixels
+            .iter()
+            .all(|pixel| pixel >> 24 == 0));
+        for _ in 0..8 {
+            context.set_window_position(Some(app.0.popup_pos));
+            target =
+                Offscreen::new_transparent(app.0.popup_size.0, app.0.popup_size.1, 1.0).unwrap();
+            context.frame(&mut target, &mut app);
+        }
+        assert!(app.0.popup_ready);
+        assert!(target.snapshot().pixels.iter().any(|pixel| pixel >> 24 > 0));
+        assert_eq!(
+            app.0.popup_mgr.snapshot()[0].draft,
+            "giữ nháp khi chờ vị trí"
+        );
+    }
+}
+
+#[test]
 fn toast_stack_leaves_button_scaled_clearance_without_moving_footer() {
     for button_height in [32.0, 48.0] {
         let mut app = popup();
+        app.0.popup_mgr.show_demo();
         app.0.popup_mgr.show_demo();
         let mut theme = dark_theme();
         theme.motion = 0.0;
@@ -226,9 +574,9 @@ fn toast_stack_leaves_button_scaled_clearance_without_moving_footer() {
             .unwrap();
         assert_eq!(footer.y1 - footer.y0, f64::from(button_height));
         assert_eq!(footer.y1, f64::from(app.0.popup_size.1 - 6.0));
-        let work_area = winutil::work_area(&app.0.monitor).unwrap();
+        let bounds = winutil::work_area(&app.0.monitor).unwrap();
         assert!(
-            (f64::from(app.0.popup_pos.1) + footer.y1 - f64::from(work_area.3 - 16)).abs() <= 0.5,
+            (f64::from(app.0.popup_pos.1) + footer.y1 - f64::from(bounds.3 - 6)).abs() <= 0.5,
             "footer moved away from its desktop anchor: {footer:?}"
         );
         let image = target.snapshot();
@@ -256,18 +604,37 @@ fn toast_stack_leaves_button_scaled_clearance_without_moving_footer() {
 }
 
 #[test]
+fn geometry_anchors_to_the_last_work_area_pixel_at_every_scale() {
+    for bounds in [
+        (0, 0, 1920, 1080),
+        (-1920, -200, 0, 880),
+        (1920, 100, 4480, 1540),
+    ] {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for content_height in [1.0, 240.0, 3000.0] {
+                let ((width, height), (x, y)) = toast::geometry(bounds, scale, content_height);
+                assert!(((x + width) * scale - bounds.2 as f32).abs() <= 0.001);
+                assert!(((y + height) * scale - bounds.3 as f32).abs() <= 0.001);
+                assert!(x * scale >= bounds.0 as f32 - 0.001);
+                assert!(y * scale >= bounds.1 as f32 - 0.001);
+            }
+        }
+    }
+}
+
+#[test]
 fn geometry_fits_content_without_a_seventy_percent_cap_or_blank_minimum() {
     let (size, pos) = toast::geometry((0, 0, 1920, 1080), 1.0, 900.0);
     assert_eq!(size, (380.0, 900.0));
-    assert_eq!(pos, (1530.0, 170.0));
+    assert_eq!(pos, (1540.0, 180.0));
     assert_eq!(toast::geometry((0, 0, 1920, 1080), 1.0, 40.0).0 .1, 40.0);
     assert_eq!(
         toast::geometry((-1920, 0, 0, 1080), 1.0, 3000.0).0 .1,
-        1060.0
+        1080.0
     );
     let (size, pos) = toast::geometry((0, 0, 640, 480), 2.0, 900.0);
-    assert_eq!(size, (300.0, 220.0));
-    assert_eq!(pos, (10.0, 10.0));
+    assert_eq!(size, (320.0, 240.0));
+    assert_eq!(pos, (0.0, 0.0));
 }
 
 fn message(text: &str) -> Message {
@@ -381,7 +748,7 @@ fn compact_idle_deadlines_restore_on_hover_and_hold_expanded_cards_bright() {
 fn arrivals_restart_only_their_toast_deadline_without_restarting_animation_or_drafts() {
     for motion in [false, true] {
         let mgr = Manager::new(None);
-        let msg = Message::display_only("acct", "room", "Chat", "Alice", "body", "1", true, 0);
+        let mut msg = Message::display_only("acct", "room", "Chat", "Alice", "body", "1", true, 0);
         let id = mgr.add(msg.clone());
         mgr.show_demo();
         let now = Instant::now();
@@ -394,6 +761,7 @@ fn arrivals_restart_only_their_toast_deadline_without_restarting_animation_or_dr
         assert_eq!(stack.items[0].dim_at, deadline);
         assert!(stack.items.iter().all(|t| t.dimmed(later)));
         stack.items[0].compact_history_height = 42.0;
+        msg.message_id = "2".into();
         assert_eq!(mgr.add(msg), id);
         stack.sync(&mgr.snapshot(), later, motion);
         assert!(!stack.items[0].dimmed(later));
@@ -600,6 +968,101 @@ fn click_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
 }
 
 #[test]
+fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts() {
+    for expanded in [false, true] {
+        let mut app = popup();
+        let image = Message::display_only(
+            "acct",
+            "room",
+            "Nội bộ PKD",
+            "Mỹ Hạnh",
+            "[Ảnh]",
+            "image",
+            true,
+            0,
+        );
+        let id = app.0.popup_mgr.add(image.clone());
+        let mut context = static_context();
+        settle(&mut app, &mut context);
+        app.0.toasts.items[0].expanded = expanded;
+        app.0.popup_mgr.set_draft(id, "giữ nháp");
+        app.0.editors.insert(id, "giữ nháp".into());
+        let entered = app.0.toasts.items[0].entered;
+        let text = "@Hữu Nam phiếu này bữa trước\nKế toán đã ra hóa đơn 8 kiện\nNhờ kho chỉnh lại còn 7 kiện";
+        let msg = Message::display_only(
+            "acct",
+            "room",
+            "Nội bộ PKD",
+            "Mỹ Hạnh",
+            text,
+            "text",
+            true,
+            0,
+        );
+        assert_eq!(app.0.popup_mgr.add(msg.clone()), id);
+        let mut target = settle(&mut app, &mut context);
+        let size = app.0.popup_size;
+        let pixels = target.snapshot().pixels.to_vec();
+        let deadline = app.0.toasts.items[0].dim_at;
+        let focus = context.accessibility().focus;
+        let label = format!("Mỹ Hạnh: {text}");
+        for replay in [msg.clone(), image, msg.clone()] {
+            assert_eq!(app.0.popup_mgr.add(replay), id);
+            target = settle(&mut app, &mut context);
+            let cards = app.0.popup_mgr.snapshot();
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0].message_count, 2);
+            assert_eq!(cards[0].messages.len(), 2);
+            assert_eq!(cards[0].message, msg);
+            assert_eq!(app.0.toasts.items.len(), 1);
+            assert_eq!(app.0.toasts.items[0].entered, entered);
+            assert_eq!(app.0.toasts.items[0].dim_at, deadline);
+            assert_eq!(app.0.toasts.items[0].expanded, expanded);
+            assert_eq!(app.0.editors[&id], "giữ nháp");
+            let tree = context.accessibility();
+            assert_eq!(tree.focus, focus);
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|(_, n)| n.value() == Some(label.as_str()))
+                    .count(),
+                1
+            );
+            assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some("2 tin")));
+            assert_eq!(app.0.popup_size, size);
+            assert_eq!(
+                target.snapshot().pixels,
+                pixels.as_slice(),
+                "replay changed painted history"
+            );
+        }
+        save_render(
+            &target,
+            if expanded {
+                "live-replay-expanded.bmp"
+            } else {
+                "live-replay-compact.bmp"
+            },
+        );
+        let mut genuinely_new = msg;
+        genuinely_new.message_id = "another-text".into();
+        app.0.popup_mgr.add(genuinely_new);
+        settle(&mut app, &mut context);
+        assert_eq!(app.0.popup_mgr.snapshot()[0].message_count, 3);
+        assert_eq!(
+            context
+                .accessibility()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.value() == Some(label.as_str()))
+                .count(),
+            2,
+            "separate messages with the same text must remain separate"
+        );
+    }
+}
+
+#[test]
 fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animation() {
     let mut app = popup();
     let mut msg =
@@ -696,16 +1159,10 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
         bounds.y1 - bounds.y0 < 70.0,
         "preview is too tall: {bounds:?}"
     );
-    let footer = tree
-        .nodes
-        .iter()
-        .find(|(_, n)| n.label() == Some("Tắt hết"))
-        .unwrap()
-        .1
-        .bounds()
-        .unwrap();
-    let extra_clearance = (footer.y1 - footer.y0) as f32 * 1.5 + 42.0;
-    assert!(app.0.popup_size.1 - extra_clearance < 200.0);
+    assert!(
+        !tree.nodes.iter().any(|(_, n)| n.label() == Some("Tắt hết")),
+        "a single conversation must not show the bulk-dismiss button"
+    );
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
     for label in ["Gửi", "Trả lời", "Thu gọn"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
@@ -1845,6 +2302,411 @@ fn reduced_motion_snaps_card_fade_and_height_without_waiting_for_time() {
             7000
         ));
     }
+}
+
+#[test]
+fn transitions_after_long_idle_start_their_clock_at_retarget() {
+    let mgr = Manager::new(None);
+    let mut msg = Message::display_only("acct", "room", "Chat", "Alice", "idle", "1", true, 0);
+    mgr.add(msg.clone());
+    let start = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), start, true);
+    let toast = &mut stack.items[0];
+    toast.content_height = 100.0;
+    assert_eq!(toast.visuals(start, true), (0.0, 100.0, false));
+    let deadline = start + toast::ARRIVAL_BRIGHT;
+    // No frames at all between initial layout and the deadline.
+    assert_eq!(toast.visuals(deadline, true), (0.0, 100.0, true));
+    let fading = toast.visuals(deadline + Duration::from_millis(45), true);
+    assert!(fading.0 > 0.0 && fading.0 < 1.0);
+    let idle = start + Duration::from_secs(20);
+    assert_eq!(toast.visuals(idle, true).0, 1.0);
+    toast.content_height = 300.0;
+    assert_eq!(toast.visuals(idle, true).1, 100.0);
+    let growing = toast.visuals(idle + Duration::from_millis(45), true).1;
+    assert!(growing > 100.0 && growing < 300.0);
+    toast.visuals(start + Duration::from_secs(30), true);
+    msg.message_id = "2".into();
+    mgr.add(msg);
+    let incoming = start + Duration::from_secs(60);
+    stack.sync(&mgr.snapshot(), incoming, true);
+    assert_eq!(stack.items[0].visuals(incoming, true).0, 1.0);
+    let restoring = stack.items[0]
+        .visuals(incoming + Duration::from_millis(45), true)
+        .0;
+    assert!(restoring > 0.0 && restoring < 1.0);
+}
+
+#[test]
+fn bulk_hover_restores_each_deadline_and_expanded_state_after_two_seconds() {
+    let mgr = Manager::new(None);
+    for _ in 0..3 {
+        mgr.show_demo();
+    }
+    let start = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), start, false);
+    stack.items[1].dim_at = Some(start + Duration::from_secs(1));
+    stack.items[2].expanded = true;
+    stack.items[2].interact(false, start);
+    assert!(stack.bulk_hover(true, start + Duration::from_secs(3)));
+    let deadlines: Vec<_> = stack.items.iter().map(|t| t.dim_at).collect();
+    stack.sync(&mgr.snapshot(), start + Duration::from_secs(30), false);
+    assert_eq!(
+        stack.items.iter().map(|t| t.dim_at).collect::<Vec<_>>(),
+        deadlines
+    );
+    assert_eq!(
+        stack.time(start + Duration::from_secs(30)),
+        start + Duration::from_secs(3)
+    );
+    assert!(stack.bulk_hover(false, start + Duration::from_secs(30)));
+    assert_eq!(stack.restore_at(), Some(start + Duration::from_secs(32)));
+    stack.sync(&mgr.snapshot(), start + Duration::from_millis(31999), false);
+    assert!(stack.highlighted());
+    stack.sync(&mgr.snapshot(), start + Duration::from_secs(32), false);
+    assert!(!stack.highlighted());
+    assert_eq!(stack.items[0].dim_at, Some(start + Duration::from_secs(36)));
+    assert!(!stack.items[0].dimmed(start + Duration::from_millis(35999)));
+    assert!(stack.items[0].dimmed(start + Duration::from_secs(36)));
+    assert!(stack.items[1].dimmed(start + Duration::from_secs(32)));
+    assert!(stack.items[2].expanded);
+    assert!(stack.items[2].dim_at.is_none());
+}
+
+#[test]
+fn bulk_hover_freezes_partial_fade_height_entry_and_exit_without_losing_their_phase() {
+    let mgr = Manager::new(None);
+    let id = mgr.show_demo();
+    mgr.show_demo();
+    let start = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), start, true);
+    stack.items[0].content_height = 100.0;
+    stack.items[0].visuals(start, true);
+    stack.items[0].content_height = 300.0;
+    stack.items[0].dim_at = Some(start);
+    mgr.dismiss(id);
+    stack.sync(&mgr.snapshot(), start + Duration::from_millis(15), true);
+    stack.items[0].visuals(start + Duration::from_millis(15), true);
+    let pause = start + Duration::from_millis(45);
+    let before = stack.items[0].visuals(pause, true);
+    let entry = stack.items[1].progress(pause, true);
+    assert!(before.0 > 0.0 && before.0 < 1.0);
+    assert!(before.1 > 100.0 && before.1 < 300.0);
+    let exit = stack.items[0].progress(pause, true);
+    assert!(exit > 0.0 && exit < 1.0);
+    stack.bulk_hover(true, pause);
+    stack.sync(&mgr.snapshot(), start + Duration::from_secs(10), true);
+    let frozen = stack.time(start + Duration::from_secs(10));
+    assert_eq!(stack.items[0].visuals(frozen, true), before);
+    assert_eq!(stack.items[1].progress(frozen, true), entry);
+    assert_eq!(stack.items[0].progress(frozen, true), exit);
+    stack.bulk_hover(false, start + Duration::from_secs(10));
+    let restored = start + Duration::from_secs(12);
+    stack.sync(&mgr.snapshot(), restored, true);
+    assert_eq!(stack.items[0].visuals(restored, true), before);
+    assert!((stack.items[0].progress(restored, true) - exit).abs() < 0.0001);
+    assert!((stack.items[1].progress(restored, true) - entry).abs() < 0.0001);
+    let after = stack.items[0].visuals(restored + Duration::from_millis(16), true);
+    assert!(after.0 > before.0 && after.1 > before.1);
+    stack.sync(&mgr.snapshot(), restored + toast::EXIT, true);
+    assert_eq!(stack.items.len(), 1);
+}
+
+#[test]
+fn bulk_hover_arrivals_start_seven_seconds_on_leave_and_reentry_preserves_remaining_time() {
+    for motion in [false, true] {
+        let mgr = Manager::new(None);
+        let mut msg = Message::display_only("acct", "room", "Chat", "Alice", "one", "1", true, 0);
+        let id = mgr.add(msg.clone());
+        mgr.show_demo();
+        let start = Instant::now();
+        let mut stack = ToastStack::default();
+        stack.sync(&mgr.snapshot(), start, motion);
+        stack.items[0].expanded = true;
+        stack.bulk_hover(true, start + Duration::from_secs(3));
+        mgr.set_draft(id, "draft during bulk hover");
+        msg.message_id = "2".into();
+        assert_eq!(mgr.add(msg.clone()), id);
+        let new_id = mgr.show_demo();
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(20), motion);
+        // Both update() and popup_ui() reconcile: repeated sync must not reset arrivals.
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(30), motion);
+        stack.bulk_hover(false, start + Duration::from_secs(40));
+        stack.bulk_hover(true, start + Duration::from_secs(41));
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(100), motion);
+        stack.bulk_hover(false, start + Duration::from_secs(100));
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(102), motion);
+        assert!(!stack.highlighted());
+        for id in [id, new_id] {
+            let toast = stack.items.iter().find(|t| t.card.id == id).unwrap();
+            assert_eq!(toast.dim_at, Some(start + Duration::from_secs(106)));
+        }
+        assert_eq!(stack.items[0].card.message_count, 2);
+        assert_eq!(stack.items[0].card.messages.len(), 2);
+        assert_eq!(stack.items[0].card.draft, "draft during bulk hover");
+        assert!(stack.items[0].expanded);
+        assert_eq!(
+            stack.items[1].dim_at,
+            Some(start + Duration::from_secs(106))
+        );
+        assert!(!stack.items[1].dimmed(start + Duration::from_millis(105999)));
+        assert!(stack.items[1].dimmed(start + Duration::from_secs(106)));
+        // A subsequent pause with an arrival during the grace period gets its own 7 seconds.
+        stack.bulk_hover(true, start + Duration::from_secs(110));
+        stack.bulk_hover(false, start + Duration::from_secs(120));
+        let grace_id = mgr.show_demo();
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(121), motion);
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(122), motion);
+        assert_eq!(
+            stack
+                .items
+                .iter()
+                .find(|t| t.card.id == grace_id)
+                .unwrap()
+                .dim_at,
+            Some(start + Duration::from_secs(128))
+        );
+        mgr.clear();
+        stack.bulk_hover(true, start + Duration::from_secs(130));
+        stack.sync(&[], start + Duration::from_secs(140), motion);
+        assert!(!stack.highlighted());
+        stack.sync(&[], start + Duration::from_secs(140) + toast::EXIT, motion);
+        assert!(stack.items.is_empty());
+        mgr.show_demo();
+        stack.sync(&mgr.snapshot(), start + Duration::from_secs(150), motion);
+        assert_eq!(
+            stack.items[0].dim_at,
+            Some(start + Duration::from_secs(157))
+        );
+    }
+}
+
+#[test]
+fn bulk_hover_respects_manager_cap_without_accumulating_new_frozen_exits() {
+    let mgr = Manager::new(None);
+    let ids: Vec<_> = (0..5).map(|_| mgr.show_demo()).collect();
+    let start = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), start, true);
+    mgr.dismiss(ids[0]);
+    stack.sync(&mgr.snapshot(), start + Duration::from_millis(10), true);
+    mgr.show_demo();
+    stack.sync(&mgr.snapshot(), start + Duration::from_millis(20), true);
+    assert_eq!(stack.items.len(), 6);
+    let pause = start + Duration::from_millis(30);
+    let exit = stack.items[0].progress(pause, true);
+    stack.bulk_hover(true, pause);
+    for i in 0..50 {
+        mgr.show_demo();
+        let now = start + Duration::from_secs(10 + i);
+        let cards = mgr.snapshot();
+        stack.sync(&cards, now, true);
+        assert_eq!(cards.len(), 5);
+        assert_eq!(
+            stack.items.len(),
+            6,
+            "only the pre-pause exit may remain beside the 5 active cards"
+        );
+        assert_eq!(stack.items[0].card.id, ids[0]);
+        assert_eq!(stack.items[0].progress(stack.time(now), true), exit);
+        assert!(stack.items[1..]
+            .iter()
+            .all(|t| cards.iter().any(|c| c.id == t.card.id)));
+    }
+    assert_eq!(mgr.overflow(), 50);
+    stack.bulk_hover(false, start + Duration::from_secs(100));
+    let restore = start + Duration::from_secs(102);
+    stack.sync(&mgr.snapshot(), restore, true);
+    assert!((stack.items[0].progress(restore, true) - exit).abs() < 0.0001);
+    stack.sync(&mgr.snapshot(), restore + toast::EXIT, true);
+    assert_eq!(stack.items.len(), 5);
+}
+
+struct TimedPopup {
+    app: NotifyApp,
+    now: Instant,
+    motion: bool,
+}
+
+impl App for TimedPopup {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.app.popup_ui_at(ui, self.now, self.motion);
+    }
+}
+
+fn timed_popup_frame(
+    app: &mut TimedPopup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    now: Instant,
+) -> (bool, Option<Instant>, bool) {
+    app.now = now;
+    context.input.time = Some(now);
+    let output = context.frame(target, app);
+    if let Some(size) = output.window_size {
+        *target = Offscreen::new_transparent(size.0, size.1, 1.0).unwrap();
+    }
+    (output.repaint, output.wake, output.close_window)
+}
+
+#[test]
+fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_loop() {
+    for motion in [false, true] {
+        let start = Instant::now();
+        let mut app = TimedPopup {
+            app: popup().0,
+            now: start,
+            motion,
+        };
+        app.app.popup_mgr.add(message("bulk body"));
+        app.app.popup_mgr.add(message("second bulk body"));
+        let mut context = Context::new(dark_theme());
+        let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+        for _ in 0..8 {
+            timed_popup_frame(&mut app, &mut context, &mut target, start);
+        }
+        for ms in (7000..=7400).step_by(16) {
+            timed_popup_frame(
+                &mut app,
+                &mut context,
+                &mut target,
+                start + Duration::from_millis(ms),
+            );
+        }
+        let (dim_width, dim_height, dim_pixels) = {
+            let image = target.snapshot();
+            (
+                image.width as usize,
+                image.height as usize,
+                image.pixels.to_vec(),
+            )
+        };
+        assert!((25..=27).contains(&surface_alpha(&target)));
+        let bounds = context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Tắt hết"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        context.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        ));
+        for ms in (7500..=8000).step_by(16) {
+            timed_popup_frame(
+                &mut app,
+                &mut context,
+                &mut target,
+                start + Duration::from_millis(ms),
+            );
+        }
+        assert!(app.app.toasts.highlighted());
+        let bright = target.snapshot();
+        let mut card_rows = 0;
+        let x = dim_width / 2;
+        for y in 0..dim_height {
+            let pixel = y * dim_width + x;
+            if (25..=27).contains(&(dim_pixels[pixel] >> 24)) && bright.pixels[pixel] >> 24 == 255 {
+                card_rows += 1;
+            }
+        }
+        assert!(
+            card_rows > 50,
+            "both dimmed card surfaces must become fully bright"
+        );
+        let paused = timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_secs(20),
+        );
+        assert!(
+            !paused.0 && paused.1.is_none(),
+            "bulk hover must sleep after settling"
+        );
+        context.input.pointer = None;
+        timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_secs(21),
+        );
+        // CPUI's button hover animation advances on frame deltas, not repeated
+        // frames at one timestamp; let that animation settle before checking idle.
+        for ms in (21016..=21500).step_by(16) {
+            timed_popup_frame(
+                &mut app,
+                &mut context,
+                &mut target,
+                start + Duration::from_millis(ms),
+            );
+        }
+        timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_millis(22999),
+        );
+        assert_eq!(surface_alpha(&target), 255);
+        let wake = timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_millis(22999),
+        );
+        assert!(!wake.0);
+        assert!(wake.1.is_some(), "grace period must schedule the restore");
+        timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_secs(23),
+        );
+        assert!((25..=27).contains(&surface_alpha(&target)));
+        assert!(!app.app.toasts.highlighted());
+        for _ in 0..3 {
+            timed_popup_frame(
+                &mut app,
+                &mut context,
+                &mut target,
+                start + Duration::from_secs(24),
+            );
+        }
+        assert!(
+            !timed_popup_frame(
+                &mut app,
+                &mut context,
+                &mut target,
+                start + Duration::from_secs(25)
+            )
+            .0
+        );
+        save_render(&target, "bulk-hover-restored.bmp");
+    }
+}
+
+#[test]
+fn popup_close_discards_bulk_pause_and_accepts_a_fresh_stack() {
+    let mut app = popup();
+    app.0.popup_mgr.show_demo();
+    let now = Instant::now();
+    app.0.toasts.sync(&app.0.popup_mgr.snapshot(), now, false);
+    app.0.toasts.bulk_hover(true, now);
+    assert!(app.0.close_requested(popup_window()));
+    assert!(!app.0.toasts.highlighted());
+    assert!(app.0.toasts.items.is_empty());
+    app.0.popup_mgr.show_demo();
+    app.0.toasts.sync(&app.0.popup_mgr.snapshot(), now, false);
+    assert_eq!(
+        app.0.toasts.items[0].dim_at,
+        Some(now + toast::ARRIVAL_BRIGHT)
+    );
 }
 
 struct MainForm(NotifyApp);

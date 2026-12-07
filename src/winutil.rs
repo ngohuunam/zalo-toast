@@ -1,5 +1,5 @@
 //! Small Win32 helpers shared by the app and tray modules:
-//! single-instance mutex, window lookup, monitor work areas,
+//! single-instance mutex, window lookup, monitor bounds/work areas,
 //! local-time formatting and the process integrity level (used by
 //! the tray-failure hint).
 
@@ -17,6 +17,7 @@ use windows_sys::Win32::Security::{GetTokenInformation, TokenIntegrityLevel, TOK
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, PostMessageW, SystemParametersInfoW, HWND_MESSAGE,
     MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
@@ -83,11 +84,20 @@ pub fn monitors() -> Vec<Monitor> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(info.szDevice.len());
-            let rc = info.monitorInfo.rcWork;
-            if rc.right > rc.left && rc.bottom > rc.top {
+            let rc = info.monitorInfo.rcMonitor;
+            let work = info.monitorInfo.rcWork;
+            if rc.right > rc.left
+                && rc.bottom > rc.top
+                && work.left >= rc.left
+                && work.top >= rc.top
+                && work.right <= rc.right
+                && work.bottom <= rc.bottom
+                && work.right > work.left
+                && work.bottom > work.top
+            {
                 (*(data as *mut Vec<Monitor>)).push(Monitor {
                     device: String::from_utf16_lossy(&info.szDevice[..end]),
-                    work_area: (rc.left, rc.top, rc.right, rc.bottom),
+                    work_area: (work.left, work.top, work.right, work.bottom),
                     primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                 });
             }
@@ -123,6 +133,16 @@ pub fn next_monitor<'a>(monitors: &'a [Monitor], device: &str) -> Option<&'a Mon
     let current = selected_monitor(monitors, device)?;
     let index = monitors.iter().position(|m| m.device == current.device)?;
     Some(&monitors[(index + 1) % monitors.len()])
+}
+
+/// Bootstrap only; use the actual window scale once CPUI reports it.
+pub fn system_scale_factor() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
 }
 
 /// Selected monitor work area in physical pixels: (left, top, right, bottom).
@@ -229,7 +249,7 @@ mod tests {
         let mut displays = vec![
             Monitor {
                 device: "left".to_string(),
-                work_area: (-1920, -200, 0, 880),
+                work_area: (-1920, -200, 0, 840),
                 primary: false,
             },
             Monitor {
@@ -243,7 +263,7 @@ mod tests {
         assert_eq!(next_monitor(&displays, "left").unwrap().device, "primary");
         assert_eq!(
             selected_monitor(&displays, "left").unwrap().work_area,
-            (-1920, -200, 0, 880)
+            (-1920, -200, 0, 840)
         );
         displays.reverse();
         assert_eq!(selected_monitor(&displays, "left").unwrap().device, "left");
@@ -264,6 +284,7 @@ mod tests {
 
     #[test]
     fn native_monitor_enumeration_has_valid_device_names_and_work_areas() {
+        assert!(system_scale_factor().is_finite() && system_scale_factor() > 0.0);
         let displays = monitors();
         assert!(!displays.is_empty(), "Windows returned no displays");
         assert_eq!(displays.iter().filter(|m| m.primary).count(), 1);
@@ -272,7 +293,7 @@ mod tests {
             assert!(!monitor.device.is_empty());
             assert!(right > left && bottom > top);
             println!(
-                "{}: {:?}, primary={}",
+                "{}: work_area={:?}, primary={}",
                 monitor.device, monitor.work_area, monitor.primary
             );
             assert_eq!(work_area(&monitor.device), Some(monitor.work_area));
