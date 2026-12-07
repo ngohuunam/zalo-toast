@@ -5,12 +5,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const KEYS: [&str; 5] = [
+const KEYS: [&str; 6] = [
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
     "ZRUST_NOTIFY_ACCOUNT_ID",
     "ZRUST_NOTIFY_CONVERSATION_ID",
     "ZRUST_NOTIFY_TRUST_PRIVATE_HTTP",
+    "ZRUST_NOTIFY_MONITOR",
 ];
 
 // Deliberately no Debug: credentials must not end up in diagnostics.
@@ -21,6 +22,7 @@ pub struct Settings {
     pub account: String,
     pub thread: String,
     pub trust_http: bool,
+    pub monitor: String,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             account: String::new(),
             thread: String::new(),
             trust_http: false,
+            monitor: String::new(),
         }
     }
 }
@@ -123,6 +126,7 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
                     }
                 }
             }
+            "ZRUST_NOTIFY_MONITOR" => settings.monitor = decoded,
             _ => unreachable!(),
         }
     }
@@ -159,7 +163,7 @@ fn quoted(input: &str) -> String {
     result
 }
 
-/// Replace only our five keys, preserving all other lines verbatim. Validate
+/// Replace only our keys, preserving all other lines verbatim. Validate
 /// first, then write alongside the destination and atomically replace it.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
     let input = read(path)?.unwrap_or_default();
@@ -180,6 +184,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         settings.account.as_str(),
         settings.thread.as_str(),
         http.as_str(),
+        settings.monitor.as_str(),
     ]) {
         output.push_str(&format!("{}={}\n", key, quoted(value)));
     }

@@ -25,6 +25,7 @@ use crate::winutil;
 pub enum AppMsg {
     TrayOpen,
     TrayDemo,
+    TrayNextMonitor,
     TrayQuit,
     /// A message arrived; the engine thread blocks on the ack so the
     /// cursor only commits after the card exists (Go semantics).
@@ -80,7 +81,7 @@ fn dark_theme() -> Theme {
 }
 
 fn main_options() -> Options {
-    Options::new("Zrust Notify CPUI")
+    Options::new(crate::APP_TITLE)
         .size(720.0, 760.0)
         .min_size(430.0, 500.0)
         .appearance(Appearance::Dark)
@@ -88,7 +89,7 @@ fn main_options() -> Options {
 }
 
 fn popup_options() -> Options {
-    Options::new("Zrust Notify CPUI")
+    Options::new(crate::APP_TITLE)
         .size(380.0, 240.0)
         .decorations(false)
         // CPUI keeps per-pixel alpha on Windows; blank stack space and gaps
@@ -158,6 +159,9 @@ pub struct NotifyApp {
     account: String,
     thread: String,
     trust_http: bool,
+    monitor: String,
+    auto_connect: bool,
+    auto_connect_epoch: Option<u64>,
     env_path: Option<PathBuf>,
     settings_status: String,
     status: String,
@@ -180,6 +184,7 @@ impl NotifyApp {
     }
 
     fn disconnect(&mut self, announce: bool) {
+        self.auto_connect_epoch = None;
         self.epoch += 1;
         if let Some(s) = self.session.take() {
             s.cancel_run();
@@ -193,6 +198,7 @@ impl NotifyApp {
     }
 
     fn connect(&mut self) {
+        self.auto_connect_epoch = None;
         if self.token.trim().is_empty() {
             self.status = "Nhập Bearer token để kết nối.".to_string();
             return;
@@ -255,6 +261,19 @@ impl NotifyApp {
         });
     }
 
+    fn next_monitor(&mut self) {
+        let monitors = winutil::monitors();
+        let Some(next) = winutil::next_monitor(&monitors, &self.monitor) else {
+            self.status = "Không đọc được danh sách màn hình.".to_string();
+            return;
+        };
+        self.monitor = next.device.clone();
+        self.status = format!(
+            "Thông báo chuyển sang {}. Bấm Lưu .env để nhớ lựa chọn.",
+            self.monitor
+        );
+    }
+
     fn form_settings(&self) -> Settings {
         Settings {
             node_url: self.node_url.clone(),
@@ -262,6 +281,7 @@ impl NotifyApp {
             account: self.account.clone(),
             thread: self.thread.clone(),
             trust_http: self.trust_http,
+            monitor: self.monitor.clone(),
         }
     }
 
@@ -271,6 +291,7 @@ impl NotifyApp {
         self.account = settings.account;
         self.thread = settings.thread;
         self.trust_http = settings.trust_http;
+        self.monitor = settings.monitor;
     }
 
     fn save_settings(&mut self) {
@@ -285,38 +306,90 @@ impl NotifyApp {
         };
     }
 
-    fn load_settings(&mut self) {
+    fn load_settings(&mut self) -> bool {
         let Some(path) = self.env_path.clone() else {
             self.settings_status =
                 "Không xác định được đường dẫn .env cạnh executable.".to_string();
-            return;
+            return false;
         };
-        self.load_settings_from(&path);
+        self.load_settings_from(&path)
     }
 
-    fn load_settings_from(&mut self, path: &Path) {
+    fn load_settings_from(&mut self, path: &Path) -> bool {
         match settings::load(path) {
             Ok(Some(settings)) => {
                 self.apply_settings(settings);
                 self.settings_status = "Đã nạp .env vào form; bấm Kết nối để áp dụng.".to_string();
+                return true;
             }
             Ok(None) => self.settings_status = "Chưa có .env; form được giữ nguyên.".to_string(),
             Err(message) => self.settings_status = message.to_string(),
         }
+        false
+    }
+
+    fn load_startup_settings(&mut self) {
+        self.auto_connect = self.load_settings()
+            && !self.demo_on_start
+            && !self.node_url.trim().is_empty()
+            && !self.token.trim().is_empty();
+    }
+
+    /// Returns whether the configuration window needs to be shown at startup.
+    fn start(&mut self) -> bool {
+        self.started = true;
+        if self.demo_on_start {
+            self.show_demo();
+        }
+        if std::mem::take(&mut self.auto_connect) {
+            self.connect();
+            if self.session.is_none() {
+                return true;
+            }
+            self.auto_connect_epoch = Some(self.epoch);
+            self.settings_status = "Đã nạp .env; đang tự kết nối.".to_string();
+            return !self.tray_ready;
+        }
+        !self.tray_ready || !self.tray_mode
+    }
+
+    /// Only the current startup attempt can announce its first working SSE stream.
+    fn session_status(&mut self, epoch: u64, status: String) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        let connected = self.auto_connect_epoch == Some(epoch)
+            && status == zrust_notify_cpui::engine::STATUS_CONNECTED;
+        if connected {
+            self.auto_connect_epoch = None;
+            self.settings_status = "Đã tự kết nối từ .env.".to_string();
+        }
+        self.status = status;
+        connected && self.tray_ready
+    }
+
+    /// Returns whether a failed startup connection needs the configuration window.
+    fn session_ended(&mut self, epoch: u64, err: Option<Error>) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        if let Some(session) = self.session.take() {
+            session.close();
+        }
+        *self.conn.lock().unwrap() = None;
+        self.popup_mgr.clear();
+        if let Some(error) = err {
+            self.status = format!("Kết nối dừng: {}", error);
+        }
+        self.auto_connect_epoch.take() == Some(epoch)
     }
 }
 
 impl App for NotifyApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.bus.set_waker(app.waker());
-        if !self.started {
-            self.started = true;
-            if self.demo_on_start {
-                self.show_demo();
-            }
-            if !self.tray_mode || !self.tray_ready {
-                app.open_window(Window::MAIN, main_options());
-            }
+        if !self.started && self.start() {
+            app.open_window(Window::MAIN, main_options());
         }
         for msg in self.bus.drain() {
             match msg {
@@ -324,29 +397,24 @@ impl App for NotifyApp {
                     app.open_window(Window::MAIN, main_options());
                 }
                 AppMsg::TrayDemo => self.show_demo(),
+                AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
                 AppMsg::Arrived(m, ack) => {
                     self.popup_mgr.add(m);
                     let _ = ack.send(Ok(()));
                 }
                 AppMsg::Status(epoch, s) => {
-                    if epoch == self.epoch {
-                        self.status = s;
+                    if self.session_status(epoch, s) && !tray::notify_connected() {
+                        self.status = "Đã kết nối, nhưng không tìm thấy cửa sổ khay.".to_string();
+                        app.open_window(Window::MAIN, main_options());
                     }
                 }
                 AppMsg::StatusLine(s) => {
                     self.status = s;
                 }
                 AppMsg::RunEnded(epoch, err) => {
-                    if epoch == self.epoch {
-                        if let Some(s) = self.session.take() {
-                            s.close();
-                        }
-                        *self.conn.lock().unwrap() = None;
-                        self.popup_mgr.clear();
-                        if let Some(e) = err {
-                            self.status = format!("Kết nối dừng: {}", e);
-                        }
+                    if self.session_ended(epoch, err) {
+                        app.open_window(Window::MAIN, main_options());
                     }
                 }
                 AppMsg::PopupChanged => {}
@@ -412,6 +480,11 @@ impl NotifyApp {
         let mut hide = false;
         let mut save = false;
         let mut load = false;
+        let mut next_monitor = false;
+        let monitors = winutil::monitors();
+        let monitor_label = winutil::selected_monitor(&monitors, &self.monitor)
+            .map(|monitor| format!("Màn hình thông báo: {}", monitor.device))
+            .unwrap_or_else(|| "Màn hình thông báo: mặc định hệ thống".to_string());
         let status = self.status.clone();
         let settings_status = self.settings_status.clone();
         let env_label = self
@@ -421,7 +494,7 @@ impl NotifyApp {
             .unwrap_or_else(|| "Không xác định được đường dẫn .env.".to_string());
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
-                ui.heading("Zrust Notify CPUI");
+                ui.heading(crate::APP_TITLE);
                 ui.text("Chat qua popup riêng tự vẽ (CPUI) · Rust native")
                     .muted();
                 ui.separator();
@@ -449,6 +522,8 @@ impl NotifyApp {
                 });
                 ui.text("Nạp: chọn file .env. Lưu/khởi động: .env cạnh executable.")
                     .muted();
+                ui.text("Khởi động sẽ tự kết nối ẩn nếu .env có địa chỉ node và token.")
+                    .muted();
                 ui.text("Token lưu dạng văn bản thuần.").muted();
                 ui.text(env_label).muted();
                 if !settings_status.is_empty() {
@@ -463,6 +538,14 @@ impl NotifyApp {
                     }
                 });
                 ui.text(status);
+                ui.text(monitor_label).muted();
+                if ui
+                    .button("Chuyển màn hình thông báo")
+                    .disabled(monitors.len() < 2)
+                    .clicked()
+                {
+                    next_monitor = true;
+                }
                 ui.row().gap(8.0).children(|ui| {
                     if ui.button("Thử thông báo").clicked() {
                         demo = true;
@@ -485,6 +568,9 @@ impl NotifyApp {
                 dialog = dialog.directory(dir);
             }
             ui.show_file_dialog("load-env", dialog);
+        }
+        if next_monitor {
+            self.next_monitor();
         }
         if connect {
             self.connect();
@@ -518,11 +604,12 @@ impl NotifyApp {
         let mut dismiss_all = false;
         let mut stack_height = 0.0;
         let mut footer_height = 0.0;
+        let stack_lift = ui.theme().control_height * 1.5 + 42.0;
         ui.column()
             .w_fill()
             .h_fill()
             .p(6.0)
-            .gap(6.0)
+            .gap(6.0 + stack_lift)
             .children(|ui| {
                 // The viewport is bounded by the actual window; its CONTENT is
                 // intrinsic/unbounded vertically, so CPUI measures wrapped text,
@@ -574,7 +661,7 @@ impl NotifyApp {
             ui.open_window(Window::MAIN, main_options());
         }
         if stack_height > 0.0 && footer_height > 0.0 {
-            self.layout_popup_window(ui, stack_height + footer_height + 18.0);
+            self.layout_popup_window(ui, stack_height + footer_height + 18.0 + stack_lift);
         } else {
             // Response rectangles come from the preceding laid-out frame.
             ui.request_repaint();
@@ -593,9 +680,10 @@ impl NotifyApp {
         let mgr = self.popup_mgr.clone();
         // Both modes cap history, leaving the header/composer and next toast
         // outside its scroll. Use the desktop, never the resized popup height.
-        let history_max_height = winutil::work_area().map_or(240.0, |(_, top, _, bottom)| {
-            240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
-        });
+        let history_max_height = winutil::work_area(&self.monitor)
+            .map_or(240.0, |(_, top, _, bottom)| {
+                240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
+            });
         let editor = self
             .editors
             .entry(card.id)
@@ -842,7 +930,7 @@ impl NotifyApp {
     /// Fit the measured content, retaining scrolling only when the physical
     /// desktop cannot contain it. Never impose a 70% cap or a minimum blank tail.
     fn layout_popup_window(&mut self, ui: &mut Ui<'_>, content_height: f32) {
-        let Some(work_area) = winutil::work_area() else {
+        let Some(work_area) = winutil::work_area(&self.monitor) else {
             return;
         };
         let ((width, height), (x, y)) =
@@ -855,6 +943,7 @@ impl NotifyApp {
         if (x - self.popup_pos.0).abs() > 0.5 || (y - self.popup_pos.1).abs() > 0.5 {
             ui.set_window_position(x, y);
             self.popup_pos = (x, y);
+            ui.request_repaint();
         }
     }
 }
@@ -910,6 +999,9 @@ pub fn run() {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
+        monitor: String::new(),
+        auto_connect: false,
+        auto_connect_epoch: None,
         env_path,
         settings_status: String::new(),
         status,
@@ -924,7 +1016,7 @@ pub fn run() {
         demo_on_start: demo,
         tray_mode,
     };
-    app.load_settings();
+    app.load_startup_settings();
     let _ = cpui::run_in_background(main_options(), app);
     // The tray thread blocks on its own message pump; end the
     // process outright once the CPUI loop is done.

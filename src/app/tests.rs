@@ -25,6 +25,9 @@ fn popup() -> Popup {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
+        monitor: String::new(),
+        auto_connect: false,
+        auto_connect_epoch: None,
         env_path: None,
         settings_status: String::new(),
         status: String::new(),
@@ -200,6 +203,56 @@ fn popup_surface_keeps_outer_pixels_transparent_and_cards_readable() {
         "individual cards still need a readable surface"
     );
     save_render(&target, "transparent-popup.bmp");
+}
+
+#[test]
+fn toast_stack_leaves_button_scaled_clearance_without_moving_footer() {
+    for button_height in [32.0, 48.0] {
+        let mut app = popup();
+        app.0.popup_mgr.show_demo();
+        let mut theme = dark_theme();
+        theme.motion = 0.0;
+        theme.control_height = button_height;
+        let mut context = Context::new(theme);
+        let target = settle(&mut app, &mut context);
+        let tree = context.accessibility();
+        let footer = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Tắt hết"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert_eq!(footer.y1 - footer.y0, f64::from(button_height));
+        assert_eq!(footer.y1, f64::from(app.0.popup_size.1 - 6.0));
+        let work_area = winutil::work_area(&app.0.monitor).unwrap();
+        assert!(
+            (f64::from(app.0.popup_pos.1) + footer.y1 - f64::from(work_area.3 - 16)).abs() <= 0.5,
+            "footer moved away from its desktop anchor: {footer:?}"
+        );
+        let image = target.snapshot();
+        let width = image.width as usize;
+        let card_bottom = (0..image.height as usize)
+            .rfind(|&y| image.pixels[y * width + width / 2] >> 24 > 200)
+            .unwrap()
+            + 1;
+        assert!(
+            (footer.y0 - card_bottom as f64 - (6.0 + f64::from(button_height) * 1.5 + 42.0))
+                .abs()
+                <= 1.0,
+            "stack clearance does not follow button height: bottom={card_bottom}, footer={footer:?}"
+        );
+        assert!(
+            image.pixels[(card_bottom + 16) * width..footer.y0 as usize * width]
+                .iter()
+                .all(|pixel| pixel >> 24 == 0)
+        );
+        save_render(
+            &target,
+            &format!("toast-stack-clearance-{button_height}.bmp"),
+        );
+    }
 }
 
 #[test]
@@ -643,7 +696,16 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
         bounds.y1 - bounds.y0 < 70.0,
         "preview is too tall: {bounds:?}"
     );
-    assert!(app.0.popup_size.1 < 200.0);
+    let footer = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Tắt hết"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let extra_clearance = (footer.y1 - footer.y0) as f32 * 1.5 + 42.0;
+    assert!(app.0.popup_size.1 - extra_clearance < 200.0);
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
     for label in ["Gửi", "Trả lời", "Thu gọn"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
@@ -1813,9 +1875,14 @@ fn main_form_has_settings_controls_without_history_or_inline_reply() {
         "Ngắt kết nối",
         "Thử thông báo",
         "Ẩn vào khay",
+        "Chuyển màn hình thông báo",
     ] {
         assert!(labels.contains(&label), "missing form control: {label}");
     }
+    assert!(tree
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(crate::APP_TITLE)));
     assert!(!labels.iter().any(|label| label.contains("Tin gần đây")
         || label.contains("Trả lời tin gần nhất")
         || *label == "Gửi trả lời"));
@@ -1947,6 +2014,7 @@ fn form_picker_loads_selected_file_and_preserves_form_on_cancel_or_errors() {
         account: String::new(),
         thread: "selected-conversation".to_string(),
         trust_http: true,
+        monitor: r"\\.\DISPLAY2".to_string(),
     };
     std::fs::remove_file(&selected).unwrap();
     settings::save(&selected, &chosen).unwrap();
@@ -1965,4 +2033,184 @@ fn form_picker_loads_selected_file_and_preserves_form_on_cancel_or_errors() {
     assert!(settings::load(&default_path).unwrap().unwrap() == chosen);
     assert_eq!(std::fs::read(&selected).unwrap(), selected_bytes);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_settings_arm_only_complete_saved_credentials_and_keep_demo_offline() {
+    let dir = std::env::temp_dir().join(format!(
+        "zrust-startup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(".env");
+    let mut app = popup().0;
+    app.env_path = Some(path.clone());
+    app.token = "synthetic-previous-token".to_string();
+    app.load_startup_settings();
+    assert!(
+        !app.auto_connect,
+        "missing file must not use previous form credentials"
+    );
+    for (node_url, token, expected) in [
+        ("http://127.0.0.1:8790", "", false),
+        ("", "synthetic-test-only", false),
+        ("   ", "synthetic-test-only", false),
+        ("http://127.0.0.1:8790", "  ", false),
+        ("http://127.0.0.1:8790", "synthetic-test-only", true),
+    ] {
+        let settings = Settings {
+            node_url: node_url.to_string(),
+            token: token.to_string(),
+            ..Settings::default()
+        };
+        settings::save(&path, &settings).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        app.load_startup_settings();
+        assert_eq!(app.auto_connect, expected);
+        assert!(app.form_settings() == settings);
+        assert!(app.session.is_none(), "loading waits for the startup hook");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "startup must not save implicitly"
+        );
+    }
+    app.demo_on_start = true;
+    app.load_startup_settings();
+    assert!(!app.auto_connect);
+    assert!(app.start());
+    assert!(app.session.is_none());
+    assert_eq!(app.popup_mgr.snapshot().len(), 1);
+    app.demo_on_start = false;
+    std::fs::write(&path, "ZRUST_NOTIFY_TOKEN=\"synthetic-broken").unwrap();
+    let before = app.form_settings();
+    app.load_startup_settings();
+    assert!(!app.auto_connect);
+    assert!(app.form_settings() == before);
+    assert!(!app.settings_status.contains("synthetic-broken"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_window_policy_keeps_successful_attempt_hidden_and_reveals_invalid_config() {
+    let mut app = popup().0;
+    app.tray_ready = true;
+    assert!(
+        app.start(),
+        "normal launch without saved credentials opens the form"
+    );
+    app.tray_mode = true;
+    assert!(
+        !app.start(),
+        "explicit --tray still works without credentials"
+    );
+    app.tray_ready = false;
+    assert!(app.start(), "tray failure must leave an accessible window");
+    for tray_ready in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        app.node_url = format!("http://{}", listener.local_addr().unwrap());
+        app.token = "synthetic-startup-only".to_string();
+        app.tray_ready = tray_ready;
+        app.auto_connect = true;
+        assert_eq!(app.start(), !tray_ready);
+        assert!(app.session.is_some());
+        assert_eq!(app.auto_connect_epoch, Some(app.epoch));
+        assert!(!app.auto_connect, "attempt is consumed once");
+        app.disconnect(false);
+        assert!(app.auto_connect_epoch.is_none());
+        assert!(app.conn.lock().unwrap().is_none());
+    }
+    app.node_url = "invalid-node-url".to_string();
+    app.tray_ready = true;
+    app.auto_connect = true;
+    assert!(
+        app.start(),
+        "validation failure shows the form even with --tray"
+    );
+    assert!(app.session.is_none());
+    assert!(app.auto_connect_epoch.is_none());
+}
+
+#[test]
+fn startup_success_notice_waits_for_current_sse_and_fires_only_once() {
+    let mut app = popup().0;
+    app.tray_ready = true;
+    app.epoch = 7;
+    app.auto_connect_epoch = Some(7);
+    app.status = "unchanged".to_string();
+    assert!(!app.session_status(6, "Connected to the message bus.".to_string()));
+    assert_eq!(app.status, "unchanged");
+    assert_eq!(app.auto_connect_epoch, Some(7));
+    assert!(!app.session_status(
+        7,
+        "Đã kết nối — node sẵn sàng. Đang nhận tin nhắn…".to_string()
+    ));
+    assert!(!app.session_status(7, "Connecting to the message bus…".to_string()));
+    assert_eq!(app.auto_connect_epoch, Some(7));
+    assert!(app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(app.auto_connect_epoch.is_none());
+    assert!(
+        !app.session_status(7, "Connected to the message bus.".to_string()),
+        "reconnect must not repeat the startup balloon"
+    );
+    app.auto_connect_epoch = Some(7);
+    app.tray_ready = false;
+    assert!(!app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(app.auto_connect_epoch.is_none());
+    app.auto_connect_epoch = Some(7);
+    app.disconnect(false);
+    assert!(!app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(app.auto_connect_epoch.is_none());
+}
+
+#[test]
+fn switching_monitor_preserves_live_cards_editors_and_presentation() {
+    let mut app = popup().0;
+    let id = app.popup_mgr.show_demo();
+    app.popup_mgr.set_draft(id, "keep draft");
+    app.editors.insert(id, "keep UI buffer".to_string());
+    app.toasts
+        .sync(&app.popup_mgr.snapshot(), Instant::now(), false);
+    app.toasts.items[0].expanded = true;
+    let entered = app.toasts.items[0].entered;
+    let displays = winutil::monitors();
+    let next = winutil::next_monitor(&displays, &app.monitor)
+        .unwrap()
+        .device
+        .clone();
+    app.next_monitor();
+    assert_eq!(app.monitor, next);
+    assert_eq!(app.popup_mgr.snapshot()[0].id, id);
+    assert_eq!(app.popup_mgr.snapshot()[0].draft, "keep draft");
+    assert_eq!(app.editors[&id], "keep UI buffer");
+    assert!(app.toasts.items[0].expanded);
+    assert_eq!(app.toasts.items[0].entered, entered);
+    assert!(app.popup_open);
+    assert_eq!(app.form_settings().monitor, next);
+}
+
+#[test]
+fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
+    let mut app = popup().0;
+    app.epoch = 9;
+    app.auto_connect_epoch = Some(9);
+    app.popup_mgr.show_demo();
+    assert!(!app.session_ended(8, Some(failure("AUTH", "stale error"))));
+    assert_eq!(app.auto_connect_epoch, Some(9));
+    assert_eq!(app.popup_mgr.snapshot().len(), 1);
+    assert!(app.session_ended(9, Some(failure("AUTH", "synthetic auth failure"))));
+    assert!(app.auto_connect_epoch.is_none());
+    assert!(app.session.is_none());
+    assert!(app.conn.lock().unwrap().is_none());
+    assert!(app.popup_mgr.snapshot().is_empty());
+    assert!(app.status.contains("synthetic auth failure"));
+    assert!(!app.session_status(9, zrust_notify_cpui::engine::STATUS_CONNECTED.to_string()));
+    assert!(
+        !app.session_ended(9, None),
+        "manual/previously announced sessions stay in tray"
+    );
 }

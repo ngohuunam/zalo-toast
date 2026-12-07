@@ -23,6 +23,9 @@ pub use state::DurableState;
 use http::{Client, Exchange};
 use sse::RecvErr;
 
+/// Emitted only after the SSE response status and content type are validated.
+pub const STATUS_CONNECTED: &str = "Connected to the message bus.";
+
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
 #[derive(Clone, Debug, Default)]
@@ -592,7 +595,7 @@ impl Session {
             ));
         }
         on_connected();
-        status("Connected to the message bus.");
+        status(STATUS_CONNECTED);
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
             self.handle_frame(id, data, on_message, status)
         };

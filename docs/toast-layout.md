@@ -1,6 +1,117 @@
 # Giới hạn nội dung toast
 
-Cập nhật 2026-12-07; package 0.1.0. Workspace `D:/Code/zrust-notify-cpui`. Agent ZCode, ref `zcode/20261207-074530`. Bằng chứng toast-scroll/clamp/idle opacity cũ bên dưới giữ theo ngày lịch sử.
+Cập nhật 2026-12-07; package 0.1.0. Workspace `D:/Code/zrust-notify-cpui`. Agent ZCode, ref `zcode/20261207-100038`. Bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+
+## Kiểm mới trước commit monitor/startup/version — 2026-12-07
+
+Windows MSVC: **51/51 scoped tests pass** = app/offscreen + helpers **38** + winutil **3** + settings **9** + engine SSE streaming **1**, không failed/ignored. Execution theo Cargo lần lượt **18,70/0,05/0,23/0,20 giây**; `cargo check` exit0 (**1,29 giây** theo Cargo), `cargo fmt --check` exit0. Nhóm app kiểm startup hidden/config/error/tray policy, đúng epoch/SSE notice một lần, chuyển màn hình giữ thẻ/nháp/editor/expand, clearance/version và regressions toast; Win32 kiểm enumeration/work-area/cycle/fallback và post tới message-only window. Settings roundtrip gồm monitor; regression streaming kiểm luồng SSE/resume hiện dùng `STATUS_CONNECTED` chung.
+
+Lệnh PowerShell từ bất kỳ CWD nào, dùng debug output có sẵn, không deploy/launch:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui winutil::tests -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib settings::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests::streaming_invalid_unknown_self_backlog_and_restart -- --exact
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+**Sai → đúng:** số **89/89** dưới mục triển khai chọn màn hình/tự kết nối là bằng chứng trước lần chuẩn bị commit này; số mới là **51/51** theo các filter trên. App/helpers là **38**, Win32 là **3**, tổng binary **41**; không gọi cả41 là app tests. `tray.rs` chưa có module test riêng: filter `tray::` ra 0 tests không phải pass. Test message-only posting không chứng minh balloon/menu hoạt động live. Nếu post thành công nhưng `Shell_NotifyIconW(NIM_MODIFY)` thất bại sau đó, tray chỉ ghi status line; form vẫn ẩn, người dùng cần mở app để xem lỗi balloon. Kết nối không bị hủy. SPEC đã sửa hai mô tả cũ 5 key thành **6** key `.env`.
+
+**Điều kiện dừng:** fail/0 tests/thiếu regression startup-monitor, source đổi sau kiểm, thiếu key monitor khi roundtrip hoặc mất nháp/thẻ khi chuyển màn hình phải điều tra trước commit. **Chưa làm / chưa verify:** không full suite, các test cards/engine độc lập khác hoặc resource-monitor, không release build lại/deploy/restart app; không đọc credential thật. Windows MSVC đã kiểm; Windows GNU dùng cùng source UI nhưng chưa cross-build, library Linux/macOS chưa chạy. Chưa GUI/tray balloon/menu native, node live, chuyển hai màn hình mixed-DPI, IME/click-through; reaction/quoted reply vẫn chỉ là kế hoạch. Các ghi chú không commit/push trong bằng chứng cũ mô tả thời điểm triển khai trước.
+
+## Nâng tới đường đỏ và hiển thị version — 2026-12-07
+
+Agent ZCode, ref `zcode/sess_aebcef87-560d-4753-b589-7bb1d8349aaa`; package **0.1.0**. Ảnh yêu cầu mới cho thấy cần nâng đáy cụm thêm khoảng **42 px** trên bản đã nâng1,5 lần nút. `popup_ui` dùng `stack_lift = 1.5 × theme.control_height + 42` logical px, cộng cùng giá trị vào gap và content height gửi geometry. Theme nút32: khe stack/footer **96 logical px** (cũ54); nút48: **120 logical px** (cũ78). Nút Tắt hết/padding/footer/neo desktop không đổi; vùng trống alpha0. Các số là hằng số thiết kế ngày2026-12-07, không phải nhận diện input hoặc số đo desktop/DPI thực.
+
+`src/main.rs::APP_TITLE` dùng `concat!("Zrust Notify CPUI v", env!("CARGO_PKG_VERSION"))`; không thêm nơi khai báo số version. Main/popup title, heading form, title khay ẩn, tooltip và dòng đầu menu chuột phải cùng hiển thị **Zrust Notify CPUI v0.1.0**. Dòng menu dùng `MF_GRAYED`/ID105, separator trước các lệnh demo/mở/thoát đang có; không đổi handlers, mutex/class hoặc settings.
+
+Lệnh PowerShell từ bất kỳ CWD nào; output release này tách khỏi process đang chạy tại `target/release`:
+
+```powershell
+$env:ZRUST_POPUP_RENDER_DIR = 'D:/Code/zrust-notify-cpui/target/toast-clearance-renders'
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --release --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+Remove-Item Env:ZRUST_POPUP_RENDER_DIR
+```
+
+Windows MSVC **33/33 scoped app/offscreen + helper tests pass**, không failed/ignored; Cargo execution **9,58 giây**, compile **13,77 giây**. Kiểm pixel/accessibility khe96/120, footer vẫn cách đáy popup6 và đáy work-area16 logical px, khoảng trống alpha0; các regression overflow/scroll/compact/reply/draft/animation giữ pass. Heading phải khớp chính xác APP_TITLE và controls form cũ còn đủ. Đã xem `target/toast-clearance-renders/toast-stack-redline-32.png` (**380×238 px**, offscreen scale1), chuyển từ BMP do test tạo. Release MSVC locked/offline **exit0, 19,51 giây** theo Cargo, tại `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.560.768 byte**, timestamp local **2026-12-07 09:08:48 +07:00**, mới hơn ba source main/app/tray. SHA256 `0265abcce7ea9a5dc373ceaf75808c0fea76080f58a64ba578e3f8b34a5f6dd5`. `.env` sẵn cạnh bản mới khớp byte với `target/release/.env` cạnh process đang chạy; chỉ so hash nội bộ, không in credential/hash credential hoặc sửa/copy file.
+
+**Sai → đúng:** lần đầu32/33 pass, exit101 vì assertion version mới đọc `node.value()`; heading CPUI dùng `node.label()`, xác nhận trong source dependency. Người dùng duyệt sửa riêng property này; giữ so sánh chính xác APP_TITLE, không hạ/xóa/skip kiểm tra. Chạy lại đủ33 pass. Fmt check đầu exit1 do xuống dòng import mới trong tray; sửa format, không đổi hành vi.
+
+**Điều kiện dừng:** fail/0 tests, footer lệch anchor, khe khác96/120 tại hai theme trên, khoảng trống có nền, heading thiếu version hoặc menu làm mất lệnh cũ phải điều tra. **Chưa làm / chưa verify:** không restart/launch/deploy app, commit/push hoặc full suite; chưa quan sát GUI/menu Windows native, DPI/multi-monitor/click-through, node live. Windows MSVC đã build/test; Windows GNU dùng cùng GUI source nhưng chưa có target để cross-build; Linux/macOS chỉ stub/library không đổi và không chạy lại. Không thay engine/cards/settings/resource-monitor, schema hoặc dependency; không chạy tests độc lập của các module này. Đóng bản cũ bằng menu Thoát trước khi mở executable mới vì single-instance sẽ chuyển tiếp về process cũ. Các mục bên dưới là bằng chứng lịch sử trước revision nâng42px/version này.
+
+## Chọn màn hình và tự kết nối ẩn — 2026-12-07
+
+Agent ZCode, ref `zcode/sess_1233c965-7c2b-48e1-bf1b-982548a7a5e0`; package **0.1.0**. Popup không còn chỉ neo màn hình chính: `winutil::monitors()` enumerate `EnumDisplayMonitors`/`GetMonitorInfoW`, lưu `szDevice` + `rcWork` + primary; form và menu khay có **Chuyển màn hình thông báo** cycle qua màn hình kế. `NotifyApp.monitor` giữ chuỗi rỗng = primary; tên đã lưu không còn (hot-unplug) fallback primary mà không xoá giá trị trên đĩa. Geometry và history cap đều dùng work-area màn hình chọn; đổi vị trí gọi `request_repaint` để layout/scale tính lại. Thẻ, nháp, editor, trạng thái expand và `entered` không đổi khi chuyển. Lựa chọn chỉ ghi đĩa qua **Lưu .env** vào key thứ sáu `ZRUST_NOTIFY_MONITOR`; file cũ thiếu key vẫn hợp lệ.
+
+Startup đọc `.env` cạnh executable; nếu không `--demo`, node URL và token khác rỗng (IDs optional), app arm đúng một lần auto-connect và **không mở cửa sổ chính** khi tray sẵn sàng. `preflight`/`run` chạy nền như nút Kết nối. Chỉ status `engine::STATUS_CONNECTED` — phát sau khi HTTP 200 và content-type `text/event-stream` hợp lệ — của đúng epoch startup mới gửi **một** balloon `NIF_INFO`/`NIIF_INFO` qua `NIM_MODIFY`; nhấp balloon mở cửa sổ chính. Reconnect, manual connect, epoch cũ và lần gọi lặp không phát lại. Cấu hình validate lỗi hoặc tray không sẵn sàng mở form; phiên startup kết thúc lỗi cũng mở form và giữ thông báo lỗi. File thiếu/parse lỗi/thiếu node hoặc token không tự kết nối và không dùng credential cũ còn trong form. `--tray` không có credentials vẫn ẩn như trước.
+
+Lệnh PowerShell từ bất kỳ CWD nào; build release vào output riêng vì executable đang chạy khóa `target/settings-final/release`:
+
+```powershell
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui -- --test-threads=1
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib settings::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests
+cargo check --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --release --target-dir D:/Code/zrust-notify-cpui/target/monitor-autoconnect --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+```
+
+Kiểm **2026-12-07, Windows MSVC: 89/89 scoped Rust tests pass** = app/offscreen + winutil **41**, settings **9**, engine **18**, cards **21**; không failed/ignored. App tests kiểm 5 tổ hợp node/token, file thiếu/lỗi, demo offline, tray lỗi/`--tray`, config lỗi mở form, session startup lỗi/stale/manual, notice đúng epoch/SSE một lần, và giữ thẻ/nháp/editor/expand/entry khi chuyển màn hình. Winutil tests enumerate màn hình thật (device không rỗng, work-area dương, đúng một primary, `work_area(device)` khớp), cycle/fallback không dùng index cũ, và post tới message-only window rồi `PeekMessageW` nhận đúng. `cargo check` exit0 **4,50 giây**; `cargo fmt --check` và `git diff --check` pass. Release locked/offline **exit0, 9 phút 59 giây** (target sạch); artifact `D:/Code/zrust-notify-cpui/target/monitor-autoconnect/release/zrust-notify-cpui.exe`, **6.573.056 byte**, timestamp **2026-12-07 09:52:16 +07:00**, SHA256 `b27bb53ee7a671871a4716853674bf1a9e2b1997d260882ba7cdc8efc5b445db`.
+
+**Sai → đúng:** build đầu vào `target/settings-final/release` exit101 `failed to remove ...zrust-notify-cpui.exe: Access is denied. (os error 5)` vì executable cũ đang chạy giữ file; không kill app, build lại vào `target/monitor-autoconnect` và thành công. Fmt check đầu exit1 vì hai đoạn test/điều kiện mới; chạy `cargo fmt`, sau đó check pass, không đổi hành vi/assertion. Không hạ/xóa/skip test nào.
+
+**Điều kiện dừng:** 0 tests, thiếu các regression startup/monitor, auto-connect chạy khi thiếu node/token, notice lặp ở reconnect hoặc phát trước SSE, chuyển màn hình làm mất thẻ/nháp, hoặc fallback không về primary đều phải điều tra. **Chưa làm / chưa verify:** không deploy/restart app, không copy `.env`, không commit/push; chưa quan sát balloon/menu native, chuyển giữa hai màn hình DPI khác nhau, click-through hoặc node live; Windows GNU/Linux/macOS chưa chạy. Người dùng cần **Thoát** bản cũ rồi mở executable mới, đặt `.env` cạnh nó để dùng auto-connect. Package/dependency/schema replay/target support không đổi. `docs/resource-monitor.md` giữ nguyên vì bộ đo process ngoài app không chạm monitor/popup.
+
+## Khoảng trống dưới cụm toast
+
+Thiết kế **2026-12-07**, package **0.1.0**, ref `zcode/sess_2359737d-c6e7-4c83-befe-e5c19119d747`: `src/app.rs::popup_ui` chỉ tăng gap giữa outer stack scroll và footer từ 6 lên `6 + 1,5 × ui.theme().control_height` logical px. Nút Tắt hết dùng chính control height này của CPUI; không thêm option/dependency/state đo riêng. Cộng cùng `stack_lift` vào content height gửi cho `layout_popup_window`, giữ nguyên `toast::geometry` neo dưới-phải, padding6 và footer controls. Vì vậy stack đi lên thêm48 logical px với nút32, hoặc72 với nút48; khe tổng54/78 logical px. Khoảng trống giữ alpha0. Các số là hằng số thiết kế, không phải benchmark hoặc bảo đảm phù hợp mọi input app khác.
+
+Lệnh PowerShell từ bất kỳ CWD nào; debug output không đè release đang chạy, không dùng build script có deploy mặc định:
+
+```powershell
+$env:ZRUST_POPUP_RENDER_DIR = 'D:/Code/zrust-notify-cpui/target/toast-clearance-renders'
+cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --test-threads=1
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui
+cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
+git -C D:/Code/zrust-notify-cpui diff --check
+Remove-Item Env:ZRUST_POPUP_RENDER_DIR
+```
+
+Kiểm **2026-12-07, Windows MSVC: 33/33 scoped app/offscreen + helper tests pass**, không failed/ignored; Cargo execution **10,17 giây**, compile15,01 giây. Debug build trước đó exit0 (**24,78 giây** theo Cargo), artifact `D:/Code/zrust-notify-cpui/target/settings-final/debug/zrust-notify-cpui.exe`; final format check exit0. Regression mới kiểm actual button bounds32/48, footer bottom cách đáy popup6 và work-area16 logical px, khe stack/footer54/78 qua pixel surface và vùng trống alpha0; overflow/scroll/dismiss/reply/history/animation regressions đều pass. Đã xem ảnh offscreen `target/toast-clearance-renders/toast-stack-clearance-32.png`, chuyển từ BMP do test tạo.
+
+**Lỗi đã gặp → xử lý:** lần đầu32/33 pass, exit101: `compact_single_long_message_clamps_and_close_does_not_expand` còn assert toàn popup <200 logical px, không tính phần nâng mới. Người dùng đã cho phép cập nhật riêng assertion: trừ `1,5 × chiều cao nút` đo từ accessibility trước khi so với cùng ngưỡng200; giữ nguyên preview <70 logical px, literal ba dòng/dots, original và click-close assertions. Chạy lại đủ33 pass; không skip/xfail/xóa tests. Fmt check đầu exit1 do format test mới, đã chạy formatter rồi final check pass.
+
+**Điều kiện dừng:** test fail/0 tests, footer dịch vị trí, khe không tăng đúng1,5 lần nút, vùng trống có nền hoặc overflow footer bị khuất phải điều tra. **Chưa làm / chưa verify:** không full suite hoặc release build lại/deploy/restart app; GUI native/DPI/multi-monitor và click-through tới input phía sau chưa kiểm. Computer Use không thấy cửa sổ top-level của process đang chạy tại lúc quan sát, không coi đó là kiểm chứng GUI. Chỉ có target Windows MSVC được cài/build; Windows GNU dùng cùng source GUI nhưng chưa cross-build; Linux/macOS chỉ stub/library không đổi, không chạy lại hoặc cài target. `docs/resource-monitor.md` giữ nguyên vì công cụ đo process không đổi và không có benchmark mới. Các thay đổi docs/kế hoạch message actions của phiên khác được giữ nguyên; không stage/commit/push.
+
+### Release giữ credential — 2026-12-07
+
+Bổ sung sau lần kiểm33 tests ở trên: `cargo build` release Windows MSVC **exit0**, Cargo báo **41,59 giây**. Artifact `D:/Code/zrust-notify-cpui/target/release/zrust-notify-cpui.exe`, **6.558.208 byte**, timestamp local **2026-12-07 08:48:42 +07:00**, mới hơn `src/app.rs`; kiểm sau build không còn cargo/rustc/link. Không dùng build script deploy mặc định hoặc đè executable đang chạy tại `target/settings-final/release`.
+
+Đã giữ nguyên `D:/Code/zrust-notify-cpui/target/settings-final/release/.env` và dùng `System.IO.File.Copy(source, destination, false)` tạo `D:/Code/zrust-notify-cpui/target/release/.env` khi đích chưa tồn tại. Hash SHA256 hai file khớp cả trước/sau build; không đọc/in giá trị credential hoặc ghi hash vào docs. Hai file bị Git ignore. `settings::path_for_executable` nạp `.env` cạnh executable, nên bản mới có sẵn credential đã lưu; startup ở thời điểm build đó vẫn không tự kết nối; mục chọn màn hình/tự kết nối phía trên là hành vi mới.
+
+Lệnh PowerShell từ bất kỳ CWD nào; chỉ chạy khi executable đích không đang chạy. Nếu đích bị khóa, chọn output khác và giữ `.env` tương ứng; không tự kill app:
+
+```powershell
+cargo build --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --release --target-dir D:/Code/zrust-notify-cpui/target --bin zrust-notify-cpui
+$sourceEnv = 'D:/Code/zrust-notify-cpui/target/settings-final/release/.env'
+$releaseEnv = 'D:/Code/zrust-notify-cpui/target/release/.env'
+if (-not (Test-Path -LiteralPath $releaseEnv)) { [System.IO.File]::Copy($sourceEnv, $releaseEnv, $false) }
+if ((Get-FileHash -LiteralPath $sourceEnv).Hash -ne (Get-FileHash -LiteralPath $releaseEnv).Hash) { throw 'Hai file .env khác nhau; giữ cả hai, không ghi đè.' }
+```
+
+**Điều kiện dừng:** build fail, không có artifact mới hoặc `.env` khác nhau thì điều tra; không ghi đè credential để cho qua. **Chưa làm / chưa verify:** không restart/launch/deploy app; người dùng cần đóng bản cũ trước khi mở executable mới vì single-instance sẽ chuyển tiếp tới process cũ. Không kiểm GUI/input/DPI thật hoặc GNU; source không đổi từ app33 pass nên không chạy tests lại trong đợt build. Không đổi version0.1.0/dependency/schema, commit/push hoặc nội dung kế hoạch message actions. Các ghi chú “chưa release” ở bằng chứng triển khai trước mô tả thời điểm đó; mục này là kết quả build mới.
+
+## Kế hoạch action từng tin — chưa triển khai
+
+[Kế hoạch reaction và reply/quote](message-actions-plan.md) ghi hành vi dự kiến cho toast một/nhiều tin, per-entry controls, palette/quote chip ngoài history scroll và các gate dữ liệu/contract/retry/completion. Chưa thay đổi layout, click body, reply hoặc bằng chứng kiểm chứng hiện có bên dưới; đây không phải tính năng đã chạy. App hiện không có auto-dismiss timer, nên action mới cần giữ đúng idle fade/focus chứ không thêm cơ chế pin chống timer không tồn tại.
 
 ## Kiểm chứng chung trước commit, 2026-12-07
 
