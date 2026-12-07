@@ -534,7 +534,14 @@ impl NotifyApp {
                             if (toast.exit.is_none() && progress < 1.0) || toast.exit.is_some() {
                                 ui.request_repaint();
                             }
-                            self.card_ui(ui, &toast.card, progress, toast.exit.is_some());
+                            self.card_ui(
+                                ui,
+                                &toast.card,
+                                progress,
+                                toast.exit.is_some(),
+                                now,
+                                motion,
+                            );
                         }
                     });
                     stack_height = content.rect().h;
@@ -574,7 +581,15 @@ impl NotifyApp {
         }
     }
 
-    fn card_ui(&mut self, ui: &mut Ui<'_>, card: &Card, progress: f32, exiting: bool) {
+    fn card_ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        card: &Card,
+        progress: f32,
+        exiting: bool,
+        now: Instant,
+        motion: bool,
+    ) {
         let mgr = self.popup_mgr.clone();
         // Both modes cap history, leaving the header/composer and next toast
         // outside its scroll. Use the desktop, never the resized popup height.
@@ -595,6 +610,9 @@ impl NotifyApp {
         let mut send = false;
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
+        let dimmed = toast.is_some_and(|t| t.dimmed(now));
+        let theme = ui.theme();
+        let content_height = toast.map_or(0.0, |t| t.content_height);
         let focus_editor = toast.is_some_and(|t| t.focus_editor);
         let compact_height = toast.map_or(0.0, |t| t.compact_history_height);
         let history_height = if !expanded && compact_height > 0.0 {
@@ -606,133 +624,166 @@ impl NotifyApp {
         let mut previews_measured = true;
         let mut expand = false;
         let mut collapse = false;
+        let mut hovered = false;
         let mut editor_resp = None;
+        let mut measured_height = 0.0;
         ui.key(card.id, |ui| {
+            let transition = cpui::Motion::new(if motion { 0.18 } else { 0.0 });
+            let dim = ui.animate_with("dim", if dimmed { 1.0 } else { 0.0 }, transition);
+            let text_opacity = 1.0 - 0.5 * dim;
+            // Container opacity multiplies its surface as well as its children.
+            let surface_opacity = (1.0 - 0.9 * dim) / text_opacity;
+            // CPUI scalar duration scales with distance. A fixed 200 logical px
+            // range gives 180 ms at that distance and continuous retargeting.
+            let height = if content_height > 0.0 {
+                ui.animate_with("height", content_height / 200.0, transition) * 200.0
+            } else {
+                0.0
+            };
             let (_, response) = ui
                 .card()
                 .w_fill()
-                .p(10.0)
-                .gap(6.0)
-                .opacity(progress)
+                .p(0.0)
+                .gap(0.0)
+                .bg(theme.surface.alpha(theme.surface.a * surface_opacity))
+                .border(1, theme.border.alpha(theme.border.a * surface_opacity))
+                .shadow(12, 2, theme.shadow.alpha(theme.shadow.a * surface_opacity))
+                .opacity(progress * text_opacity)
                 .offset(12.0 * (1.0 - progress), 0.0)
                 .disabled(exiting)
                 .children_with_response(|ui| {
-                    ui.row().w_fill().gap(6.0).children(|ui| {
-                        ui.text(title).truncate();
-                        ui.spacer();
-                        if card.message_count > 1 {
-                            ui.text(format!("{} tin", card.message_count)).muted();
-                        }
-                        if !time.is_empty() {
-                            ui.text(time).muted();
-                        }
-                        if ui.button("✕").ghost().clicked() {
-                            dismiss = true;
-                        }
-                    });
-                    ui.key("history", |ui| {
-                        let newest_start = card.messages.len().saturating_sub(5);
-                        let extent = ui
-                            .scroll()
+                    // Clip only the viewport, leaving the card's shadow outside it.
+                    let mut viewport = ui.column().w_fill();
+                    if content_height > 0.0 {
+                        viewport = viewport.h(height).overflow_hidden();
+                    }
+                    viewport.children(|ui| {
+                        let (_, content) = ui
+                            .column()
                             .w_fill()
-                            .max_h(history_height)
-                            .stick_to_end()
-                            .children(|ui| {
-                                let (_, content) =
-                                    ui.column().w_fill().gap(6.0).children_with_response(|ui| {
-                                        for (index, message) in card.messages.iter().enumerate() {
-                                            ui.key(index, |ui| {
-                                                let body = if message.is_group
-                                                    && !message.sender.is_empty()
-                                                {
-                                                    format!("{}: {}", message.sender, message.text)
-                                                } else {
-                                                    message.text.clone()
-                                                };
-                                                // Plain text has no retained response rect in
-                                                // CPUI; measure its keyed container instead.
-                                                let (_, response) = ui
-                                                    .column()
-                                                    .w_fill()
-                                                    .children_with_response(|ui| {
-                                                        if expanded {
-                                                            ui.text(body).muted().w_fill();
-                                                        } else {
-                                                            let preview = toast::compact_body(
-                                                                &body,
-                                                                ui.available_width(),
-                                                                ui.font_system(),
-                                                                cpui::Font::ui(
-                                                                    ui.theme().font_size,
-                                                                ),
-                                                            );
-                                                            ui.text(preview)
-                                                                .muted()
+                            .p(10.0)
+                            .gap(6.0)
+                            .children_with_response(|ui| {
+                                ui.row().w_fill().gap(6.0).children(|ui| {
+                                    ui.text(title).font_bold().truncate();
+                                    ui.spacer();
+                                    if card.message_count > 1 {
+                                        ui.text(format!("{} tin", card.message_count)).muted();
+                                    }
+                                    if !time.is_empty() {
+                                        ui.text(time).muted();
+                                    }
+                                    if ui.button("✕").ghost().clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                                ui.key("history", |ui| {
+                                    let newest_start = card.messages.len().saturating_sub(5);
+                                    let extent = ui
+                                        .scroll()
+                                        .w_fill()
+                                        .max_h(history_height)
+                                        .stick_to_end()
+                                        .children(|ui| {
+                                            let (_, content) = ui
+                                                .column()
+                                                .w_fill()
+                                                .gap(6.0)
+                                                .children_with_response(|ui| {
+                                                    for (index, message) in
+                                                        card.messages.iter().enumerate()
+                                                    {
+                                                        ui.key(index, |ui| {
+                                                            let body =
+                                                                toast::MessageBody::new(message);
+                                                            // Plain text has no retained response rect in
+                                                            // CPUI; measure its keyed container instead.
+                                                            let (_, response) = ui
+                                                                .column()
                                                                 .w_fill()
-                                                                .line_clamp(3);
-                                                        }
-                                                    });
-                                                expand |= response.clicked();
-                                                if !expanded && index >= newest_start {
-                                                    let height = response.rect().h;
-                                                    previews_measured &= height > 0.0;
-                                                    newest_height += height
-                                                        + if index > newest_start {
-                                                            6.0
-                                                        } else {
-                                                            0.0
-                                                        };
-                                                }
-                                            });
+                                                                .children_with_response(|ui| {
+                                                                    if expanded {
+                                                                        body.render(ui, true);
+                                                                    } else {
+                                                                        let preview = body.compact(
+                                                                            ui.available_width(),
+                                                                            ui.font_system(),
+                                                                            cpui::Font::ui(
+                                                                                ui.theme()
+                                                                                    .font_size,
+                                                                            ),
+                                                                        );
+                                                                        preview.render(ui, false);
+                                                                    }
+                                                                });
+                                                            expand |= response.clicked();
+                                                            if !expanded && index >= newest_start {
+                                                                let height = response.rect().h;
+                                                                previews_measured &= height > 0.0;
+                                                                newest_height += height
+                                                                    + if index > newest_start {
+                                                                        6.0
+                                                                    } else {
+                                                                        0.0
+                                                                    };
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            expand |= content.clicked();
+                                            content.rect().h
+                                        });
+                                    // Keep an idle cue: CPUI's native scrollbar appears on
+                                    // hover/scroll, while every earlier entry stays reachable.
+                                    if !expanded && newest_start > 0 {
+                                        ui.text(format!("+{newest_start} tin cũ hơn — cuộn lên"))
+                                            .muted();
+                                    } else if extent > history_height + 0.5 {
+                                        ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
+                                    }
+                                });
+                                // Stable explicit keys keep the composer focused even when
+                                // counts, timestamps or the latest sender change above it.
+                                if expanded {
+                                    ui.key("reply", |ui| {
+                                        let resp = ui
+                                            .text_input(editor)
+                                            .placeholder("Trả lời…")
+                                            .max_length(900)
+                                            .response();
+                                        if resp.submitted() {
+                                            send = true;
+                                        }
+                                        editor_resp = Some(resp);
+                                        ui.row().gap(6.0).children(|ui| {
+                                            if ui
+                                                .button("Gửi")
+                                                .primary()
+                                                .disabled(card.status == CardStatus::Sending)
+                                                .clicked()
+                                            {
+                                                send = true;
+                                            }
+                                            if ui.button("Thu gọn").ghost().clicked() {
+                                                collapse = true;
+                                            }
+                                        });
+                                        if !card.err.is_empty() {
+                                            ui.text(format!(
+                                                "Gửi lỗi: {} — bản nháp vẫn giữ.",
+                                                card.err
+                                            ))
+                                            .muted();
+                                        } else if card.status == CardStatus::Sending {
+                                            ui.text("Đang gửi…").muted();
                                         }
                                     });
-                                expand |= content.clicked();
-                                content.rect().h
+                                }
                             });
-                        // Keep an idle cue: CPUI's native scrollbar appears on
-                        // hover/scroll, while every earlier entry stays reachable.
-                        if !expanded && newest_start > 0 {
-                            ui.text(format!("+{newest_start} tin cũ hơn — cuộn lên"))
-                                .muted();
-                        } else if extent > history_height + 0.5 {
-                            ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
-                        }
+                        measured_height = content.rect().h;
                     });
-                    // Stable explicit keys keep the composer focused even when
-                    // counts, timestamps or the latest sender change above it.
-                    if expanded {
-                        ui.key("reply", |ui| {
-                            let resp = ui
-                                .text_input(editor)
-                                .placeholder("Trả lời…")
-                                .max_length(900)
-                                .response();
-                            if resp.submitted() {
-                                send = true;
-                            }
-                            editor_resp = Some(resp);
-                            ui.row().gap(6.0).children(|ui| {
-                                if ui
-                                    .button("Gửi")
-                                    .primary()
-                                    .disabled(card.status == CardStatus::Sending)
-                                    .clicked()
-                                {
-                                    send = true;
-                                }
-                                if ui.button("Thu gọn").ghost().clicked() {
-                                    collapse = true;
-                                }
-                            });
-                            if !card.err.is_empty() {
-                                ui.text(format!("Gửi lỗi: {} — bản nháp vẫn giữ.", card.err))
-                                    .muted();
-                            } else if card.status == CardStatus::Sending {
-                                ui.text("Đang gửi…").muted();
-                            }
-                        });
-                    }
                 });
+            hovered = response.hovered();
             // CPUI routes child controls to themselves, not this card response.
             if response.clicked() {
                 expand = true;
@@ -744,6 +795,10 @@ impl NotifyApp {
             }
         }
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
+            if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
+                toast.content_height = measured_height;
+                ui.request_repaint();
+            }
             if !expanded && previews_measured && (newest_height - compact_height).abs() > 0.5 {
                 toast.compact_history_height = newest_height;
                 ui.request_repaint();
@@ -756,8 +811,12 @@ impl NotifyApp {
                     toast.expanded = true;
                     toast.focus_editor = true;
                 }
-                if collapse || expand {
+                toast.interact(hovered, now);
+                if collapse || expand || toast.dimmed(now) != dimmed {
                     ui.request_repaint();
+                }
+                if let Some(at) = toast.dim_at.filter(|&at| at > now) {
+                    ui.request_repaint_after(at.duration_since(now));
                 }
             }
         }

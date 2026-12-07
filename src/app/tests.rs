@@ -288,6 +288,177 @@ fn dismiss_all_button_clears_drafts_overflow_and_accepts_future_notifications() 
 }
 
 #[test]
+fn compact_idle_deadlines_restore_on_hover_and_hold_expanded_cards_bright() {
+    let mgr = Manager::new(None);
+    mgr.show_demo();
+    let now = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), now, false);
+    let toast = &mut stack.items[0];
+    let arrival_end = now + toast::ARRIVAL_BRIGHT;
+    assert!(!toast.dimmed(arrival_end - Duration::from_millis(1)));
+    assert!(toast.dimmed(arrival_end));
+
+    toast.interact(true, arrival_end);
+    assert!(toast.dim_at.is_none());
+    assert!(!toast.dimmed(arrival_end + Duration::from_secs(60)));
+    let leave = arrival_end + Duration::from_secs(1);
+    toast.interact(false, leave);
+    assert_eq!(toast.dim_at, Some(leave + toast::LEAVE_BRIGHT));
+    toast.interact(false, leave + Duration::from_secs(1));
+    assert!(!toast.dimmed(leave + toast::LEAVE_BRIGHT - Duration::from_millis(1)));
+    assert!(toast.dimmed(leave + toast::LEAVE_BRIGHT));
+
+    // Re-enter before the deadline, then start a fresh two seconds on leave.
+    toast.interact(true, leave + Duration::from_secs(1));
+    let leave_again = leave + Duration::from_secs(3);
+    toast.interact(false, leave_again);
+    assert!(!toast.dimmed(leave_again + Duration::from_secs(1)));
+    assert!(toast.dimmed(leave_again + toast::LEAVE_BRIGHT));
+    toast.expanded = true;
+    toast.interact(false, leave_again);
+    assert!(toast.dim_at.is_none());
+    assert!(!toast.dimmed(leave_again + Duration::from_secs(60)));
+    toast.expanded = false;
+    toast.interact(false, leave_again);
+    assert_eq!(toast.dim_at, Some(leave_again + toast::LEAVE_BRIGHT));
+}
+
+#[test]
+fn arrivals_restart_only_their_toast_deadline_without_restarting_animation_or_drafts() {
+    for motion in [false, true] {
+        let mgr = Manager::new(None);
+        let msg = Message::display_only("acct", "room", "Chat", "Alice", "body", "1", true, 0);
+        let id = mgr.add(msg.clone());
+        mgr.show_demo();
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        stack.sync(&mgr.snapshot(), now, motion);
+        let deadline = stack.items[0].dim_at;
+        let later = now + Duration::from_secs(8);
+        mgr.set_draft(id, "keep draft");
+        stack.sync(&mgr.snapshot(), later, motion);
+        assert_eq!(stack.items[0].dim_at, deadline);
+        assert!(stack.items.iter().all(|t| t.dimmed(later)));
+        stack.items[0].compact_history_height = 42.0;
+        assert_eq!(mgr.add(msg), id);
+        stack.sync(&mgr.snapshot(), later, motion);
+        assert!(!stack.items[0].dimmed(later));
+        assert_eq!(stack.items[0].dim_at, Some(later + toast::ARRIVAL_BRIGHT));
+        assert!(stack.items[0].dimmed(later + toast::ARRIVAL_BRIGHT));
+        assert!(stack.items[1].dimmed(later));
+        assert_eq!(stack.items[0].entered, now);
+        assert_eq!(stack.items[0].card.draft, "keep draft");
+        assert_eq!(stack.items[0].compact_history_height, 42.0);
+        assert!(!stack.items[0].expanded);
+    }
+}
+
+#[test]
+fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
+    let mut app = popup();
+    app.0.popup_mgr.add(message("idle body"));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let size = app.0.popup_size;
+    let image = target.snapshot();
+    let normal_surface_alpha =
+        image.pixels[12 * image.width as usize + image.width as usize / 2] >> 24;
+    let tree = context.accessibility();
+    let title = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some("Thông báo"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let close = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("✕"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let output = context.frame(&mut target, &mut app);
+    let wake = output.wake.expect("idle compact card needs a timed redraw");
+    assert!(wake > Instant::now() + Duration::from_secs(6));
+    assert!(!output.repaint, "deadline must not busy-loop frames");
+    app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+    let output = context.frame(&mut target, &mut app);
+    assert!(output.wake.is_none());
+    let dim = target.snapshot();
+    let surface = 12 * dim.width as usize + dim.width as usize / 2;
+    assert_eq!(normal_surface_alpha, 255);
+    let surface_alpha = dim.pixels[surface] >> 24;
+    assert!(
+        (25..=27).contains(&surface_alpha),
+        "surface alpha={surface_alpha}"
+    );
+    let title_alpha = (title.y0.ceil() as usize..title.y1.floor() as usize)
+        .flat_map(|y| {
+            (title.x0.ceil() as usize..title.x1.floor() as usize)
+                .map(move |x| y * dim.width as usize + x)
+        })
+        .map(|i| dim.pixels[i] >> 24)
+        .max()
+        .unwrap();
+    // 50% text composited over a 10% surface gives 55% output alpha.
+    assert!(
+        (138..=142).contains(&title_alpha),
+        "title alpha={title_alpha}"
+    );
+    assert_eq!(dim.pixels[0] >> 24, 0);
+    assert_eq!(app.0.popup_size, size);
+    save_render(&target, "idle-dimmed-popup.bmp");
+
+    // Hovering a child button must restore the entire card without expanding.
+    context.input.pointer = Some((
+        ((close.x0 + close.x1) / 2.0) as f32,
+        ((close.y0 + close.y1) / 2.0) as f32,
+    ));
+    context.frame(&mut target, &mut app);
+    assert!(app.0.toasts.items[0].dim_at.is_none());
+    context.frame(&mut target, &mut app);
+    assert_eq!(target.snapshot().pixels[surface] >> 24, 255);
+    assert!(!app.0.toasts.items[0].expanded);
+    context.input.pointer = None;
+    let output = context.frame(&mut target, &mut app);
+    let at = app.0.toasts.items[0]
+        .dim_at
+        .expect("mouse leave arms dimming");
+    assert!(at > Instant::now() + Duration::from_secs(1));
+    assert!(at <= Instant::now() + toast::LEAVE_BRIGHT);
+    assert!(output.wake.is_some());
+    app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+    context.frame(&mut target, &mut app);
+    assert_eq!(target.snapshot().pixels[surface] >> 24, surface_alpha);
+
+    click_label(&mut app, &mut context, &mut target, "idle body");
+    target = settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    context.input.pointer = None;
+    context.frame(&mut target, &mut app);
+    assert!(app.0.toasts.items[0].dim_at.is_none());
+    assert_eq!(
+        target.snapshot().pixels[12 * target.snapshot().width as usize + 190] >> 24,
+        255
+    );
+    context.input.text.push_str("draft stays clear");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft stays clear");
+    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    target = settle(&mut app, &mut context);
+    context.input.pointer = None;
+    let output = context.frame(&mut target, &mut app);
+    assert!(!app.0.toasts.items[0].expanded);
+    assert!(app.0.toasts.items[0].dim_at.is_some());
+    assert!(output.wake.is_some());
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft stays clear");
+}
+
+#[test]
 fn animation_retains_exit_content_then_removes_it_and_reduced_motion_is_immediate() {
     let mgr = Manager::new(None);
     mgr.show_demo();
@@ -794,6 +965,152 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
 }
 
 #[test]
+fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
+    let mut app = popup();
+    let text = "Chào @Nguyễn Thị An!";
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let mut msg = Message::display_only("acct", "room", "Nhóm", "Alice", text, "1", true, 0);
+    let start = text.find('@').unwrap();
+    msg.mentions = vec![start..start + "@Nguyễn Thị An".len()];
+    app.0.popup_mgr.add(msg.clone());
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for expanded in [false, true] {
+        assert_eq!(app.0.toasts.items[0].expanded, expanded);
+        let tree = context.accessibility();
+        let node = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some("Alice: Chào @Nguyễn Thị An!"))
+            .unwrap();
+        let bounds = node.1.bounds().unwrap();
+        let image = target.snapshot();
+        let theme = dark_theme();
+        let accent = image
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(i, pixel)| {
+                let x = (*i % image.width as usize) as f64;
+                let y = (*i / image.width as usize) as f64;
+                let r = (**pixel >> 16) & 255;
+                let g = (**pixel >> 8) & 255;
+                let b = **pixel & 255;
+                x >= bounds.x0
+                    && x < bounds.x1
+                    && y >= bounds.y0
+                    && y < bounds.y1
+                    && g > r + 60
+                    && b > r + 30
+            })
+            .count();
+        assert!(
+            accent > 40,
+            "mention is not painted in the accent color: {accent}"
+        );
+        let font = cpui::Font::ui(theme.font_size).bold();
+        let sender_right = bounds.x0 + fonts.measure(font, "Alice:") as f64;
+        let sender_ink = image
+            .pixels
+            .iter()
+            .enumerate()
+            .filter(|(i, pixel)| {
+                let x = (*i % image.width as usize) as f64;
+                let y = (*i / image.width as usize) as f64;
+                x >= bounds.x0
+                    && x < sender_right
+                    && y >= bounds.y0
+                    && y < bounds.y1
+                    && ((**pixel >> 16) & 255) > 210
+                    && ((**pixel >> 8) & 255) > 210
+                    && (**pixel & 255) > 210
+            })
+            .count();
+        assert!(
+            sender_ink > 20,
+            "sender remains indistinguishable from muted body: {sender_ink}"
+        );
+        save_render(
+            &target,
+            if expanded {
+                "sender-mentions-expanded.bmp"
+            } else {
+                "sender-mentions-compact.bmp"
+            },
+        );
+        if !expanded {
+            click_label(
+                &mut app,
+                &mut context,
+                &mut target,
+                "Alice: Chào @Nguyễn Thị An!",
+            );
+            target = settle(&mut app, &mut context);
+        }
+    }
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0], msg);
+}
+
+#[test]
+fn styled_previews_measure_bold_names_and_preserve_highlights_across_wraps_and_cuts() {
+    struct Preview(toast::MessageBody, bool);
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render(ui, !self.1);
+        }
+    }
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let text = "👩‍💻 @Nguyễn Thị An và @e\u{301} ".repeat(30);
+    let mut msg = Message::display_only("", "", "", "Người gửi", &text, "", true, 0);
+    for (start, _) in text.match_indices("@Nguyễn") {
+        msg.mentions.push(start..start + "@Nguyễn Thị An".len());
+    }
+    for (start, _) in text.match_indices("@e") {
+        msg.mentions.push(start..start + "@e\u{301}".len());
+    }
+    for theme in [dark_theme(), Theme::light()] {
+        let font = cpui::Font::ui(theme.font_size);
+        for width in [120.0, 348.0] {
+            let original = toast::MessageBody::new(&msg);
+            let preview = original.compact(width, &fonts, font);
+            assert_eq!(preview.text.lines().count(), 3, "{}", preview.text);
+            assert!(preview.text.ends_with("..."));
+            let render = |body: toast::MessageBody, clamp| {
+                let mut app = Preview(body, clamp);
+                let mut context = Context::new(theme);
+                let mut target = Offscreen::new_transparent(width, 100.0, 1.0).unwrap();
+                for _ in 0..3 {
+                    context.frame(&mut target, &mut app);
+                }
+                target.snapshot().pixels.to_vec()
+            };
+            let clamped = render(preview.clone(), true);
+            assert_eq!(
+                clamped,
+                render(preview.clone(), false),
+                "bold text rewrapped or hid dots at width {width}: {}",
+                preview.text
+            );
+            let mut without_dots = preview.clone();
+            without_dots.text.truncate(preview.text.len() - 3);
+            let without_dots = render(without_dots, true);
+            let metrics = fonts.metrics(font);
+            let advance = (theme.font_size * 1.5)
+                .max((metrics.ascent + metrics.descent).ceil())
+                .round();
+            let third_row = (2.0 * advance) as usize * width as usize;
+            assert_eq!(&clamped[..third_row], &without_dots[..third_row]);
+            assert_ne!(
+                &clamped[third_row..],
+                &without_dots[third_row..],
+                "literal dots must remain visible on line three"
+            );
+        }
+    }
+    assert_eq!(msg.text, text);
+}
+
+#[test]
 fn compact_previews_measure_wrapped_unicode_per_message_and_only_mark_cuts() {
     struct Preview(String, bool);
     impl App for Preview {
@@ -816,7 +1133,12 @@ fn compact_previews_measure_wrapped_unicode_per_message_and_only_mark_cuts() {
     let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
     let font = cpui::Font::ui(dark_theme().font_size);
     for text in ["", "ngắn", "một\nhai\nba", "Tiếng Việt 👩‍💻 e\u{301}"] {
-        assert_eq!(toast::compact_body(text, 348.0, &fonts, font), text);
+        assert_eq!(
+            toast::MessageBody::new(&message(text))
+                .compact(348.0, &fonts, font)
+                .text,
+            text
+        );
     }
     let texts = [
         "Một đoạn tiếng Việt dài tự động xuống dòng 👩‍💻 e\u{301} ".repeat(80),
@@ -827,7 +1149,9 @@ fn compact_previews_measure_wrapped_unicode_per_message_and_only_mark_cuts() {
     ];
     for width in [120.0, 348.0] {
         for text in &texts {
-            let preview = toast::compact_body(text, width, &fonts, font);
+            let preview = toast::MessageBody::new(&message(text))
+                .compact(width, &fonts, font)
+                .text;
             assert_eq!(preview.lines().count(), 3, "{preview:?}");
             assert!(preview.ends_with("..."), "{preview:?}");
             assert!(!preview.contains('…'));
@@ -1156,6 +1480,309 @@ fn compact_wrapped_history_is_capped_and_keeps_the_next_toast_visible() {
     let cards = app.0.popup_mgr.snapshot();
     assert_eq!(cards[0].messages.len(), 23);
     assert!(cards[0].messages.iter().all(|m| m.text == body));
+}
+
+// Exercise the real card renderer with a fake clock and an explicit motion
+// preference, including on hosts where Windows animation is disabled.
+struct AnimatedCards {
+    app: NotifyApp,
+    now: Instant,
+    motion: bool,
+    height: f32,
+}
+
+impl App for AnimatedCards {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let cards = self.app.popup_mgr.snapshot();
+        self.app.toasts.sync(&cards, self.now, self.motion);
+        let (_, content) = ui
+            .column()
+            .w_fill()
+            .p(6.0)
+            .gap(6.0)
+            .children_with_response(|ui| {
+                for card in &cards {
+                    self.app
+                        .card_ui(ui, card, 1.0, false, self.now, self.motion);
+                }
+            });
+        self.height = content.rect().h;
+    }
+}
+
+fn animated_frame(
+    app: &mut AnimatedCards,
+    context: &mut Context,
+    target: &mut Offscreen,
+    start: Instant,
+    millis: u64,
+) -> bool {
+    app.now = start + Duration::from_millis(millis);
+    context.input.time = Some(app.now);
+    context.frame(target, app).repaint
+}
+
+fn surface_alpha(target: &Offscreen) -> u32 {
+    let image = target.snapshot();
+    image.pixels[12 * image.width as usize + image.width as usize / 2] >> 24
+}
+
+#[test]
+fn idle_fade_interpolates_both_ways_reverses_on_hover_and_restores_on_arrival() {
+    let start = Instant::now();
+    let mut app = AnimatedCards {
+        app: popup().0,
+        now: start,
+        motion: true,
+        height: 0.0,
+    };
+    let mut msg = Message::display_only("acct", "room", "Chat", "Alice", "fade body", "1", true, 0);
+    app.app.popup_mgr.add(msg.clone());
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+    for _ in 0..8 {
+        animated_frame(&mut app, &mut context, &mut target, start, 0);
+    }
+    let height = app.height;
+    assert_eq!(surface_alpha(&target), 255);
+    animated_frame(&mut app, &mut context, &mut target, start, 6999);
+    assert_eq!(surface_alpha(&target), 255);
+    animated_frame(&mut app, &mut context, &mut target, start, 7000);
+    animated_frame(&mut app, &mut context, &mut target, start, 7016);
+    let fading = surface_alpha(&target);
+    assert!((27..255).contains(&fading), "dimming snapped: {fading}");
+    animated_frame(&mut app, &mut context, &mut target, start, 7032);
+    let darker = surface_alpha(&target);
+    assert!(darker < fading && darker > 26);
+
+    let tree = context.accessibility();
+    let close = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("✕"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    context.input.pointer = Some((
+        ((close.x0 + close.x1) / 2.0) as f32,
+        ((close.y0 + close.y1) / 2.0) as f32,
+    ));
+    animated_frame(&mut app, &mut context, &mut target, start, 7048);
+    assert!(app.app.toasts.items[0].dim_at.is_none());
+    let turning = surface_alpha(&target);
+    animated_frame(&mut app, &mut context, &mut target, start, 7064);
+    let restoring = surface_alpha(&target);
+    assert!(
+        restoring >= turning && restoring < 255,
+        "hover snapped: {turning} -> {restoring}"
+    );
+    for ms in (7080..=7352).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert_eq!(surface_alpha(&target), 255);
+    assert_eq!(app.height, height);
+    assert!(!app.app.toasts.items[0].expanded);
+
+    context.input.pointer = None;
+    animated_frame(&mut app, &mut context, &mut target, start, 7368);
+    assert_eq!(
+        app.app.toasts.items[0].dim_at,
+        Some(start + Duration::from_millis(9368))
+    );
+    animated_frame(&mut app, &mut context, &mut target, start, 9367);
+    assert_eq!(surface_alpha(&target), 255);
+    animated_frame(&mut app, &mut context, &mut target, start, 9368);
+    for ms in (9384..=9656).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert!((25..=27).contains(&surface_alpha(&target)));
+    assert!(
+        !animated_frame(&mut app, &mut context, &mut target, start, 9672),
+        "finished fade must stop repainting"
+    );
+
+    msg.message_id = "2".to_string();
+    app.app.popup_mgr.add(msg);
+    animated_frame(&mut app, &mut context, &mut target, start, 9688);
+    animated_frame(&mut app, &mut context, &mut target, start, 9704);
+    let incoming = surface_alpha(&target);
+    assert!(
+        (27..255).contains(&incoming),
+        "incoming snapped: {incoming}"
+    );
+    for ms in (9720..=9992).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert_eq!(surface_alpha(&target), 255);
+    assert_eq!(app.app.toasts.items[0].entered, start);
+}
+
+#[test]
+fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
+    let start = Instant::now();
+    let mut app = AnimatedCards {
+        app: popup().0,
+        now: start,
+        motion: true,
+        height: 0.0,
+    };
+    let msg = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        &"full line\n".repeat(80),
+        "1",
+        true,
+        0,
+    );
+    let id = app.app.popup_mgr.add(msg);
+    app.app.popup_mgr.add(message("following toast"));
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 720.0, 1.0).unwrap();
+    for _ in 0..8 {
+        animated_frame(&mut app, &mut context, &mut target, start, 0);
+    }
+    let compact = app.height;
+    let compact_card = app.app.toasts.items[0].content_height;
+    let following_y = |context: &Context| {
+        context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.value() == Some("following toast"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap()
+            .y0
+    };
+    let compact_next = following_y(&context);
+    app.app.toasts.items[0].expanded = true;
+    app.app.toasts.items[0].focus_editor = true;
+    for ms in (16..=64).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    let opening = app.height;
+    let opening_next = following_y(&context);
+    let expanded_target = compact + app.app.toasts.items[0].content_height - compact_card;
+    assert!(opening > compact && opening < expanded_target, "height snapped on expansion: compact={compact}, opening={opening}, target={expanded_target}");
+    assert!(opening_next > compact_next);
+    app.app.toasts.items[0].expanded = false;
+    let mut closing = Vec::new();
+    for ms in (80..=192).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+        closing.push(app.height);
+    }
+    assert!(
+        closing.iter().any(|&h| h > compact + 0.5 && h < opening),
+        "collapse did not pass through intermediate layout heights: {closing:?}"
+    );
+    assert!(
+        (app.height - compact).abs() < 1.0,
+        "collapse did not finish: {} vs {compact}",
+        app.height
+    );
+
+    app.app.toasts.items[0].expanded = true;
+    app.app.toasts.items[0].focus_editor = true;
+    for ms in (208..=704).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert!(app.height > opening + 20.0);
+    assert!((app.height - expanded_target).abs() < 1.0);
+    assert!(
+        (following_y(&context) - compact_next - f64::from(expanded_target - compact)).abs() < 1.0
+    );
+    let focus = context.accessibility().focus;
+    context.input.text.push_str("animation draft");
+    animated_frame(&mut app, &mut context, &mut target, start, 720);
+    assert_eq!(app.app.popup_mgr.snapshot()[0].draft, "animation draft");
+    let mut msg = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Bob",
+        "incoming during expansion",
+        "2",
+        true,
+        0,
+    );
+    msg.timestamp = 1_700_000_000;
+    assert_eq!(app.app.popup_mgr.add(msg), id);
+    for ms in (736..=1104).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert_eq!(context.accessibility().focus, focus);
+    assert_eq!(app.app.popup_mgr.snapshot()[0].draft, "animation draft");
+    let expanded = app.height;
+    let expanded_next = following_y(&context);
+    app.app.toasts.items[0].expanded = false;
+    for ms in (1120..=1184).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert!(app.height < expanded && app.height > compact + 20.0);
+    assert!(following_y(&context) < expanded_next && following_y(&context) > compact_next);
+    for ms in (1200..=1600).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    assert_eq!(app.app.editors[&id], "animation draft");
+    assert_eq!(app.app.popup_mgr.snapshot()[0].messages.len(), 2);
+    assert!(!animated_frame(
+        &mut app,
+        &mut context,
+        &mut target,
+        start,
+        1616
+    ));
+}
+
+#[test]
+fn reduced_motion_snaps_card_fade_and_height_without_waiting_for_time() {
+    for (motion, theme) in [
+        (false, dark_theme()),
+        (true, {
+            let mut theme = dark_theme();
+            theme.motion = 0.0;
+            theme
+        }),
+    ] {
+        let start = Instant::now();
+        let mut app = AnimatedCards {
+            app: popup().0,
+            now: start,
+            motion,
+            height: 0.0,
+        };
+        app.app.popup_mgr.add(message(&"line\n".repeat(80)));
+        let mut context = Context::new(theme);
+        let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+        for _ in 0..8 {
+            animated_frame(&mut app, &mut context, &mut target, start, 0);
+        }
+        let compact = app.height;
+        animated_frame(&mut app, &mut context, &mut target, start, 7000);
+        assert!((25..=27).contains(&surface_alpha(&target)));
+        app.app.toasts.items[0].expanded = true;
+        for _ in 0..8 {
+            animated_frame(&mut app, &mut context, &mut target, start, 7000);
+        }
+        assert_eq!(surface_alpha(&target), 255);
+        assert!(app.height > compact + 40.0);
+        app.app.toasts.items[0].expanded = false;
+        for _ in 0..8 {
+            animated_frame(&mut app, &mut context, &mut target, start, 7000);
+        }
+        assert!((app.height - compact).abs() < 1.0);
+        assert!(!animated_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start,
+            7000
+        ));
+    }
 }
 
 struct MainForm(NotifyApp);

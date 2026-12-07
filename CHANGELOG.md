@@ -4,6 +4,58 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+> Agent: **ZCode** · Session Ref: `zcode/20261207-074530` (commit sender/mention + toast animation, 2026-12-07)
+
+### Fixed — tên người gửi và metadata @mention
+
+- `src/engine/mod.rs`, `src/engine/sse.rs`: thêm span mention byte UTF-8 trong `Message`, đọc optional `payload.msg.mentions` theo offset UTF-16 và bỏ metadata sai kiểu/biên surrogate/trùng/chồng nhau mà không mất tin. Không đổi reply provenance, cursor, giao thức hoặc schema replay trên đĩa.
+- `src/app.rs`, `src/app/toast.rs`: in đậm tiêu đề/người gửi nhóm; mention in đậm màu accent với nền nhẹ trong compact/expanded. `MessageBody` đo font thường/đậm và giữ span qua wrap/cắt 3 dòng để không che literal `...`; thiếu metadata dùng fallback token `@tên`, không nhận email/URL. Giữ body click, history, nháp và focus.
+
+### Tests — kiểm chứng chung trước commit
+
+- 2026-12-07, Windows MSVC: **71/71 scoped Rust tests pass** = app/offscreen + helper **32** + engine **18** + cards **21**; không failed/ignored. Thời gian execution theo Cargo lần lượt **7,89 giây**, **0,69 giây**, **0,03 giây**. Có regression metadata UTF-16/malformed, sender/mention pixel/wrap, fade hai chiều, height/reversal/reduced motion và các kiểm tra history/reply/draft. `cargo check` exit0 (**0,65 giây** theo Cargo); `cargo fmt --check` exit0. Lệnh tuyệt đối tại `docs/toast-layout.md`; đây là lần chạy mới cho toàn bộ source chuẩn bị commit, không cộng kết quả lịch sử.
+- Không chạy full suite, settings hoặc script resource-monitor vì không đổi module/caller tương ứng; không build release lại/deploy/restart app. Windows GNU dùng cùng source UI nhưng chưa cross-build; library Linux/macOS, GUI Windows thật, node live/metadata và IME/DPI chưa verify.
+
+### Docs — rà soát và đồng bộ trước commit
+
+- Đã khảo sát bằng cả hai lệnh `git ls-files` theo global rules và đọc đủ `CHANGELOG.md`, `README.md`, `SPEC.md`, `docs/toast-layout.md`, `docs/resource-monitor.md`. Bốn tài liệu đầu đồng bộ hành vi sender/mention, opacity/height và kết quả mới **71/71**; các bằng chứng cũ giữ theo ngày, bao gồm ghi chú chưa commit/push ở thời điểm triển khai trước.
+- `docs/resource-monitor.md` giữ nguyên vì chỉ mô tả bộ đo process ngoài app, không liên quan parser mention hoặc trình bày toast và không có benchmark CPU/RAM mới. Manifest/lockfile/docs cùng package **0.1.0**; không đổi dependency, build scripts, target support, credential/replay schema hoặc quy ước agent, nên các phần tài liệu đó giữ nguyên. Repo không có README/SPEC thay thế, tài liệu API/deploy hay instructions tracked khác cần cập nhật.
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_7bd6d3a6-bd0c-4f54-b7db-6cffe3df08e8` (toast fade/height animation, 2026-12-07)
+
+### Fixed — chuyển tiếp độ mờ và chiều cao toast
+
+- `src/app.rs`: dùng native keyed `Ui::animate_with` cho fade rõ ↔ mờ thay vì đổi opacity tức thời; 180 ms giữa hai endpoints, retarget từ giá trị đang vẽ khi hover/expanded/incoming. Nội suy riêng effective surface100%→10% và content100%→50%, giữ entry/exit progress và timer7/2 giây. Truyền điều kiện motion chung từ popup xuống card, motion tắt thì snap.
+- `src/app.rs`, `src/app/toast.rs`: thêm phép đo presentation `Toast.content_height`; outer card giữ decoration/shadow, viewport riêng clip theo animated height, inner giữ intrinsic measure/padding/body/history/composer. Native scalar dùng normalization200 cố định: mốc180 ms/200 logical px, quãng ngắn kết thúc sớm; reverse/nội dung mới retarget liên tục. Stack layout/popup geometry theo chiều cao trung gian; giữ history cap, reply/draft/focus/keys và reduced motion, không thêm progress state/dependency/option.
+
+### Tests — toast fade/height animation
+
+- `src/app/tests.rs`: thêm3 regression clock giả16 ms/offscreen: fade qua pixel alpha trung gian, hover child đảo chiều trước khi mờ xong, leave đúng2 giây và incoming khôi phục; height expand/collapse/reversal, displacement toast kế tiếp, giữ nháp/focus/history; Windows motion flag false và theme motion0 snap không chờ thời gian, repaint dừng sau settle. Các test cũ vẫn kiểm deadlines/endpoints alpha/entry/exit/scroll/reply.
+- 2026-12-07 Windows MSVC: **32/32 scoped app/offscreen + helper tests pass**, không failed/ignored, execution **9,49 giây**; không full suite. Ba test mới đã pass riêng. Assertion displacement bổ sung từng compile exit101 do trừ f32 khỏi f64; sửa `f64::from` tại assertion, giữ nguyên kiểm tra/ngưỡng rồi chạy lại cả32 pass.
+- `cargo check` / release MSVC offline/locked exit0, **5,14 giây** / **40,00 giây** theo Cargo (thời gian build, không phải benchmark runtime); final format/whitespace checks exit0. Artifact `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.556.672 byte**, SHA256 `188eef5e95fdd542d52cfd331bcc12a4fb8389e8687686f656e3d4afd37f5dff`; sau build0 cargo/rustc/link. Chưa GUI Windows/native resize/DPI thật, scrolling hoặc tắt motion giữa transition; GNU cross-build/library Linux/macOS chưa chạy lại. Không deploy/launch/restart app.
+
+### Docs — toast fade/height animation
+
+- Khảo sát docs tracked bằng `git ls-files`: `CHANGELOG.md`, `README.md`, `SPEC.md`, `docs/toast-layout.md`, `docs/resource-monitor.md`. `README.md`, `SPEC.md`, `docs/toast-layout.md` đồng bộ fade hai chiều, height measurement/normalization, schema RAM, TOAST-009, lệnh tuyệt đối, evidence/điều kiện dừng và giới hạn chưa verify; giữ bằng chứng cũ theo ngày. `docs/resource-monitor.md` không đổi vì chỉ mô tả bộ đo process ngoài app, không mô tả animation/timer/layout, không có benchmark CPU/RAM mới.
+- Package vẫn0.1.0; không đổi engine/cards/settings/protocol/schema đĩa/build scripts/target support/dependencies nên giữ docs các phần đó và không chạy lại tests module độc lập. Không commit/push; source engine/mention và thay đổi working tree có trước được giữ nguyên.
+
+> Agent: **ZCode** · Session Ref: `zcode/sess_b9da015f-de3d-4824-8314-922f64fddfc8` (toast idle opacity, 2026-12-07)
+
+### Added — toast tự mờ khi không tương tác
+
+- `src/app/toast.rs`: thêm `Toast.dim_at`, `ARRIVAL_BRIGHT` 7 giây và `LEAVE_BRIGHT` 2 giây. Thẻ mới hoặc incoming cùng hội thoại đặt lại 7 giây; hover/expanded giữ rõ, compact hết hover tính 2 giây một lần. Snapshot/draft/send-state không reset deadline; giữ entry animation và Manager/history/nháp.
+- `src/app.rs`: đến hạn giảm surface/border/shadow còn 10% opacity và text/content còn 50%; tách hệ số surface khỏi container để CPUI không nhân chữ xuống sai mức. Hover kể cả child control hoặc click mở rộng khôi phục độ rõ; collapse áp dụng lại hover/leave. Lên lịch `request_repaint_after` tại deadline thay vì repaint liên tục hoặc tạo thread riêng; hoạt động độc lập reduced motion, không auto-dismiss.
+
+### Tests — toast idle opacity
+
+- `src/app/tests.rs`: thêm 3 regression kiểm boundary 7/2 giây, hover lại hủy deadline, expanded/collapse, incoming reset riêng từng card cả motion bật/tắt và giữ entry/draft. Offscreen/pixel kiểm nền quanh 10%, chữ 50% composited lên nền, hover nút đóng khôi phục card, mở rộng/rời chuột vẫn rõ, reply giữ nháp, collapse bật lại timer và idle không busy-loop. Các regressions history/scroll/focus/reply/sender/mention có sẵn vẫn pass.
+- 2026-12-07 Windows MSVC: **29/29 scoped app/offscreen + helper tests pass**, không failed/ignored, execution **4,51 giây**. Output mặc định đầu chỉ chạy 8 test cũ nên không dùng làm evidence; lệnh có manifest tuyệt đối và `target/settings-final` compile package từ repo hiện tại và thực thi đủ 29 test, gồm ba regression mới. Chưa xác định nguyên nhân stale output; không hạ/xóa/skip tests. Fmt check đầu exit1 vì layout code test mới; `cargo fmt` chỉ sửa file test, final format/whitespace checks exit0.
+- `cargo check` và release build cùng manifest/output explicit đều exit0, Cargo báo **1,97 giây** / **12,04 giây**. Artifact `D:/Code/zrust-notify-cpui/target/settings-final/release/zrust-notify-cpui.exe`, **6.539.776 byte**, SHA256 `ef28b5ce3443658c9c9fea1619714d5769dbfe6814fbb015cf2c84dcbbeddc55`; 0 cargo/rustc/link sau build. Không deploy/launch/restart app đang chạy, full suite, GNU cross-build hoặc library Linux/macOS.
+
+### Docs — toast idle opacity
+
+- `README.md`, `SPEC.md`, `docs/toast-layout.md`: đồng bộ hành vi 7/2 giây, opacity nền/chữ, schema RAM `dim_at`, TOAST-008, lệnh manifest tuyệt đối và evidence/điều kiện dừng/giới hạn live; giữ các bằng chứng lịch sử theo ngày. `docs/resource-monitor.md` giữ nguyên vì chỉ mô tả bộ đo process ngoài app, không mô tả opacity/timer; engine/cards/settings/resource-monitor không đổi nên không chạy lại tests độc lập của chúng. Package vẫn 0.1.0, không thay dependency/protocol/replay/credential schema/target support hoặc commit/push.
+
 > Agent: **ZCode** · Session Ref: `20261206-145649` (prepare-commit, run `a3393ab5-cf47-461b-8f6f-a58d4d5a4b8b`)
 
 ### Docs / Tests — chuẩn bị commit toàn bộ thay đổi settings/toast/monitor
