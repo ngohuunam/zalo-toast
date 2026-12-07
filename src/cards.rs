@@ -22,12 +22,28 @@ pub const MAX_CARDS: usize = 5;
 /// the toast bridge used, so the host's send path is unchanged.
 pub type SendFunc = Arc<dyn Fn(Message, String, String) -> Result<(), Error> + Send + Sync>;
 
+pub type QuoteSendFunc =
+    Arc<dyn Fn(Message, String, String, bool) -> Result<(), Error> + Send + Sync>;
+pub type ReactFunc = Arc<dyn Fn(Message, String, String) -> Result<(), Error> + Send + Sync>;
+
+pub const REACTION_ICONS: [&str; 17] = [
+    "heart", "like", "haha", "wow", "cry", "angry", "kiss", "joy", "dislike", "rose", "ok", "love",
+    "sad", "cool", "bomb", "thanks", "pray",
+];
+
+#[derive(Default)]
+struct Actions {
+    reply: Option<QuoteSendFunc>,
+    react: Option<ReactFunc>,
+}
+
 /// A card's send lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Idle,
     Sending,
     Failed,
+    Succeeded,
 }
 
 /// One popup: a received message plus the reply being composed for it.
@@ -46,7 +62,25 @@ pub struct Card {
     /// A short, user-safe failure line shown on the card.
     pub err: String,
     pub demo: bool,
+    pub quoted: bool,
+    pub react_status: Status,
+    pub react_icon: String,
+    pub react_err: String,
+    pub react_idem: String,
+    attempted_quote: bool,
     attempted_text: String,
+    draft_revision: u64,
+    attempted_revision: u64,
+}
+
+impl Card {
+    /// A retry label belongs only to the unchanged failed operation.
+    pub fn is_reply_retry(&self) -> bool {
+        self.status == Status::Failed
+            && !self.idem.is_empty()
+            && self.attempted_text == self.draft.trim()
+            && self.attempted_quote == self.quoted
+    }
 }
 
 struct Inner {
@@ -63,6 +97,7 @@ pub struct Manager {
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_status: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
     send: Option<SendFunc>,
+    actions: Actions,
     inner: Mutex<Inner>,
 }
 
@@ -72,6 +107,7 @@ impl Manager {
             on_change: Mutex::new(None),
             on_status: Mutex::new(None),
             send,
+            actions: Actions::default(),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
                 next_id: 0,
@@ -80,6 +116,30 @@ impl Manager {
                 closed: false,
             }),
         }
+    }
+
+    /// ACT callbacks retain success on the card; the legacy constructor
+    /// keeps its original dismiss-on-success contract.
+    pub fn with_actions(reply: Option<QuoteSendFunc>, react: Option<ReactFunc>) -> Self {
+        let mut manager = Self::new(None);
+        manager.actions = Actions { reply, react };
+        manager
+    }
+
+    pub fn set_quote(&self, id: u64, quoted: bool) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
+                if c.status == Status::Sending
+                    || c.react_status == Status::Sending
+                    || (quoted && !c.message.can_reply())
+                {
+                    return;
+                }
+                c.quoted = quoted;
+            }
+        }
+        self.changed();
     }
 
     /// Runs after every mutation so the renderer can repaint or
@@ -154,7 +214,15 @@ impl Manager {
                 status: Status::Idle,
                 err: String::new(),
                 demo,
+                quoted: false,
+                react_status: Status::Idle,
+                react_icon: String::new(),
+                react_err: String::new(),
+                react_idem: String::new(),
+                attempted_quote: false,
                 attempted_text: String::new(),
+                draft_revision: 0,
+                attempted_revision: 0,
             });
             id
         };
@@ -179,6 +247,7 @@ impl Manager {
         if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
             if c.draft != text {
                 c.draft = text.to_string();
+                c.draft_revision = c.draft_revision.wrapping_add(1);
             }
         }
     }
@@ -193,21 +262,48 @@ impl Manager {
         let result = {
             let mut g = self.inner.lock().unwrap();
             let idx = g.cards.iter().position(|c| c.id == id)?;
-            if g.cards[idx].status == Status::Sending {
+            if g.cards[idx].status == Status::Sending
+                || g.cards[idx].react_status == Status::Sending
+            {
                 return None;
+            }
+            if !g.cards[idx].message.can_reply() {
+                // Per-message advisory only: never infer/cache group policy.
+                g.cards[idx].status = Status::Failed;
+                if g.cards[idx].err.is_empty() {
+                    g.cards[idx].err = "Tin này không cho phép trả lời.".to_string();
+                }
+                drop(g);
+                self.changed();
+                return None;
+            }
+            if g.cards[idx].quoted && !g.cards[idx].demo {
+                if let Err(err) = g.cards[idx].message.quote() {
+                    g.cards[idx].status = Status::Failed;
+                    g.cards[idx].err = err.to_string();
+                    drop(g);
+                    self.changed();
+                    return None;
+                }
             }
             let text = g.cards[idx].draft.trim().to_string();
             if text.is_empty() {
+                g.cards[idx].status = Status::Failed;
                 g.cards[idx].err = "Nhập nội dung trả lời trước khi gửi.".to_string();
                 None
             } else {
-                if g.cards[idx].idem.is_empty() || g.cards[idx].attempted_text != text {
+                if g.cards[idx].idem.is_empty()
+                    || g.cards[idx].attempted_text != text
+                    || g.cards[idx].attempted_quote != g.cards[idx].quoted
+                {
                     g.idem_seq += 1;
                     let seq = g.idem_seq;
                     g.cards[idx].idem = format!("popup-{}-{}", now_nanos(), seq);
                 }
                 let c = &mut g.cards[idx];
                 c.attempted_text = text.clone();
+                c.attempted_revision = c.draft_revision;
+                c.attempted_quote = c.quoted;
                 c.status = Status::Sending;
                 c.err = String::new();
                 Some((c.message.clone(), text, c.idem.clone()))
@@ -220,6 +316,24 @@ impl Manager {
             self.changed();
         }
         result
+    }
+
+    /// Record an accepted reply without discarding newer edits.
+    fn reply_accepted(&self, id: u64) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
+                c.status = Status::Succeeded;
+                c.err.clear();
+                if c.draft_revision == c.attempted_revision {
+                    c.draft.clear();
+                }
+                // A subsequent explicit send is a new action, not a replay.
+                c.idem.clear();
+            }
+        }
+        self.changed();
+        self.status("Node đã nhận yêu cầu trả lời; chưa xác nhận giao tin.");
     }
 
     /// Remove the card: the reply was accepted by the node.
@@ -261,8 +375,31 @@ impl Manager {
             return;
         };
         if demo.unwrap_or(false) {
-            self.send_succeeded(id);
+            if self.actions.reply.is_some() {
+                self.reply_accepted(id);
+            } else {
+                self.send_succeeded(id);
+            }
             self.status("Đã trả lời ở popup thử — không gửi lên node.");
+            return;
+        }
+        if let Some(send) = self.actions.reply.clone() {
+            let quoted = {
+                let g = self.inner.lock().unwrap();
+                g.cards
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.attempted_quote)
+                    .unwrap_or(false)
+            };
+            let me = self.clone();
+            std::thread::spawn(move || match send(msg, text, idem, quoted) {
+                Ok(()) => me.reply_accepted(id),
+                Err(e) => {
+                    me.send_failed(id, &e);
+                    me.status(&e.to_string());
+                }
+            });
             return;
         }
         let Some(send) = self.send.clone() else {
@@ -277,6 +414,64 @@ impl Manager {
                 me.send_failed(id, &e);
                 me.status(&line);
             }
+        });
+    }
+
+    /// Explicit reaction attempts never overlap either action on this card.
+    /// Failures are not automatically retried; a user retry keeps the key.
+    pub fn react(self: &Arc<Self>, id: u64, icon: &str) {
+        let request = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(idx) = g.cards.iter().position(|c| c.id == id) else {
+                return;
+            };
+            let c = &g.cards[idx];
+            if c.status == Status::Sending || c.react_status == Status::Sending {
+                return;
+            }
+            if !REACTION_ICONS.contains(&icon) {
+                return;
+            }
+            if c.react_idem.is_empty()
+                || c.react_icon != icon
+                || c.react_status == Status::Succeeded
+            {
+                g.idem_seq += 1;
+                g.cards[idx].react_idem = format!("popup-react-{}-{}", now_nanos(), g.idem_seq);
+            }
+            let c = &mut g.cards[idx];
+            c.react_icon = icon.to_string();
+            c.react_status = Status::Sending;
+            c.react_err.clear();
+            (c.message.clone(), c.react_idem.clone(), c.demo)
+        };
+        self.changed();
+        let me = self.clone();
+        let icon = icon.to_string();
+        std::thread::spawn(move || {
+            let result = if request.2 {
+                Ok(())
+            } else if let Some(callback) = &me.actions.react {
+                callback(request.0, icon, request.1)
+            } else {
+                Err(crate::engine::failure("NO_CONN", "chưa kết nối"))
+            };
+            {
+                let mut g = me.inner.lock().unwrap();
+                if let Some(c) = g.cards.iter_mut().find(|c| c.id == id) {
+                    match result {
+                        Ok(()) => {
+                            c.react_status = Status::Succeeded;
+                            c.react_err.clear();
+                        }
+                        Err(e) => {
+                            c.react_status = Status::Failed;
+                            c.react_err = e.to_string();
+                        }
+                    }
+                }
+            }
+            me.changed();
         });
     }
 

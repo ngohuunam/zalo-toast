@@ -14,6 +14,679 @@ use std::sync::{Arc, Mutex};
 pub const TOKEN: &str = "synthetic-test-only-bearer-72fc8990";
 const PRIVATE_TEXT: &str = "synthetic-chat-content-not-for-disk";
 
+fn act_event(route: &str) -> Value {
+    let mut event: Value = serde_json::from_str(&event_json(
+        "account/a",
+        "peer-42",
+        "8543350418287",
+        route,
+        "live",
+        false,
+        "original text",
+    ))
+    .unwrap();
+    event["payload"]["msg"]["cliMsgId"] = Value::String("9007199254740993".into());
+    event["payload"]["msg"]["msgType"] = Value::String("webchat".into());
+    event["payload"]["msg"]["ts"] = Value::String("1795970058546".into());
+    event["payload"]["msg"]["ttl"] = Value::from(123);
+    event
+}
+
+fn act_message(session: &Session, event: Value) -> Message {
+    let mut received = None;
+    session
+        .handle_frame(
+            "act-cursor",
+            &serde_json::to_vec(&event).unwrap(),
+            &mut |m| {
+                received = Some(m);
+                Ok(())
+            },
+            &no_status,
+        )
+        .unwrap();
+    received.expect("incoming action target")
+}
+
+#[test]
+fn act_sse_preserves_original_metadata_and_precision() {
+    let s = test_session("http://127.0.0.1:1", &temp_dir("act-metadata"));
+    let mut e = act_event("group");
+    e["payload"]["msg"]["cliMsgId"] = serde_json::json!(9007199254740993u64);
+    let m = act_message(&s, e);
+    assert_eq!(m.msg_id, "8543350418287");
+    assert_eq!(m.message_id, m.msg_id);
+    assert_eq!(m.cli_msg_id, "9007199254740993");
+    assert_eq!(m.owner_uid, "sender-id");
+    assert_eq!(
+        m.quote().unwrap(),
+        serde_json::json!({"msg_id":"8543350418287", "cli_msg_id":"9007199254740993", "owner_uid":"sender-id", "msg_type":1, "ts":"1795970058546", "content":"original text", "ttl":123})
+    );
+}
+
+#[test]
+fn act_request_shapes_both_destinations_and_deduped_success() {
+    for route in ["group", "user"] {
+        let server = start_server(Arc::new(|rec, stream| {
+            if rec.path().ends_with("/status") {
+                respond_json(stream, 200, &manifest("fit"));
+            } else {
+                respond_json(
+                    stream,
+                    200,
+                    r#"{"ok":true,"data":{"deduped":true,"response":null}}"#,
+                );
+            }
+        }));
+        let s = test_session(&format!("{}/prefix", server.url), &temp_dir("act-shape"));
+        let m = act_message(&s, act_event(route));
+        s.react(&m, "HeArT", None, "react-key").unwrap();
+        s.react(&m, "/-heart", Some(5), "raw-key").unwrap();
+        s.send_reply_quoted(&m, "reply text", "quote-key").unwrap();
+        s.send_reply(&m, "plain text", "plain-key").unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        let destination = if route == "group" { "group" } else { "to" };
+        let other = if route == "group" { "to" } else { "group" };
+        for (i, rec) in requests.iter().skip(1).enumerate() {
+            assert_eq!(rec.method, "POST");
+            assert_eq!(
+                rec.path(),
+                if i < 2 {
+                    "/prefix/v1/accounts/account%2Fa/react"
+                } else {
+                    "/prefix/v1/accounts/account%2Fa/send"
+                }
+            );
+            assert_eq!(
+                rec.header("Authorization"),
+                Some(format!("Bearer {}", TOKEN).as_str())
+            );
+            assert_eq!(rec.header("Content-Type"), Some("application/json"));
+            let b: Value = serde_json::from_slice(&rec.body).unwrap();
+            assert_eq!(b[destination], "peer-42");
+            assert!(b.get(other).is_none());
+            assert!(b.get("group_name").is_none() && b.get("to_name").is_none());
+            if i < 2 {
+                let mut expected = serde_json::json!({"msg_id":m.msg_id, "cli_msg_id":m.cli_msg_id, "icon":if i == 0 {"HeArT"} else {"/-heart"}, "source":6, "idem":if i == 0 {"react-key"} else {"raw-key"}});
+                expected[destination] = Value::String("peer-42".into());
+                if i == 1 {
+                    expected["rtype"] = Value::from(5);
+                }
+                assert_eq!(b, expected);
+            } else if i == 2 {
+                assert_eq!(b["quote"], m.quote().unwrap());
+                assert_eq!(b["text"], "reply text");
+                assert_eq!(b["idem"], "quote-key");
+                assert_eq!(b.as_object().unwrap().len(), 4);
+            } else {
+                assert!(b.get("quote").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn act_send_known_non_delivery_is_not_success_and_never_retries() {
+    for quoted in [false, true] {
+        for deduped in [false, true] {
+            let server = start_server(Arc::new(move |_, stream| {
+                let body = serde_json::json!({"ok":true,"data":{
+                    "deduped":deduped,"response":{"msgId":"0"}
+                }});
+                respond_json(stream, 200, &body.to_string());
+            }));
+            let s = test_session(&server.url, &temp_dir("act-nondelivery"));
+            *s.verdict.lock().unwrap() = Some("fit".into());
+            let m = act_message(&s, act_event("group"));
+            let result = if quoted {
+                s.send_reply_quoted(&m, "keep draft", "same-operation")
+            } else {
+                s.send_reply(&m, "keep draft", "same-operation")
+            };
+            let err = result.expect_err("msgId 0 must not complete successfully");
+            error_code(&err, "NOT_DELIVERED");
+            assert!(!err.transient);
+            assert_eq!(server.requests.lock().unwrap().len(), 1, "no auto-retry");
+        }
+    }
+}
+
+#[test]
+fn act_send_opaque_and_deduped_responses_remain_accepted() {
+    for data in [
+        serde_json::json!({"client_id":"legacy"}),
+        serde_json::json!({"response":null,"deduped":true}),
+        serde_json::json!({"response":"opaque upstream"}),
+        serde_json::json!({"response":[1, "opaque"]}),
+        serde_json::json!({"response":{"future_field":true}}),
+        serde_json::json!({"response":{"msgId":"8570664644182"}}),
+        serde_json::json!({"deduped":true,"response":{"msgId":"8570664644182"}}),
+        // Do not search unrelated metadata or parse opaque strings as JSON.
+        serde_json::json!({"resolved":{"msgId":"0"},"response":{"quote":{"msgId":"0"}}}),
+        serde_json::json!({"response":"{\"msgId\":\"0\"}"}),
+    ] {
+        let server = start_server(Arc::new(move |_, stream| {
+            let body = serde_json::json!({"ok":true,"data":data});
+            respond_json(stream, 200, &body.to_string());
+        }));
+        let s = test_session(&server.url, &temp_dir("act-accepted"));
+        *s.verdict.lock().unwrap() = Some("fit".into());
+        let m = act_message(&s, act_event("user"));
+        s.send_reply_quoted(&m, "quoted", "quoted-operation")
+            .unwrap();
+        s.send_reply(&m, "plain", "plain-operation").unwrap();
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn act_missing_ids_and_invalid_reaction_inputs_rejected_locally() {
+    let server = start_server(Arc::new(|_, _| {
+        panic!("invalid actions must not reach HTTP")
+    }));
+    let s = test_session(&server.url, &temp_dir("act-invalid"));
+    let original = act_message(&s, act_event("group"));
+    for field in ["msg", "cli"] {
+        for invalid in ["", " ", "+1", "-1", "1.0", "１２", "9223372036854775808"] {
+            let mut m = original.clone();
+            if field == "msg" {
+                m.msg_id = invalid.into();
+            } else {
+                m.cli_msg_id = invalid.into();
+            }
+            error_code(&s.react(&m, "heart", None, "key").unwrap_err(), "REACT");
+            if invalid.trim().is_empty() {
+                error_code(
+                    &s.send_reply_quoted(&m, "reply", "key").unwrap_err(),
+                    "QUOTE",
+                );
+            }
+        }
+    }
+    for (icon, rtype, key) in [
+        ("", Some(5), "key"),
+        ("unknown", None, "key"),
+        ("heart", None, " "),
+    ] {
+        error_code(&s.react(&original, icon, rtype, key).unwrap_err(), "REACT");
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn act_quote_metadata_is_truthful_not_display_fallbacks() {
+    for (key, value) in [
+        ("msgType", serde_json::json!("chat.photo")),
+        ("msgType", Value::Null),
+        (
+            "content",
+            serde_json::json!({"caption":"caption must not become original text"}),
+        ),
+        ("uidFrom", serde_json::json!("0")),
+        ("uidFrom", serde_json::json!("peer-42")),
+        ("uidFrom", Value::Null),
+        ("ts", Value::Null),
+        ("ts", serde_json::json!("not-a-timestamp")),
+        ("ttl", Value::Null),
+    ] {
+        let s = test_session("http://127.0.0.1:1", &temp_dir("act-truth"));
+        let mut e = act_event("group");
+        e["payload"]["msg"][key] = value;
+        let m = act_message(&s, e);
+        error_code(
+            &s.send_reply_quoted(&m, "reply", "key").unwrap_err(),
+            "QUOTE",
+        );
+    }
+    let s = test_session("http://127.0.0.1:1", &temp_dir("act-opaque"));
+    let mut e = act_event("user");
+    e["payload"]["msg"]["msgId"] = serde_json::json!("opaque-id");
+    let m = act_message(&s, e);
+    assert_eq!(m.quote().unwrap()["msg_id"], "opaque-id");
+}
+
+#[test]
+fn act_provenance_tampering_and_display_only_are_rejected() {
+    let s = test_session("http://127.0.0.1:1", &temp_dir("act-provenance"));
+    let original = act_message(&s, act_event("group"));
+    for which in 0..5 {
+        let mut m = original.clone();
+        match which {
+            0 => m.account = "other".into(),
+            1 => m.conversation_id = "other".into(),
+            2 => m.is_group = false,
+            3 => m.namespace = "other".into(),
+            _ => m = Message::display_only("a", "c", "n", "s", "t", "1", false, 0),
+        }
+        error_code(&s.react(&m, "heart", None, "key").unwrap_err(), "ADDRESS");
+        error_code(
+            &s.send_reply_quoted(&m, "text", "key").unwrap_err(),
+            "ADDRESS",
+        );
+    }
+}
+
+#[test]
+fn act_uncertain_requests_are_not_automatically_retried() {
+    for action in ["react", "quote"] {
+        for drop_response in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let server = start_server(Arc::new(move |_, stream| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if !drop_response {
+                        respond_json(stream, 502, r#"{"ok":false,"error":{"code":"SEND_FAIL"}}"#);
+                    }
+                } else {
+                    respond_json(stream, 200, r#"{"ok":true,"data":{"deduped":true}}"#);
+                }
+            }));
+            let s = test_session(&server.url, &temp_dir("act-uncertain"));
+            *s.verdict.lock().unwrap() = Some("fit".into());
+            let m = act_message(&s, act_event("user"));
+            let send = || {
+                if action == "react" {
+                    s.react(&m, "heart", None, "retained-key")
+                } else {
+                    s.send_reply_quoted(&m, "reply", "retained-key")
+                }
+            };
+            assert!(send().unwrap_err().transient);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            send().unwrap(); // deliberate manual retry, same payload and key
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].body, requests[1].body);
+        }
+    }
+}
+
+// ---------- delivery fields and node refusal fixtures ----------
+
+fn provide(session: &Session, granted: Value) {
+    let control =
+        serde_json::json!({"type":"bus.provide", "granted":granted, "unknown":["future"]});
+    session
+        .handle_frame(
+            "",
+            &serde_json::to_vec(&control).unwrap(),
+            &mut |_| panic!("control delivered as message"),
+            &|_| panic!("control warning"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn fields_control_preserves_cursor_seen_and_replay_bytes() {
+    let s = test_session("https://example.test/prefix", &temp_dir("fields-control"));
+    s.acknowledge("saved-cursor", &hash_fields(&["existing"]))
+        .unwrap();
+    let bytes = std::fs::read(s.state_path()).unwrap();
+    for id in ["", "unexpected-control-id"] {
+        s.handle_frame(
+            id,
+            br#"{"type":"bus.provide","granted":["interaction"],"unknown":["future"]}"#,
+            &mut |_| panic!("control callback"),
+            &|_| panic!("unsupported control"),
+        )
+        .unwrap();
+        assert_eq!(s.cursor(), "saved-cursor");
+        assert_eq!(s.seen_len(), 1);
+        assert_eq!(std::fs::read(s.state_path()).unwrap(), bytes);
+    }
+    let m = act_message(&s, act_event("group"));
+    assert!(m.can_reply());
+    assert_eq!(s.cursor(), "act-cursor");
+    assert_eq!(s.seen_len(), 2);
+    assert!(Message::display_only("a", "c", "n", "s", "t", "m", false, 0).can_reply());
+}
+
+#[test]
+fn fields_grant_required_and_malformed_negotiation_fails_open() {
+    for granted in [
+        None,
+        Some(Value::Null),
+        Some(serde_json::json!([])),
+        Some(serde_json::json!(["future"])),
+        Some(serde_json::json!("interaction")),
+        Some(serde_json::json!([false, {"interaction":true}, "Interaction"])),
+    ] {
+        let s = test_session("https://example.test", &temp_dir("fields-no-grant"));
+        if let Some(granted) = granted {
+            provide(&s, granted);
+        }
+        let mut event = act_event("group");
+        event["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
+        let m = act_message(&s, event);
+        assert!(m.can_reply());
+        assert_eq!(m.interaction, None);
+    }
+    let s = test_session("https://example.test", &temp_dir("fields-missing-grant"));
+    provide(&s, serde_json::json!(["interaction"]));
+    s.handle_frame(
+        "",
+        br#"{"type":"bus.provide","unknown":["interaction"]}"#,
+        &mut |_| panic!("control callback"),
+        &no_status,
+    )
+    .unwrap();
+    assert!(!s.interaction_granted.load(Ordering::SeqCst));
+}
+
+#[test]
+fn fields_exact_false_and_opaque_diagnostics_are_message_local() {
+    for reason in [
+        "group_locked",
+        "not_member",
+        "counterpart_blocked",
+        "future reason",
+    ] {
+        let s = test_session("https://example.test", &temp_dir("fields-false"));
+        provide(&s, serde_json::json!(["future", "interaction"]));
+        let mut event = act_event("group");
+        event["extra"] = serde_json::json!({"interaction":{"can_reply":false, "reason":reason,
+            "basis":"  opaque future basis!  ", "future":true}});
+        let m = act_message(&s, event);
+        assert!(!m.can_reply());
+        assert_eq!(
+            m.interaction,
+            Some(Interaction {
+                can_reply: Some(false),
+                reason: reason.into(),
+                basis: "  opaque future basis!  ".into()
+            })
+        );
+        let mut next = act_event("group");
+        next["payload"]["msg"]["msgId"] = serde_json::json!("next-message");
+        let next = act_message(&s, next);
+        assert!(next.can_reply(), "no per-thread inheritance");
+        assert_eq!(next.interaction, None);
+    }
+}
+
+#[test]
+fn fields_extra_fail_open_matrix_and_payload_extra_ignored() {
+    for extra in [
+        None,
+        Some(Value::Null),
+        Some(serde_json::json!({})),
+        Some(serde_json::json!(false)),
+        Some(serde_json::json!([])),
+        Some(serde_json::json!("bad")),
+        Some(serde_json::json!({"interaction":null})),
+        Some(serde_json::json!({"interaction":[]})),
+        Some(serde_json::json!({"interaction":false})),
+        Some(serde_json::json!({"interaction":"bad"})),
+        Some(serde_json::json!({"interaction":{}})),
+        Some(serde_json::json!({"interaction":{"reason":"group_locked"}})),
+        Some(serde_json::json!({"interaction":{"can_reply":null}})),
+        Some(serde_json::json!({"interaction":{"can_reply":"false"}})),
+        Some(serde_json::json!({"interaction":{"can_reply":0}})),
+        Some(serde_json::json!({"interaction":{"can_reply":true}})),
+    ] {
+        let s = test_session("https://example.test", &temp_dir("fields-open"));
+        provide(&s, serde_json::json!(["interaction"]));
+        let mut event = act_event("group");
+        if let Some(extra) = extra {
+            event["extra"] = extra;
+        }
+        event["payload"]["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
+        assert!(act_message(&s, event).can_reply());
+    }
+    for advisory in [
+        serde_json::json!({"can_reply":false}),
+        serde_json::json!({"can_reply":false,"reason":false,"basis":123}),
+    ] {
+        let s = test_session("https://example.test", &temp_dir("fields-bad-diagnostics"));
+        provide(&s, serde_json::json!(["interaction"]));
+        let mut event = act_event("group");
+        event["extra"] = serde_json::json!({"interaction":advisory});
+        let m = act_message(&s, event);
+        assert!(!m.can_reply());
+        let hint = m.interaction.unwrap();
+        assert_eq!((hint.reason.as_str(), hint.basis.as_str()), ("", ""));
+    }
+}
+
+#[test]
+fn fields_non_message_cannot_update_advisory_or_thread_policy() {
+    let s = test_session("https://example.test", &temp_dir("fields-not-message"));
+    provide(&s, serde_json::json!(["interaction"]));
+    let mut control = act_event("group");
+    control["type"] = serde_json::json!("update_setting");
+    control["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
+    s.handle_frame(
+        "control",
+        &serde_json::to_vec(&control).unwrap(),
+        &mut |_| panic!("non-message callback"),
+        &no_status,
+    )
+    .unwrap();
+    assert!(act_message(&s, act_event("group")).can_reply());
+}
+
+#[test]
+fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let server = start_server(Arc::new(move |rec, stream| {
+        let n = count.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(rec.path(), "/prefix/v1/events");
+        assert_eq!(rec.query("types").as_deref(), Some("message"));
+        assert_eq!(rec.query("provide").as_deref(), Some("interaction"));
+        assert_eq!(rec.query("account").as_deref(), Some("account/a"));
+        assert_eq!(rec.query("thread").as_deref(), Some("peer-42"));
+        assert!(!rec.target.contains(TOKEN));
+        assert_eq!(
+            rec.header("Authorization"),
+            Some(format!("Bearer {}", TOKEN).as_str())
+        );
+        assert_eq!(
+            rec.header("Last-Event-ID"),
+            Some(if n == 0 { "saved" } else { "first" })
+        );
+        sse_headers(stream, "text/event-stream");
+        if n == 0 {
+            write_chunk(stream, b"data: {\"type\":\"bus.provide\",\"granted\":[\"interaction\"],\"unknown\":[]}\n\n");
+        }
+        let mut event = act_event("group");
+        event["payload"]["msg"]["msgId"] = serde_json::json!(format!("message-{n}"));
+        event["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
+        write_chunk(
+            stream,
+            frame(if n == 0 { "first" } else { "second" }, &event.to_string()).as_bytes(),
+        );
+        end_chunks(stream);
+    }));
+    let s = test_session_opts(
+        Options {
+            node_url: format!("{}/prefix", server.url),
+            token: TOKEN.into(),
+            account: "account/a".into(),
+            thread: "peer-42".into(),
+            trust_private_http: false,
+        },
+        &temp_dir("fields-reconnect"),
+    );
+    let expected = hash_fields(&[
+        &format!("{}/prefix/", server.url),
+        TOKEN,
+        "account/a",
+        "peer-42",
+        "types=message",
+    ]);
+    assert_eq!(s.namespace(), expected);
+    s.acknowledge("saved", &hash_fields(&["saved-message"]))
+        .unwrap();
+    let mut received = Vec::new();
+    for _ in 0..2 {
+        assert!(matches!(
+            s.receive(
+                &s.client,
+                &mut |m| {
+                    received.push(m);
+                    Ok(())
+                },
+                &no_status,
+                &mut || {}
+            ),
+            ReceiveOutcome::Retryable
+        ));
+    }
+    assert_eq!(received.len(), 2);
+    assert!(!received[0].can_reply());
+    assert!(received[1].can_reply());
+    assert_eq!(received[1].interaction, None);
+    assert_eq!(s.cursor(), "second");
+    assert_eq!(s.seen_len(), 3);
+    let restarted = Session::new(s.opts.clone(), s.state_path().parent().unwrap()).unwrap();
+    assert_eq!(restarted.state_path(), s.state_path());
+    assert_eq!(restarted.cursor(), "second");
+    assert!(!restarted.interaction_granted.load(Ordering::SeqCst));
+}
+
+#[test]
+fn fields_refusal_and_119_http_and_ok_false_are_verbatim_without_auto_retry() {
+    // Synthetic fixture sentences, not claims about an actual live upstream 119.
+    for status in [200, 201, 403, 502] {
+        for (code, reason, message) in [
+            (
+                "SEND_PREFLIGHT",
+                "group_locked",
+                "  Nhóm chỉ cho phép chủ/phó nhóm gửi tin!  ",
+            ),
+            (
+                "SEND_PREFLIGHT",
+                "not_member",
+                "Tài khoản không còn là thành viên nhóm.",
+            ),
+            ("SEND_BLOCKED", "", "Từ chối theo chính sách — giữ nguyên!"),
+            (
+                "API_ERROR",
+                "",
+                "119 Câu fixture: không thể gửi tin lúc này!",
+            ),
+            ("119", "", "Câu fixture tương thích: bị chặn."),
+        ] {
+            if (status == 403 && matches!(code, "API_ERROR" | "119"))
+                || (status == 502 && !matches!(code, "API_ERROR" | "119"))
+            {
+                continue;
+            }
+            for quoted in [false, true] {
+                let body = serde_json::json!({"ok":false,"error":{"code":code,"reason":reason,"message":message,"hint":"do not display hint"}}).to_string();
+                let server = start_server(Arc::new(move |_, stream| {
+                    respond_json(stream, status, &body)
+                }));
+                let s = test_session(&server.url, &temp_dir("fields-refusal"));
+                *s.verdict.lock().unwrap() = Some("fit".into());
+                let m = act_message(&s, act_event("group"));
+                let original = m.clone();
+                let send = || {
+                    if quoted {
+                        s.send_reply_quoted(&m, "original draft", "same-idem")
+                    } else {
+                        s.send_reply(&m, "original draft", "same-idem")
+                    }
+                };
+                let err = send().unwrap_err();
+                error_code(
+                    &err,
+                    if matches!(code, "API_ERROR" | "119") {
+                        "API_ERROR"
+                    } else {
+                        code
+                    },
+                );
+                assert_eq!(err.status, status);
+                assert_eq!(err.message(), message);
+                assert_eq!(err.to_string(), message);
+                assert!(!err.transient);
+                assert_eq!(server.requests.lock().unwrap().len(), 1);
+                assert_eq!(m, original, "refusal cannot mutate advisory or message");
+                send().unwrap_err(); // explicit resend remains possible, same operation
+                let requests = server.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].body, requests[1].body);
+                let payload: Value = serde_json::from_slice(&requests[0].body).unwrap();
+                assert_eq!(payload["text"], "original draft");
+                assert_eq!(payload["idem"], "same-idem");
+            }
+        }
+    }
+}
+
+#[test]
+fn fields_119_negative_tokens_keep_existing_transient_retry_contract() {
+    for (code, message) in [
+        ("API_ERROR", "1190 blocked"),
+        ("API_ERROR", "1119 blocked"),
+        ("API_ERROR", "120 mentions 119"),
+        ("API_ERROR", "prose mentioning 119"),
+        ("API_ERROR", "API_ERROR: 119: blocked"),
+        ("API_ERROR", "119: blocked"),
+        ("API_ERROR", " 119 blocked"),
+        ("1190", "119 blocked"),
+        ("UNKNOWN", "119 blocked"),
+    ] {
+        let body =
+            serde_json::json!({"ok":false,"error":{"code":code,"message":message}}).to_string();
+        let server = start_server(Arc::new(move |_, stream| respond_json(stream, 502, &body)));
+        let s = test_session(&server.url, &temp_dir("fields-negative-119"));
+        *s.verdict.lock().unwrap() = Some("fit".into());
+        let m = act_message(&s, act_event("user"));
+        let err = s.send_reply(&m, "draft", "same-idem").unwrap_err();
+        error_code(&err, "NODE_UNAVAILABLE");
+        assert!(err.transient);
+        assert_ne!(err.message(), message);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), MAX_SEND_ATTEMPTS);
+        assert!(requests.iter().all(|r| r.body == requests[0].body));
+    }
+    let err = envelope_error(
+        502,
+        &serde_json::json!({"error":{"code":"API_ERROR","message":"119"}}),
+    );
+    assert!(!err.transient);
+    assert_eq!(err.message(), "119");
+}
+
+#[test]
+fn fields_malformed_or_unrecognized_errors_retain_safe_fallbacks() {
+    for detail in [
+        Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({"code":"SEND_PREFLIGHT","reason":"group_locked"}),
+        serde_json::json!({"code":"SEND_PREFLIGHT","reason":"not_member","message":42}),
+        serde_json::json!({"code":"SEND_PREFLIGHT","reason":"future","message":TOKEN}),
+        serde_json::json!({"code":"UNKNOWN","message":TOKEN}),
+        serde_json::json!({"code":TOKEN,"message":TOKEN}),
+        serde_json::json!({"code":"SEND_BLOCKED","message":null}),
+        serde_json::json!({"code":"API_ERROR","message":119}),
+    ] {
+        for status in [200, 403, 502] {
+            let err = envelope_error(status, &serde_json::json!({"error":detail}));
+            assert!(!err.message().contains(TOKEN));
+            assert_ne!(err.code, "SEND_PREFLIGHT");
+            assert_ne!(err.code, "API_ERROR");
+        }
+    }
+    for (status, code, reason, message) in [
+        (401, "API_ERROR", "", "119 blocked"),
+        (503, "API_ERROR", "", "119 blocked"),
+        (502, "SEND_PREFLIGHT", "group_locked", "refusal"),
+        (400, "SEND_BLOCKED", "", "refusal"),
+    ] {
+        let env = serde_json::json!({"error":{"code":code,"reason":reason,"message":message}});
+        assert_ne!(
+            envelope_error(status, &env).message(),
+            message,
+            "status-qualified override"
+        );
+    }
+}
+
 fn manifest(verdict: &str) -> String {
     format!(
         "{{\"ok\":true,\"data\":{{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{{\"envelope\":1,\"cursor\":\"packaged/1\"}},\"verdict\":\"{}\"}}}}",
@@ -42,6 +715,135 @@ fn event_json(
 
 fn frame(cursor: &str, data: &str) -> String {
     format!("id: {}\ndata: {}\n\n", cursor, data)
+}
+
+// ---------- FIELDS regression fixtures ----------
+
+#[test]
+fn fields_error_allowlist_exact_messages_and_token_boundaries() {
+    for status in [200, 403] {
+        for (code, reason) in [
+            ("SEND_PREFLIGHT", "group_locked"),
+            ("SEND_PREFLIGHT", "not_member"),
+            ("SEND_BLOCKED", "future_reason"),
+        ] {
+            let message = "  Nhóm từ chối gửi — nguyên văn.\n";
+            let env = serde_json::json!({"ok":false,"error":{
+                "code":code,"reason":reason,"message":message}});
+            let e = envelope_error(status, &env);
+            assert_eq!(e.message(), message);
+            assert_eq!(e.code, code);
+            assert_eq!(e.status, status);
+            assert!(!e.transient);
+        }
+    }
+    // The node wrapper uses a literal space, not arbitrary token whitespace.
+    for message in ["119", "119 Câu fixture có dấu"] {
+        let env = serde_json::json!({"error":{"code":"API_ERROR","message":message}});
+        let e = envelope_error(502, &env);
+        assert_eq!(e.message(), message, "exact 119 token: {message:?}");
+        assert_eq!(e.code, "API_ERROR");
+        assert!(!e.transient);
+    }
+    for (status, code, message) in [
+        (502, "API_ERROR", "1190 not 119"),
+        (502, "API_ERROR", "1119 not 119"),
+        (502, "API_ERROR", "120 mentions 119"),
+        (502, "API_ERROR", " 119 not a leading token"),
+        (502, "API_ERROR", "119\tCâu fixture"),
+        (502, "API_ERROR", "119\nCâu fixture"),
+        (500, "API_ERROR", "119 wrong HTTP status"),
+        (502, "UNKNOWN", "119 secret body"),
+    ] {
+        let env = serde_json::json!({"error":{"code":code,"message":message}});
+        let e = envelope_error(status, &env);
+        assert_ne!(e.message(), message);
+        assert_eq!(e.transient, (500..=599).contains(&status));
+    }
+    for message in [
+        Value::Null,
+        serde_json::json!(4),
+        serde_json::json!(""),
+        serde_json::json!(" \n\t"),
+    ] {
+        for code in ["SEND_PREFLIGHT", "SEND_BLOCKED"] {
+            let e = envelope_error(
+                403,
+                &serde_json::json!({"error":{
+                "code":code,"reason":"group_locked","message":message}}),
+            );
+            assert!(!e.message().trim().is_empty(), "meaningful fallback");
+            assert!(!e.transient);
+        }
+    }
+}
+
+#[test]
+fn fields_http_refusals_stop_and_explicit_retry_reuses_payload() {
+    for quoted in [false, true] {
+        for (status, code, reason, message) in [
+            (
+                403,
+                "SEND_PREFLIGHT",
+                "group_locked",
+                "Nhóm chỉ cho phép chủ/phó nhóm gửi tin",
+            ),
+            (
+                403,
+                "SEND_PREFLIGHT",
+                "not_member",
+                "Tài khoản không còn là thành viên nhóm",
+            ),
+            (403, "SEND_BLOCKED", "", "  Chính sách từ chối nguyên văn  "),
+            (
+                200,
+                "SEND_PREFLIGHT",
+                "not_member",
+                "Từ chối trong ok=false",
+            ),
+            (200, "SEND_BLOCKED", "", "Bị chặn trong ok=false"),
+            (
+                502,
+                "API_ERROR",
+                "",
+                "119 Câu fixture tổng hợp, không phải Zalo live",
+            ),
+        ] {
+            let server = start_server(Arc::new(move |_, stream| {
+                respond_json(
+                    stream,
+                    status,
+                    &serde_json::json!({"ok":false,"error":{
+                    "code":code,"reason":reason,"message":message}})
+                    .to_string(),
+                );
+            }));
+            let s = test_session(&server.url, &temp_dir("fields-refusal"));
+            *s.verdict.lock().unwrap() = Some("fit".into());
+            let m = act_message(&s, act_event("group"));
+            let send = || {
+                if quoted {
+                    s.send_reply_quoted(&m, "retained draft", "retained-idem")
+                } else {
+                    s.send_reply(&m, "retained draft", "retained-idem")
+                }
+            };
+            let e = send().unwrap_err();
+            assert_eq!(e.message(), message);
+            assert_eq!(e.code, code);
+            assert_eq!(e.status, status);
+            assert!(!e.transient);
+            assert_eq!(server.requests.lock().unwrap().len(), 1, "no auto retry");
+            send().unwrap_err(); // explicit user retry
+            let reqs = server.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].body, reqs[1].body);
+            let body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+            assert_eq!(body["text"], "retained draft");
+            assert_eq!(body["idem"], "retained-idem");
+            assert_eq!(body.get("quote").is_some(), quoted);
+        }
+    }
 }
 
 // ---------- fake server ----------

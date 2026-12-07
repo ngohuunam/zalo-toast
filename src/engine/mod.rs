@@ -34,6 +34,14 @@ pub struct Options {
     pub trust_private_http: bool,
 }
 
+/// Per-message delivery advisory, not an app-side permission cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interaction {
+    pub can_reply: Option<bool>,
+    pub reason: String,
+    pub basis: String,
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.
@@ -45,8 +53,17 @@ pub struct Message {
     pub sender: String,
     pub text: String,
     pub message_id: String,
+    /// Original identifiers; never derive the client ID from the timestamp.
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub owner_uid: String,
+    pub quote_msg_type: Option<i64>,
+    pub quote_ts: String,
+    pub quote_content: String,
+    pub quote_ttl: i64,
     pub is_group: bool,
     pub timestamp: i64,
+    pub interaction: Option<Interaction>,
     route: String,
     route_account: String,
     route_conversation: String,
@@ -54,6 +71,38 @@ pub struct Message {
 }
 
 impl Message {
+    /// Unknown or malformed advisory data is fail-open for reply presentation.
+    pub fn can_reply(&self) -> bool {
+        self.interaction.as_ref().and_then(|i| i.can_reply) != Some(false)
+    }
+
+    /// Build a text quote only when the original IDs, author and type are known.
+    /// Quote IDs are opaque strings, unlike the stricter numeric reaction IDs.
+    pub fn quote(&self) -> Result<Value, Error> {
+        if self.msg_id.trim().is_empty() || self.cli_msg_id.trim().is_empty() {
+            return Err(failure(
+                "QUOTE",
+                "The original message is missing its message IDs.",
+            ));
+        }
+        if self.owner_uid.trim().is_empty()
+            || self.owner_uid == "0"
+            || (self.is_group && self.owner_uid == self.conversation_id)
+            || self.quote_msg_type != Some(1)
+            || self.quote_ts.is_empty()
+            || !self.quote_ts.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(failure(
+                "QUOTE",
+                "The original author or text message type is not trustworthy.",
+            ));
+        }
+        Ok(serde_json::json!({
+            "msg_id": self.msg_id, "cli_msg_id": self.cli_msg_id,
+            "owner_uid": self.owner_uid, "msg_type": self.quote_msg_type.unwrap(),
+            "ts": self.quote_ts, "content": self.quote_content, "ttl": self.quote_ttl
+        }))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn incoming(
         account: String,
@@ -75,9 +124,17 @@ impl Message {
             conversation_name,
             sender,
             text,
+            msg_id: message_id.clone(),
+            cli_msg_id: String::new(),
+            owner_uid: String::new(),
+            quote_msg_type: None,
+            quote_ts: String::new(),
+            quote_content: String::new(),
+            quote_ttl: 0,
             message_id,
             is_group,
             timestamp,
+            interaction: None,
             route: route.to_string(),
             route_account,
             route_conversation,
@@ -106,8 +163,16 @@ impl Message {
             sender: sender.to_string(),
             text: text.to_string(),
             message_id: message_id.to_string(),
+            msg_id: message_id.to_string(),
+            cli_msg_id: String::new(),
+            owner_uid: String::new(),
+            quote_msg_type: None,
+            quote_ts: String::new(),
+            quote_content: String::new(),
+            quote_ttl: 0,
             is_group,
             timestamp,
+            interaction: None,
             route: String::new(),
             route_account: String::new(),
             route_conversation: String::new(),
@@ -189,6 +254,7 @@ pub struct Session {
     verdict: Mutex<Option<String>>,
     preflight_lock: Mutex<()>,
     running: AtomicBool,
+    interaction_granted: AtomicBool,
     closed: AtomicBool,
     wait_fn: Mutex<WaitFn>,
     now_fn: Mutex<NowFn>,
@@ -267,6 +333,7 @@ impl Session {
             verdict: Mutex::new(None),
             preflight_lock: Mutex::new(()),
             running: AtomicBool::new(false),
+            interaction_granted: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             wait_fn: Mutex::new(Box::new(default_wait)),
             now_fn: Mutex::new(Box::new(Instant::now)),
@@ -527,7 +594,9 @@ impl Session {
         status: &dyn Fn(&str),
         on_connected: &mut dyn FnMut(),
     ) -> ReceiveOutcome {
-        let mut query: Vec<(&str, &str)> = vec![("types", "message")];
+        // Negotiation is connection-local and never part of durable replay state.
+        self.interaction_granted.store(false, Ordering::SeqCst);
+        let mut query: Vec<(&str, &str)> = vec![("types", "message"), ("provide", "interaction")];
         if !self.opts.account.is_empty() {
             query.push(("account", self.opts.account.as_str()));
         }
@@ -590,6 +659,17 @@ impl Session {
     /// was received from. Retain `idem` for any explicit retry after a
     /// transient error; use a new key for a new send.
     pub fn send_reply(&self, msg: &Message, text: &str, idem: &str) -> Result<(), Error> {
+        self.send_reply_inner(msg, text, idem, None)
+    }
+
+    /// Quote verified original text metadata; never silently send without a quote.
+    /// Unlike the legacy plain-send path, uncertain quoted sends need explicit retry.
+    pub fn send_reply_quoted(&self, msg: &Message, text: &str, idem: &str) -> Result<(), Error> {
+        self.validate_address(msg)?;
+        self.send_reply_inner(msg, text, idem, Some(msg.quote()?))
+    }
+
+    fn validate_address(&self, msg: &Message) -> Result<(), Error> {
         if msg.namespace != self.namespace
             || msg.route_account != msg.account
             || msg.route_conversation != msg.conversation_id
@@ -603,6 +683,78 @@ impl Session {
                 "The reply address is unavailable or changed. Receive the message again before replying.",
             ));
         }
+        Ok(())
+    }
+
+    /// React once. A timeout/5xx may have reached upstream: retry only by an
+    /// explicit user decision, retaining the SAME key for the SAME operation.
+    pub fn react(
+        &self,
+        msg: &Message,
+        icon: &str,
+        rtype: Option<i64>,
+        idem: &str,
+    ) -> Result<(), Error> {
+        self.validate_address(msg)?;
+        let numeric_id = |id: &str| {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<i64>().is_ok()
+        };
+        let named = matches!(
+            icon.to_ascii_lowercase().as_str(),
+            "heart"
+                | "like"
+                | "haha"
+                | "wow"
+                | "cry"
+                | "angry"
+                | "kiss"
+                | "joy"
+                | "dislike"
+                | "rose"
+                | "ok"
+                | "love"
+                | "sad"
+                | "cool"
+                | "bomb"
+                | "thanks"
+                | "pray"
+        );
+        if !numeric_id(&msg.msg_id)
+            || !numeric_id(&msg.cli_msg_id)
+            || icon.trim().is_empty()
+            || (!named && rtype.is_none())
+            || idem.trim().is_empty()
+            || idem.len() > 256
+        {
+            return Err(failure("REACT", "Reaction requires numeric original IDs, an icon/type and a non-empty operation key."));
+        }
+        if self.is_closed() {
+            return Err(cancelled_error());
+        }
+        self.preflight_with(&self.client)?;
+        let mut body = serde_json::json!({
+            "msg_id": msg.msg_id, "cli_msg_id": msg.cli_msg_id,
+            "icon": icon, "source": 6, "idem": idem
+        });
+        body[if msg.route == "group" { "group" } else { "to" }] =
+            Value::String(msg.conversation_id.clone());
+        if let Some(rtype) = rtype {
+            body["rtype"] = Value::from(rtype);
+        }
+        let relative = format!("v1/accounts/{}/react", path_escape_segment(&msg.account));
+        let payload = serde_json::to_vec(&body).unwrap();
+        self.request_json(&self.client, "POST", &relative, None, &payload)
+            .map(|_| ())
+    }
+
+    fn send_reply_inner(
+        &self,
+        msg: &Message,
+        text: &str,
+        idem: &str,
+        quote: Option<Value>,
+    ) -> Result<(), Error> {
+        self.validate_address(msg)?;
         if text.trim().is_empty() || idem.trim().is_empty() || idem.len() > 256 {
             return Err(failure(
                 "REPLY",
@@ -616,6 +768,10 @@ impl Session {
         let mut body = serde_json::Map::new();
         body.insert("text".to_string(), Value::String(text.to_string()));
         body.insert("idem".to_string(), Value::String(idem.to_string()));
+        let quoted = quote.is_some();
+        if let Some(quote) = quote {
+            body.insert("quote".to_string(), quote);
+        }
         if msg.route == "group" {
             body.insert(
                 "group".to_string(),
@@ -632,12 +788,12 @@ impl Session {
             }
             let result = self.request_json(&self.client, "POST", &relative, None, &payload);
             match result {
-                Ok(_) => return Ok(()),
+                Ok(data) => return send_completion(&data),
                 Err(e) => {
                     if self.is_closed() {
                         return Err(cancelled_error());
                     }
-                    if !e.transient || attempt == MAX_SEND_ATTEMPTS - 1 {
+                    if quoted || !e.transient || attempt == MAX_SEND_ATTEMPTS - 1 {
                         return Err(e);
                     }
                     let delay = self.jitter(Duration::from_secs(1u64 << attempt));
@@ -682,6 +838,25 @@ enum ReceiveOutcome {
     Fatal(Error),
 }
 
+/// Interpret only the verified upstream send-result indicator, not arbitrary
+/// nested metadata. The node wraps the upstream value in `data.response` (also
+/// on dedupe). Unknown/opaque values remain accepted, not delivery-confirmed.
+/// Keep this outside the transport retry branch: known non-delivery is final.
+pub(crate) fn send_completion(data: &Value) -> Result<(), Error> {
+    if data
+        .get("response")
+        .and_then(|v| v.get("msgId"))
+        .and_then(Value::as_str)
+        == Some("0")
+    {
+        return Err(failure(
+            "NOT_DELIVERED",
+            "Không giao được tin: upstream trả msgId \"0\". Bản nháp được giữ; không tự động gửi lại.",
+        ));
+    }
+    Ok(())
+}
+
 fn read_envelope(exchange: &mut Exchange, deadline: Instant) -> Result<Value, Error> {
     if !(200..300).contains(&exchange.head.status) {
         return Err(http_error(exchange));
@@ -713,12 +888,7 @@ fn read_envelope(exchange: &mut Exchange, deadline: Instant) -> Result<Value, Er
         }
     };
     if !ok {
-        let code = env
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Err(classified_error(exchange.head.status, code));
+        return Err(envelope_error(exchange.head.status, &env));
     }
     match env.get("data") {
         Some(d) if !d.is_null() => Ok(d.clone()),
@@ -729,16 +899,40 @@ fn read_envelope(exchange: &mut Exchange, deadline: Instant) -> Result<Value, Er
 fn http_error(exchange: &mut Exchange) -> Error {
     let deadline = Instant::now() + Duration::from_secs(10);
     let bytes = http::read_full(&mut exchange.body, deadline, 64 << 10).unwrap_or_default();
-    let code = serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(|c| c.as_str())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_default();
-    classified_error(exchange.head.status, &code)
+    let env = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    envelope_error(exchange.head.status, &env)
+}
+
+/// Preserve only recognized node refusal messages. All other envelopes retain
+/// the safe fallback and existing transport retry classification.
+fn envelope_error(status: u16, env: &Value) -> Error {
+    let detail = &env["error"];
+    let code = detail["code"].as_str().unwrap_or("");
+    let mut error = classified_error(status, code);
+    let Some(message) = detail["message"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+    else {
+        return error;
+    };
+    // A 2xx ok:false uses the same semantics as a structured HTTP refusal.
+    let application_failure = (200..300).contains(&status);
+    let refusal = (status == 403 || application_failure)
+        && (code == "SEND_BLOCKED"
+            || (code == "SEND_PREFLIGHT"
+                && matches!(
+                    detail["reason"].as_str(),
+                    Some("group_locked" | "not_member")
+                )));
+    let upstream_119 = (status == 502 || application_failure)
+        && (code == "119"
+            || (code == "API_ERROR" && (message == "119" || message.starts_with("119 "))));
+    if refusal || upstream_119 {
+        error.code = if upstream_119 { "API_ERROR" } else { code }.to_string();
+        error.message = message.to_string();
+        error.transient = false;
+    }
+    error
 }
 
 fn classified_error(status: u16, code: &str) -> Error {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::http::{BodySource, FlowErr};
-use super::{failure, Error, Message, Session, MAX_FRAME};
+use super::{failure, Error, Interaction, Message, Session, MAX_FRAME};
 
 /// How a receive pass ended, in the Go build's terms: EOF and network
 /// failures are reconnectable, a fatal `Error` is not.
@@ -233,6 +233,21 @@ impl Session {
                 "The node requires history recovery. Progress was not advanced; reconnect after recovery or choose a fresh state directory.",
             ));
         }
+        // Delivery negotiation is not a canonical event and has no resume ID.
+        // Even an unexpected ID must never acknowledge or persist this control.
+        if string_field(&env, "type") == "bus.provide" {
+            let granted = env
+                .get("granted")
+                .and_then(Value::as_array)
+                .is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.as_str() == Some("interaction"))
+                });
+            self.interaction_granted
+                .store(granted, super::Ordering::SeqCst);
+            return Ok(());
+        }
         let version = env.get("v").and_then(|v| v.as_i64());
         let timestamp = env.get("ts").and_then(|v| v.as_i64());
         if version != Some(1) || timestamp.is_none() {
@@ -322,7 +337,7 @@ impl Session {
         if name.is_empty() {
             name = conversation.clone();
         }
-        let message = Message::incoming(
+        let mut message = Message::incoming(
             account.clone(),
             conversation.clone(),
             name,
@@ -336,6 +351,31 @@ impl Session {
             conversation,
             self.namespace.clone(),
         );
+        if self.interaction_granted.load(super::Ordering::SeqCst) {
+            if let Some(advisory) = env
+                .get("extra")
+                .and_then(|extra| extra.get("interaction"))
+                .filter(|advisory| advisory.is_object())
+            {
+                message.interaction = Some(Interaction {
+                    can_reply: advisory.get("can_reply").and_then(Value::as_bool),
+                    reason: string_field(advisory, "reason"),
+                    basis: string_field(advisory, "basis"),
+                });
+            }
+        }
+        // Preserve original wire metadata, never display labels or envelope ts.
+        message.cli_msg_id = id_field(&msg, "cliMsgId");
+        message.owner_uid = id_field(&msg, "uidFrom");
+        message.quote_ts = id_field(&msg, "ts");
+        message.quote_content = string_field(&msg, "content");
+        message.quote_ttl = msg.get("ttl").and_then(Value::as_i64).unwrap_or(0);
+        if string_field(&msg, "msgType") == "webchat"
+            && msg.get("content").is_some_and(Value::is_string)
+            && (msg.get("ttl").is_none() || msg.get("ttl").and_then(Value::as_i64).is_some())
+        {
+            message.quote_msg_type = Some(1);
+        }
         if on_message(message).is_err() {
             return Err(failure(
                 "DELIVERY",

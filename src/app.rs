@@ -13,7 +13,7 @@ use toast::ToastStack;
 
 use cpui::{App, AppControl, Appearance, Color, Options, Theme, Ui, Waker, Window};
 
-use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus};
+use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus, REACTION_ICONS};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
 
 use crate::tray;
@@ -37,10 +37,12 @@ pub enum AppMsg {
     RunEnded(u64, Option<Error>),
     /// The popup card set changed.
     PopupChanged,
-    /// Restore a failed window-reply draft into the editor.
-    RestoreReply(String),
-    /// A window reply succeeded: forget its pending idem.
-    ReplySent,
+    ReplyFinished {
+        idem: String,
+        draft: String,
+        revision: u64,
+        result: Result<(), Error>,
+    },
 }
 
 pub struct Bus {
@@ -160,20 +162,35 @@ type ConnSlot = Arc<Mutex<Option<Arc<Session>>>>;
 fn build_manager(bus: &Arc<Bus>, conn: &ConnSlot) -> Arc<Manager> {
     let send_conn = conn.clone();
     let send_bus = bus.clone();
-    let send: zrust_notify_cpui::cards::SendFunc =
-        Arc::new(move |msg: Message, text: String, idem: String| {
+    let send: zrust_notify_cpui::cards::QuoteSendFunc = Arc::new(
+        move |msg: Message, text: String, idem: String, quoted: bool| {
             let session = send_conn.lock().unwrap().clone();
             let session = match session {
                 Some(s) => s,
                 None => return Err(failure("NO_CONN", "chưa kết nối")),
             };
-            session.send_reply(&msg, &text, &idem)?;
+            if quoted {
+                msg.quote()?;
+                session.send_reply_quoted(&msg, &text, &idem)?;
+            } else {
+                session.send_reply(&msg, &text, &idem)?;
+            }
             send_bus.push(AppMsg::StatusLine(
                 "Node đã nhận yêu cầu trả lời; chưa xác nhận người nhận đã nhận tin.".to_string(),
             ));
             Ok(())
-        });
-    let mgr = Arc::new(Manager::new(Some(send)));
+        },
+    );
+    let react_conn = conn.clone();
+    let react: zrust_notify_cpui::cards::ReactFunc = Arc::new(move |msg, icon, idem| {
+        let session = react_conn
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| failure("NO_CONN", "chưa kết nối"))?;
+        session.react(&msg, &icon, None, &idem)
+    });
+    let mgr = Arc::new(Manager::with_actions(Some(send), Some(react)));
     let b = bus.clone();
     mgr.set_on_change(Arc::new(move || b.push(AppMsg::PopupChanged)));
     let b = bus.clone();
@@ -201,6 +218,14 @@ pub struct NotifyApp {
     reply_text: String,
     pending_text: String,
     pending_idem: String,
+    pending_target: Option<Message>,
+    pending_quoted: bool,
+    reply_quoted: bool,
+    quote_target: Option<Message>,
+    reply_sending: bool,
+    reply_error: Option<String>,
+    reply_revision: u64,
+    reaction_pickers: HashSet<u64>,
     status: String,
     recent: Vec<String>,
     last_msg: Option<Message>,
@@ -298,42 +323,133 @@ impl NotifyApp {
         });
     }
 
+    fn set_window_quote(&mut self, quoted: bool) {
+        if self.reply_sending {
+            return;
+        }
+        if quoted {
+            let target = if self.reply_quoted {
+                &self.quote_target
+            } else {
+                &self.last_msg
+            };
+            let Some(msg) = target.clone() else {
+                return;
+            };
+            if !msg.can_reply() {
+                self.status = "Tin này không cho phép trả lời.".to_string();
+                return;
+            }
+            if let Err(e) = msg.quote() {
+                self.status = e.to_string();
+                return;
+            }
+            self.quote_target = Some(msg);
+        } else {
+            self.quote_target = None;
+        }
+        self.reply_quoted = quoted;
+    }
+
+    fn finish_window_reply(
+        &mut self,
+        idem: String,
+        draft: String,
+        revision: u64,
+        result: Result<(), Error>,
+    ) {
+        if self.pending_idem != idem || !self.reply_sending {
+            return;
+        }
+        self.reply_sending = false;
+        match result {
+            Ok(()) => {
+                self.reply_error = None;
+                if self.reply_revision == revision && self.reply_text == draft {
+                    self.reply_text.clear();
+                    self.reply_quoted = false;
+                    self.quote_target = None;
+                }
+                self.pending_idem.clear();
+                self.pending_text.clear();
+                self.pending_target = None;
+                self.status =
+                    "Trả lời thành công: node đã nhận yêu cầu; chưa xác nhận giao tin.".to_string();
+            }
+            Err(e) => {
+                self.status = e.to_string();
+                self.reply_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn window_reply_idem(&mut self, msg: &Message, text: &str) -> String {
+        if self.pending_idem.is_empty()
+            || self.pending_text != text
+            || self.pending_target.as_ref() != Some(msg)
+            || self.pending_quoted != self.reply_quoted
+        {
+            self.pending_idem = mint_idem("window");
+            self.pending_text = text.to_string();
+            self.pending_target = Some(msg.clone());
+            self.pending_quoted = self.reply_quoted;
+        }
+        self.pending_idem.clone()
+    }
+
     fn send_window_reply(&mut self) {
-        let Some(msg) = self.last_msg.clone() else {
+        if self.reply_sending {
+            return;
+        }
+        let target = if self.reply_quoted {
+            &self.quote_target
+        } else {
+            &self.last_msg
+        };
+        let Some(msg) = target.clone() else {
             self.status = "Chưa có tin nào để trả lời.".to_string();
             return;
         };
+        if !msg.can_reply() {
+            self.status = "Tin này không cho phép trả lời.".to_string();
+            return;
+        }
         let text = self.reply_text.trim().to_string();
         if text.is_empty() {
             self.status = "Nhập nội dung trả lời trước khi gửi.".to_string();
             return;
+        }
+        if self.reply_quoted {
+            if let Err(e) = msg.quote() {
+                self.status = e.to_string();
+                return;
+            }
         }
         let session = self.conn.lock().unwrap().clone();
         let Some(session) = session else {
             self.status = "Chưa kết nối node — hãy bấm Kết nối trước.".to_string();
             return;
         };
-        if self.pending_text != text {
-            self.pending_idem = mint_idem("window");
-            self.pending_text = text.clone();
-        }
-        let idem = self.pending_idem.clone();
-        let label = reply_label(&msg);
-        self.reply_text.clear();
+        let idem = self.window_reply_idem(&msg, &text);
+        let draft = self.reply_text.clone();
+        let revision = self.reply_revision;
+        let quoted = self.reply_quoted;
+        self.reply_sending = true;
+        self.reply_error = None;
         self.status = "Đang gửi trả lời…".to_string();
         let bus = self.bus.clone();
-        std::thread::spawn(move || match session.send_reply(&msg, &text, &idem) {
-            Ok(()) => {
-                bus.push(AppMsg::ReplySent);
-                bus.push(AppMsg::StatusLine(format!("Đã gửi trả lời: {}.", label)));
-            }
-            Err(e) => {
-                bus.push(AppMsg::RestoreReply(text));
-                bus.push(AppMsg::StatusLine(format!(
-                    "Gửi lỗi: {} — nội dung đã giữ lại trong ô để thử lại.",
-                    e
-                )));
-            }
+        std::thread::spawn(move || {
+            let result = if quoted {
+                session.send_reply_quoted(&msg, &text, &idem)
+            } else {
+                session.send_reply(&msg, &text, &idem)
+            };
+            bus.push(AppMsg::ReplyFinished {
+                idem,
+                draft,
+                revision,
+                result,
+            });
         });
     }
 }
@@ -392,12 +508,13 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::PopupChanged => {}
-                AppMsg::RestoreReply(text) => {
-                    self.reply_text = text;
-                }
-                AppMsg::ReplySent => {
-                    self.pending_text.clear();
-                    self.pending_idem.clear();
+                AppMsg::ReplyFinished {
+                    idem,
+                    draft,
+                    revision,
+                    result,
+                } => {
+                    self.finish_window_reply(idem, draft, revision, result);
                 }
             }
         }
@@ -453,7 +570,20 @@ impl NotifyApp {
         let mut demo = false;
         let mut hide = false;
         let mut send_reply = false;
-        let target_label = match &self.last_msg {
+        let mut quote_change = None;
+        let old_reply = self.reply_text.clone();
+        let target = if self.reply_quoted {
+            &self.quote_target
+        } else {
+            &self.last_msg
+        };
+        let can_reply = target.as_ref().map_or(true, Message::can_reply);
+        let retry = self.reply_error.is_some()
+            && !self.pending_idem.is_empty()
+            && self.pending_target.as_ref() == target.as_ref()
+            && self.pending_text == self.reply_text.trim()
+            && self.pending_quoted == self.reply_quoted;
+        let target_label = match target {
             Some(m) => reply_label(m),
             None => "Trả lời tin gần nhất — nhận tin mới để chọn người nhận.".to_string(),
         };
@@ -498,6 +628,13 @@ impl NotifyApp {
                 });
                 ui.separator();
                 ui.text(status);
+                if let Some(error) = &self.reply_error {
+                    if error != &self.status {
+                        ui.text(error.clone());
+                    }
+                    ui.text("Bản nháp vẫn giữ; kiểm tra trước khi gửi lại.")
+                        .muted();
+                }
                 ui.text("Tin gần đây (trong RAM)").muted();
                 if recent.is_empty() {
                     ui.text("Chưa có tin nào trong phiên này.").muted();
@@ -508,22 +645,61 @@ impl NotifyApp {
                 }
                 ui.separator();
                 ui.text(target_label).muted();
-                ui.row().gap(8.0).children(|ui| {
-                    if ui
-                        .text_input(&mut self.reply_text)
-                        .placeholder("Nhập trả lời và Enter để gửi")
-                        .max_length(900)
-                        .submitted()
-                    {
-                        send_reply = true;
+                if can_reply && self.reply_quoted {
+                    if let Some(m) = &self.quote_target {
+                        ui.text(format!(
+                            "Trích dẫn {}: {}",
+                            m.sender,
+                            display_text(&m.text, 180)
+                        ))
+                        .muted();
                     }
-                    if ui.button("Gửi trả lời").primary().clicked() {
-                        send_reply = true;
+                }
+                ui.row().disabled(self.reply_sending).children(|ui| {
+                    if self.reply_quoted {
+                        if ui.button("Huỷ trích dẫn").clicked() {
+                            quote_change = Some(false);
+                        }
+                    } else if can_reply && ui.button("Trích dẫn tin gốc").clicked() {
+                        quote_change = Some(true);
                     }
                 });
+                if self.reply_sending {
+                    ui.text("Đang gửi trả lời…").muted();
+                }
+                if can_reply {
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui
+                            .text_input(&mut self.reply_text)
+                            .placeholder("Nhập trả lời và Enter để gửi")
+                            .max_length(900)
+                            .submitted()
+                        {
+                            send_reply = true;
+                        }
+                        if ui
+                            .button(if retry {
+                                "Gửi lại trả lời"
+                            } else {
+                                "Gửi trả lời"
+                            })
+                            .primary()
+                            .disabled(self.reply_sending)
+                            .clicked()
+                        {
+                            send_reply = true;
+                        }
+                    });
+                }
                 ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
                     .muted();
             });
+        if self.reply_text != old_reply {
+            self.reply_revision += 1;
+        }
+        if let Some(quoted) = quote_change {
+            self.set_window_quote(quoted);
+        }
         if connect {
             self.connect();
         }
@@ -550,6 +726,7 @@ impl NotifyApp {
         let toasts = self.toasts.items.clone();
         let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
+        self.reaction_pickers.retain(|id| ids.contains(id));
         if toasts.is_empty() {
             self.popup_open = false;
             ui.close_window();
@@ -621,6 +798,13 @@ impl NotifyApp {
             .editors
             .entry(card.id)
             .or_insert_with(|| card.draft.clone());
+        // The manager owns the draft, including clearing only the sent revision.
+        *editor = card.draft.clone();
+        let busy = card.status == CardStatus::Sending || card.react_status == CardStatus::Sending;
+        let can_reply = card.message.can_reply();
+        let mut quote_change = None;
+        let mut picker_open = self.reaction_pickers.contains(&card.id);
+        let mut reaction = None;
         let title = if !card.message.conversation_name.is_empty() {
             card.message.conversation_name.clone()
         } else {
@@ -659,20 +843,84 @@ impl NotifyApp {
                             });
                             ui.text(body).muted();
                         });
-                    let resp = ui
-                        .text_input(editor)
-                        .placeholder("Trả lời…")
-                        .max_length(900)
-                        .response();
-                    if resp.submitted() {
-                        send = true;
+                    if can_reply && card.quoted {
+                        ui.text(format!(
+                            "Trích dẫn {}: {}",
+                            card.message.sender,
+                            display_text(&card.message.text, 160)
+                        ))
+                        .muted();
                     }
-                    editor_resp = Some(resp);
-                    if head_resp.clicked() {
-                        focus_editor = true;
+                    ui.row().gap(6.0).disabled(busy).children(|ui| {
+                        if can_reply && card.quoted {
+                            if ui.button("Huỷ trích dẫn").clicked() {
+                                quote_change = Some(false);
+                            }
+                        } else if can_reply && ui.button("Trích dẫn").clicked() {
+                            quote_change = Some(true);
+                        }
+                        if ui.button("Cảm xúc…").clicked() {
+                            picker_open = !picker_open;
+                        }
+                    });
+                    if picker_open {
+                        for icons in REACTION_ICONS.chunks(4) {
+                            ui.row().gap(4.0).disabled(busy).children(|ui| {
+                                for icon in icons {
+                                    if ui.button(*icon).clicked() {
+                                        reaction = Some(*icon);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    match card.react_status {
+                        CardStatus::Sending => {
+                            ui.text(format!("Đang gửi cảm xúc {}…", card.react_icon))
+                                .muted();
+                        }
+                        CardStatus::Succeeded => {
+                            ui.text(format!(
+                                "Cảm xúc {} thành công: node đã nhận.",
+                                card.react_icon
+                            ))
+                            .muted();
+                        }
+                        CardStatus::Failed => {
+                            ui.text(format!(
+                                "Cảm xúc lỗi: {} — chọn lại để thử lại.",
+                                card.react_err
+                            ))
+                            .muted();
+                        }
+                        CardStatus::Idle => {}
+                    }
+                    if can_reply {
+                        let resp = ui
+                            .text_input(editor)
+                            .placeholder("Trả lời…")
+                            .max_length(900)
+                            .response();
+                        if resp.submitted() {
+                            send = true;
+                        }
+                        editor_resp = Some(resp);
+                        if head_resp.clicked() {
+                            focus_editor = true;
+                        }
                     }
                     ui.row().gap(6.0).children(|ui| {
-                        if ui.button("Gửi").primary().clicked() {
+                        if can_reply
+                            && ui
+                                .button(if card.is_reply_retry() {
+                                    "Gửi lại"
+                                } else {
+                                    "Gửi"
+                                })
+                                .primary()
+                                .disabled(busy)
+                                .clicked()
+                        {
                             send = true;
                         }
                         match card.status {
@@ -680,10 +928,13 @@ impl NotifyApp {
                                 ui.text("Đang gửi…").muted();
                             }
                             CardStatus::Failed => {
-                                ui.text(format!(
-                                    "Gửi lỗi: {} — sửa hoặc gửi lại, bản nháp vẫn giữ.",
-                                    card.err
-                                ))
+                                ui.text(card.err.clone());
+                                ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
+                            }
+                            CardStatus::Succeeded => {
+                                ui.text(
+                                    "Trả lời thành công: node đã nhận; chưa xác nhận giao tin.",
+                                )
                                 .muted();
                             }
                             CardStatus::Idle => {}
@@ -701,6 +952,18 @@ impl NotifyApp {
         let current = self.editors.get(&card.id).cloned().unwrap_or_default();
         if !exiting && current != card.draft {
             mgr.set_draft(card.id, &current);
+        }
+        if picker_open {
+            self.reaction_pickers.insert(card.id);
+        } else {
+            self.reaction_pickers.remove(&card.id);
+        }
+        if let Some(quoted) = quote_change {
+            mgr.set_quote(card.id, quoted);
+        }
+        if let Some(icon) = reaction {
+            mgr.react(card.id, icon);
+            self.reaction_pickers.remove(&card.id);
         }
         if dismiss {
             mgr.dismiss(card.id);
@@ -781,6 +1044,14 @@ pub fn run() {
         reply_text: String::new(),
         pending_text: String::new(),
         pending_idem: String::new(),
+        pending_target: None,
+        pending_quoted: false,
+        reply_quoted: false,
+        quote_target: None,
+        reply_sending: false,
+        reply_error: None,
+        reply_revision: 0,
+        reaction_pickers: HashSet::new(),
         status,
         recent: Vec::new(),
         last_msg: None,
