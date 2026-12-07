@@ -4,6 +4,14 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Docs — đồng bộ kế hoạch message actions với issue #1 (2026-12-08)
+
+> Agent: **Codex** · Session Ref: `codex/20261208-0031`
+
+- `docs/message-actions-plan.md`: đối chiếu phạm vi với issue #1, ghi contract node zrust 0.22.4 theo báo cáo của issue, đủ 17 reaction, quote qua `/send`, đăng ký `provide=interaction`, control `bus.provide`, advisory từng tin và lỗi đồng bộ 119. Bổ sung quy tắc giữ target/body/idem, nháp/quote và matrix nghiệm thu; không tự duy trì state nhóm hoặc cache chặn phía app.
+- `README.md`, `SPEC.md`: đồng bộ tóm tắt kế hoạch, thay nhận định backend/endpoint còn chưa biết bằng bước đọc guide gốc và chuẩn bị fixtures. Các tính năng vẫn chưa triển khai; không đổi source, runtime/schema, dependency hoặc package 0.1.0. `docs/toast-layout.md` giữ nguyên vì giới hạn layout hiện hành và liên kết kế hoạch vẫn đúng; `docs/resource-monitor.md` giữ nguyên vì không đổi bộ đo hoặc benchmark.
+- Chỉ thay đổi Markdown; không chạy Rust tests/build hoặc kiểm GUI/node live. Kết quả kiểm thử cũ giữ nguyên dưới dạng bằng chứng lịch sử.
+
 ### Fixed — giữ vị trí toast đơn khi Tắt hết ẩn (2026-12-07)
 
 - Luôn dành slot footer cao `theme.control_height` và clearance như khi có nút để đáy toast đơn trùng đáy stack nhiều thẻ. Slot rỗng trong suốt; Tắt hết vẫn chỉ render cho hơn một thẻ live và overflow độc lập. Thay thế phần bỏ footer/gap/clearance của TOAST-017 bên dưới.

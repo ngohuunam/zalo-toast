@@ -1,236 +1,287 @@
-# Kế hoạch reaction và reply/quote từng tin trên toast
+# Kế hoạch reaction, reply/quote và tương tác thích nghi trên toast
 
-- **Ngày ghi nhận:** 2026-12-07.
-- **Package hiện tại:** 0.1.0; tài liệu này không nâng version, đổi giao thức hay schema runtime.
+- **Ngày ghi nhận ban đầu:** 2026-12-07; **điều chỉnh:** 2026-12-08 theo [issue #1](https://github.com/ngohuunam/zrust-notify-cpui/issues/1), gồm cập nhật cuối lúc 20:15 ngày 2026-12-07 (UTC+7).
+- **Package hiện tại theo kế hoạch gốc:** 0.1.0; lần điều chỉnh này chỉ sửa tài liệu, không nâng version hoặc đổi schema/runtime.
 - **Workspace:** `D:/Code/zrust-notify-cpui`.
-- **Trạng thái:** kế hoạch phát triển dựa trên khảo sát source; cả reaction và quoted reply **chưa được triển khai**. Các ô checklist bên dưới chưa phải bằng chứng hoàn thành.
-- **Agent:** ZCode · Session Ref: `zcode/sess_d799eede-76c8-4bb5-9116-de9c8331f9ab`.
+- **Trạng thái:** kế hoạch triển khai phía app; checklist chưa phải bằng chứng hoàn thành source, GUI hoặc kiểm thử live.
+- **Nguồn có thẩm quyền cho phạm vi và hành vi:** thân issue #1 đã hợp nhất. Các comment cũ về tự theo dõi state nhóm, endpoint state hoặc `hints` chỉ là lịch sử và đã bị thay thế.
 
 ## 1. Mục tiêu và phạm vi
 
-Bổ sung hai action cho **một tin nhận được cụ thể** trong thẻ popup:
+Triển khai đủ năm yêu cầu của issue:
 
-1. **Reaction:** chọn tin rồi chọn một reaction được backend hỗ trợ.
-2. **Reply/quote:** chọn tin gốc, hiện quote trong composer rồi gửi nội dung mới kèm liên kết quote của nền tảng chat.
+1. **Nền dữ liệu:** bảo toàn `msg_id`, `cli_msg_id` và UID người gửi tin gốc theo góc nhìn tài khoản node; giữ metadata cần cho quote từ payload nguồn.
+2. **Reaction:** chọn một tin trên thẻ, mở bảng 17 icon, gửi qua HTTP và hiện trạng thái đang gửi/thành công/lỗi tại đúng tin.
+3. **Reply/quote:** chọn tin gốc, hiện chip trích dẫn có nút huỷ, gửi text mới kèm `quote` qua đường `send_reply` hiện có.
+4. **Tương tác thích nghi:** đăng ký trường phân phối `interaction`, đọc xác nhận `bus.provide` và tín hiệu `extra.interaction` để quyết định dựng ô reply.
+5. **Lỗi 119:** giữ nháp, hiện nguyên văn lỗi đồng bộ từ lượt gửi và cho gửi lại, không tự tiền kiểm hoặc cache trạng thái bị chặn phía app.
 
-Áp dụng cùng cách chọn tin cho toast một tin và toast gom nhiều tin. Toast chỉ gom theo hội thoại; không phải target của reaction hay quote. Mỗi request xử lý một tin đích, không ngầm thao tác toàn bộ lịch sử.
-
-Phân biệt ba hành vi:
+Áp dụng cùng cách chọn tin cho toast một tin và toast gom nhiều tin đã có. Toast chỉ gom theo hội thoại; mỗi request reaction/quote xử lý **một tin đích**, không ngầm thao tác cả lịch sử hoặc tự chọn latest.
 
 | Hành vi | Ý nghĩa |
 | --- | --- |
-| Gửi thường | Gửi text vào hội thoại, không tham chiếu một tin gốc; đây là reply hiện có trong app. |
-| Reply/quote | Gửi text mới kèm dữ liệu/reference tin gốc theo contract backend; không chỉ ghép một đoạn trích vào text. |
-| Reaction | Thao tác riêng lên tin gốc; không gửi qua composer hoặc dùng lifecycle thành công của reply. |
+| Gửi thường | Gửi text vào hội thoại, không tham chiếu tin gốc; tiếp tục dùng được khi không chọn quote. |
+| Reply/quote | Gửi text mới kèm cấu trúc `quote` của node; không ghép preview vào text để giả quote. |
+| Reaction | Action riêng lên tin gốc; không gửi qua composer hoặc dùng lifecycle thành công của reply. |
 
-MVP đề xuất: sáu reaction cơ bản tương ứng Like/Heart/Haha/Wow/Cry/Angry nếu backend xác nhận hỗ trợ; quoted reply cho **tin nguồn text**. Icon trình bày không phải giá trị wire: adapter phải ánh xạ đúng mã của backend. Chưa đưa vào MVP: quote nhiều tin trong một lần gửi, quote media/poll/todo, reaction tùy ý, toggle/gỡ reaction, bộ đếm reaction đồng bộ, forward, tự động mention người gửi, lịch sử chat bền vững hoặc dependency mới.
+Phạm vi reaction là đủ **17 icon** của ACT-GUIDE §3.2, thay đề xuất MVP sáu icon trong kế hoạch cũ. Quote dùng schema HTTP trong issue; loại nguồn và kiểu dữ liệu cụ thể đối chiếu ACT-GUIDE §4, không tự áp giới hạn chỉ text như một yêu cầu đã được owner chốt. Triển khai/kiểm thử text trước; nguồn khác phải có metadata hợp lệ và được contract hỗ trợ, nếu chưa hỗ trợ phải báo rõ tại action và ghi phần còn thiếu trong nghiệm thu.
 
-## 2. Nền tảng hiện có và ranh giới bằng chứng
+**Ngoài phạm vi theo issue:** thumbnail, autostart Windows, phát triển thêm cơ chế gom thẻ theo hội thoại, lưu ngữ cảnh reply qua khởi động lại (cold-start reply). Dùng lại thẻ gom hiện có để kiểm action từng tin. Không thêm toggle/gỡ reaction, counter đồng bộ, quote nhiều tin, forward, tự mention, lịch sử chat bền vững, dependency hoặc framework action tổng quát nếu không có yêu cầu riêng.
 
-| Đã xác minh trong repo | Nơi đọc và hệ quả |
+## 2. Nguồn contract và ranh giới bằng chứng
+
+### 2.1. Phía node đã sẵn sàng theo issue
+
+- React và reply/quote qua HTTP có từ **zrust 0.22.3**. Nguồn chi tiết: `docs/ACT-GUIDE.md` trong repo zrust, §3 (react), §3.2 (17 icon), §4 (quote).
+- Cơ chế trường phân phối có trong **zrust 0.22.4**, đã release ngày 2026-12-07. Theo cập nhật issue, cả VM canary và InstaBox tài khoản chính đang chạy bản này và đã kiểm chứng SHA binary; có thể kiểm thử live end-to-end ngay.
+- Nguồn delivery contract: `docs/ZBUS.md` §7.10, `docs/API.md` mục `GET /v1/events`, `docs/DELIVERY-FIELDS.md` trong repo zrust.
+- Operator `notify-app` trên node tài khoản chính có caps **`data.read`, `data.events`, `zalo.act`**, phạm vi một tài khoản; issue xác nhận đủ quyền, không cần xin thêm.
+
+Đây là trạng thái được issue báo cáo, không phải kết quả kiểm node độc lập trong lần sửa tài liệu này. Bỏ blocker cũ “chưa xác định backend/endpoint”. P0 còn việc đọc các mục contract gốc để chốt kiểu dữ liệu, response và fixtures; không nghiên cứu SDK hay repo lân cận để đoán route.
+
+### 2.2. Nền app từ khảo sát của kế hoạch gốc
+
+Các ghi nhận sau là khảo sát ngày 2026-12-07, cần rà lại đúng vùng source khi triển khai, không phải bằng chứng tính năng mới đã có:
+
+| Nền hiện có | Hệ quả cho triển khai |
 | --- | --- |
-| Client là zbus/1 HTTP/SSE; không có Telegram SDK hoặc Zalo SDK trực tiếp | [Cargo.toml](../Cargo.toml), [engine](../src/engine/mod.rs). Không áp API Telegram vào luồng hiện tại. |
-| GUI native chỉ có Windows; Linux/macOS có library/stub, Linux cross-build tạo binary Windows GNU | [main.rs](../src/main.rs), [build scripts](../scripts/build-cross.sh), [SPEC](../SPEC.md). |
-| `Card.messages: Arc<Vec<Message>>` giữ toàn bộ arrivals trong đời thẻ; `Card.message` là tin mới nhất | [cards.rs](../src/cards.rs). Chọn được tin cũ; không cần thay cơ chế gom thẻ. Không lấy `Card.message` làm target action đã chọn. |
-| UI render từng entry nhưng click body chỉ expand/focus composer | [app.rs](../src/app.rs). Chưa có chọn tin/action reaction/quote chip. |
-| `send_reply` POST `v1/accounts/{account}/send` với text, idem và `group` hoặc `to` | [engine/mod.rs](../src/engine/mod.rs). Chưa truyền ID tin gốc/quote; HTTP thành công chỉ cho biết node nhận yêu cầu. |
-| Preflight kiểm format/envelope/cursor/verdict, chưa có parser capability cho hai action | [engine/mod.rs](../src/engine/mod.rs). Cách báo hỗ trợ mới phải được chốt với node, không tự đặt tên field rồi coi là contract. |
-| Reply hiện có retry/lifecycle theo text, số tin và draft | [cards.rs](../src/cards.rs), [cards tests](../src/cards/tests.rs). Phải mở rộng điều kiện khi thêm quote target. |
-| Không có auto-dismiss timer; chỉ idle fade và các thao tác dismiss/clear/cap/send | [toast layout](toast-layout.md). Không thêm timer hoặc cơ chế pin chỉ để chống một auto-dismiss không tồn tại. |
+| Client là zbus/1 HTTP/SSE; [engine](../src/engine/mod.rs), [manifest](../Cargo.toml) | Gọi contract HTTP của zrust; không tích hợp Zalo/Telegram SDK vào app. |
+| GUI native trên Windows; [entry](../src/main.rs), [cross-build](../scripts/build-cross.sh), [SPEC](../SPEC.md) | Windows MSVC/GNU dùng GUI source chung; Linux/macOS có library/stub. |
+| `Card.messages: Arc<Vec<Message>>` giữ arrivals; `Card.message` là latest trong [cards](../src/cards.rs) | Chọn được tin cũ, không cần đổi cơ chế gom; latest không được thay target đã chọn. |
+| [UI](../src/app.rs) chưa có action từng entry hoặc quote chip theo khảo sát gốc | Bổ sung controls, focus và layout, không thay framework CPUI. |
+| `send_reply` gửi text + idem + `group` hoặc `to` trong [engine](../src/engine/mod.rs) | Mở rộng body có `quote`; thêm đường `/react` riêng. |
+| [SSE parser](../src/engine/sse.rs) và model chưa bảo toàn đủ metadata cho action | Giữ ID/UID/metadata gốc; không lấy dữ liệu preview để dựng request. |
+| Retry/completion đang dựa text/count/draft trong [cards](../src/cards.rs), [tests](../src/cards/tests.rs) | Thêm snapshot operation và composer revision cho quote. |
+| Không có auto-dismiss timer; xem [toast layout](toast-layout.md) | Giữ idle fade/animation, không thêm pin hoặc timer để giải quyết vấn đề không tồn tại. |
 
-**Chưa xác định backend zbus thực tế:** chưa có source/revision/version hoặc bằng chứng endpoint reaction/quoted reply đang phục vụ app. Khảo sát repo lân cận chưa tìm được implementation tương ứng bộ route zbus này.
+Không dùng route `/v1/react`, `/v1/reply`, `/v1/send/reply` của repo lân cận, các trường `qmsg*` hoặc schema nội bộ `zca-js` làm contract CPUI. Không cần giữ toàn bộ raw payload hay `propertyExt` chỉ vì SDK tham chiếu có chúng; giữ các trường schema zrust thực sự yêu cầu.
 
-### Nguồn upstream chỉ dùng để đối chiếu
+## 3. Contract HTTP và dữ liệu action
 
-Các đường dẫn ngoài repo sau là nguồn nghiên cứu, **không phải dependency hay contract backend đã xác nhận**:
+### 3.1. Target và metadata chung
 
-- `D:/Code/zalo-debug/.refs/zca-js/package.json`: bản tham chiếu khai báo `zca-js` 2.2.0, là thư viện Zalo không chính thức.
-- `D:/Code/zalo-debug/.refs/zca-js/src/apis/addReaction.ts`: `addReaction(icon, dest)` nhận `msgId`, `cliMsgId`, `threadId`, loại user/group; chọn service reaction riêng cho user/group.
-- `D:/Code/zalo-debug/.refs/zca-js/src/models/Reaction.ts`: enum reaction có mã riêng; không gửi thẳng emoji hiển thị rồi giả định đúng.
-- `D:/Code/zalo-debug/.refs/zca-js/src/apis/sendMessage.ts`: `SendMessageQuote` nhận metadata tin nguồn; nhánh quote tạo các trường `qmsg*` và dùng đường `/quote`. Implementation từ chối `group.poll` và một số content object loại `webchat`.
-- `D:/Code/zalo-debug/.refs/zca-js/src/models/Message.ts`: phân biệt metadata tin hiện tại với nested quote.
-- Đã đối chiếu `sendMessage.ts` trên upstream `RFS-ADRENO/zca-js`, revision `7d514b9c1b761521d5763a391858efe64b291430` trong khảo sát ngày 2026-12-07. Revision này không chứng minh node đang dùng thư viện đó.
-- Repo riêng `D:/Code/zalo-debug/zalo-web-control` có `/v1/react` và route quoted reply khác nhau giữa JavaScript (`/v1/send/reply`) và Rust (`/v1/reply`); chưa có bằng chứng đó là zbus node của CPUI. Các fallback thiếu `cliMsgId`/owner trong implementation liền kề không phải bằng chứng chúng luôn quote/react đúng tin.
+| Dữ liệu | Quy tắc |
+| --- | --- |
+| Account, session/namespace/route provenance | Lấy từ nguồn engine đã kiểm tra; UI không tự thay account hoặc destination. |
+| Conversation ID và loại user/group | Bất biến theo operation; cùng chuỗi ID ở account/type khác vẫn là target khác. |
+| `msg_id`, `cli_msg_id` | Giữ từ payload tin gốc theo mapping contract; giữ ID chính xác, không thay ID này bằng ID kia hoặc bằng row index. Cả hai bắt buộc cho react/quote. |
+| `owner_uid` | UID người gửi tin gốc theo góc nhìn tài khoản node; không dùng display name, UID của nested quote hoặc UID tự suy từ hội thoại. |
+| `msg_type`, `ts`, `content`, `ttl` | Bảo toàn dữ liệu nguồn cần cho quote; đối chiếu kiểu/đơn vị/absence theo ACT-GUIDE §4. Không dùng timestamp envelope/UI hay preview làm giá trị thay thế chưa được contract cho phép. |
+| Card/operation/session identity | Completion cũ không được tác động card/session mới, kể cả trùng destination hoặc text. |
 
-Không dùng trực tiếp route hoặc schema của repo bên cạnh để nối CPUI trước khi hoàn thành bước contract bên dưới.
+Parser phải giữ riêng dữ liệu action với chuỗi hiển thị: caption/nhãn media rút gọn không thay được `content` gốc. Quote của một tin vốn chứa quote phải tham chiếu **tin được bấm**, không lần về tin tổ tiên.
 
-## 3. Yêu cầu hành vi trên toast
+Thiếu/sai metadata action không làm mất message: vẫn hiển thị tin và giữ kỷ luật ack/cursor/dedupe; chỉ action tương ứng không khả dụng với lý do rõ. Không âm thầm hạ quoted reply thành gửi thường.
 
-Đây là **phương án phát triển đề xuất**, không phải UI hiện tại hoặc xác nhận đã nghiệm thu.
+### 3.2. Reaction
+
+- **Method/path:** `POST /v1/accounts/{id}/react`, Bearer token operator.
+- **Body:** đúng **một** đích trong `group_name` / `to_name` / `group` / `to`, cùng `msg_id`, `cli_msg_id`, `icon`; tuỳ chọn `rtype`, `source`, `idem`.
+- Ưu tiên route ID `group` hoặc `to` đã có provenance từ tin đang chọn. Không gửi đồng thời tên và ID đích.
+- UI dùng tên wire được node hỗ trợ; emoji/icon hiển thị chỉ là presentation. Allowlist đầy đủ:
+
+```text
+heart, like, haha, wow, cry, angry, kiss, joy, dislike,
+rose, ok, love, sad, cool, bomb, thanks, pray
+```
+
+- Contract cũng cho mã thô kèm `rtype`; bảng chọn đợt này dùng 17 tên chuẩn, không cần UI nhập mã tự do.
+- Dù `idem` là trường tuỳ chọn ở API, app cấp key cho operation như đường send hiện có. Retry cùng thao tác giữ nguyên destination + hai ID + icon + các trường body + key. Chọn icon/target khác tạo operation mới.
+- Node dedupe theo bản ghi **đã settled thành công**. Kiểm response bình thường và deduped; lỗi chưa settled thành công không được biến thành trạng thái cấm retry vĩnh viễn.
+- Lifecycle reaction riêng: pending/success/error tại đúng entry; chống submit lặp khi pending, cho retry khi lỗi. Không gọi `send_succeeded`, không xóa card/history/draft/quote.
+- SSE đang nhận message không phải nguồn reaction counter có thẩm quyền. HTTP success không chứng minh counter đã đồng bộ hay tin đã được đọc; không suy toggle/gỡ reaction từ lần bấm lặp.
+
+### 3.3. Reply/quote
+
+Mở rộng `send_reply` đang dùng **`POST /v1/accounts/{id}/send`**, Bearer token operator. Giữ text, đúng một destination và `idem` theo đường gửi thường; thêm `quote` khi composer đã chọn tin:
+
+```text
+quote = {msg_id, cli_msg_id, owner_uid, msg_type, ts, content, ttl}
+```
+
+- Đây là cấu trúc theo ACT-GUIDE §4, không phải body `qmsg*` của SDK. Đọc guide để chốt kiểu JSON, đơn vị timestamp, loại nội dung được hỗ trợ và quy tắc trường tuỳ chọn trước khi viết serializer.
+- Node trả **400** nếu thiếu `msg_id` hoặc `cli_msg_id`. App kiểm trước khi gửi quote, giữ nháp/chip và báo thiếu metadata; tuyệt đối không bỏ `quote` rồi gửi thường.
+- Chỉ người dùng chủ động bỏ quote mới chuyển sang gửi thường. Bỏ/đổi quote giữ text.
+- Operation chụp account + destination + text + toàn bộ quote + idem. Retry sau incoming/collapse giữ cùng request; không lookup latest khi worker chạy.
+- Composer revision gồm text và quote selection/mode. Completion chỉ clear phần đã gửi khi revision còn khớp; không xoá quote mới dù text/count không đổi. Grouped quote success giữ history và clear đúng snapshot chưa bị sửa; single không có thay đổi mới có thể giữ chính sách dismiss hiện có.
+
+## 4. Trường phân phối `interaction` và lỗi gửi
+
+### 4.1. Đăng ký và parse SSE
+
+- Khi nối `GET /v1/events`, thêm query **`provide=interaction`** (tham số `provide` là danh sách CSV), giữ các filter/cursor/route đang có.
+- Mỗi kết nối nhận **đúng một** frame điều khiển dạng `{"type":"bus.provide","granted":[...],"unknown":[...]}` ngay sau khi nối; frame **không có `id:` SSE**.
+- Parse control frame trước nhánh message: không dựng toast, không ack như tin, không làm hỏng resume cursor hoặc dedupe. Xử lý được frame không có SSE ID dù message path hiện yêu cầu ID.
+- Lưu kết quả đăng ký ở phạm vi kết nối; reconnect phải đọc lại xác nhận, không dùng granted của phiên trước. `bus.provide` xác nhận trường phân phối, không phải capability/cấp quyền react/quote.
+- Nếu `interaction` không nằm trong `granted`, hành vi như hiện nay: mọi thẻ mở reply. Node cũ không cấp trường cũng cần fallback này, không chặn toàn bộ stream.
+
+Khi được cấp, frame message có thể mang trường **ở cấp envelope**:
+
+```json
+{"extra":{"interaction":{"can_reply":false,"reason":"group_locked","basis":"group_state"}}}
+```
+
+| Dữ liệu | Hành vi app |
+| --- | --- |
+| `interaction` được granted và message có `can_reply=false` | Không dựng ô reply của thẻ/tin đó, áp dụng cả gửi thường và quote. |
+| Không có `extra`/`interaction`, không có dấu false hợp lệ, hoặc `can_reply=true` | Dựng reply bình thường; vắng dữ kiện là chưa biết hoặc bình thường, không suy là bị cấm. |
+| `interaction` không được granted | Bỏ tín hiệu này cho quyết định reply và giữ hành vi hiện tại. |
+| `reason`: `group_locked`, `not_member`, `counterpart_blocked` | Dùng hiển thị/gỡ lỗi; không tự suy vai hoặc trạng thái hội thoại từ chuỗi lý do. |
+| `basis`: `group_state`, `send_error` | Chỉ phục vụ hiển thị/gỡ lỗi; không đổi hành vi dựa trên basis. |
+
+Đây là dữ liệu **phân phối theo subscription**, không phải payload tin chuẩn hay state nhóm phía client. Giữ advisory cùng tin nhận được; thẻ gom không được lấy dấu của một entry làm state cấm cho mọi entry khác. Khi chọn tin cũ cho quote phải dùng đúng advisory của tin đó; không đổi target hoặc vứt draft đang soạn khi có incoming. Chi tiết chuyển layout khi thẻ đang có draft cần được kiểm GUI, bảo toàn text/chip ngay cả khi ô reply tạm không dựng.
+
+**Tuyệt đối không tự duy trì state nhóm:** không theo dõi `update_setting`, không suy role, không học/cache/persist group lock hoặc lỗi 119, không thêm API group-state hay vòng đồng bộ. Không gọi API tiền kiểm phía app. `extra` chỉ là advisory hiển thị; preflight lúc gửi của node vẫn có thẩm quyền.
+
+### 4.2. Lỗi 119 và ranh giới với advisory
+
+- Chưa có dấu từ node thì nhập/gửi 1-1 như bình thường, kể cả đầu kia thực tế đã chặn. App không biết trước và không tự khoá composer dựa trên một lượt gửi lỗi.
+- Khi gửi thật, Zalo từ chối **đồng bộ ngay tại lượt gửi** bằng mã **119**: **“Xin lỗi! Hiện tại tôi không muốn nhận tin nhắn.”** Node bọc thành **502 `API_ERROR`** với nguyên văn câu đó.
+- Không chờ SSE lỗi hoặc self-echo để kết luận: theo thí nghiệm ghi trong issue, tin không giao, không self-echo và không có frame về hai phía.
+- Thẻ giữ text đã gõ và quote nếu có, hiện nguyên văn lỗi, có nút **Gửi lại**. Retry dùng cùng operation/idem nếu ý định chưa đổi; không cache lỗi 119, nên sau khi được gỡ chặn, retry phải có thể đi được.
+- Node chỉ học `counterpart_blocked` sau lượt gửi 119 của thread và có thể đóng `can_reply=false` lên các frame sau. App tiêu thụ dấu đó theo §4.1, không tự sửa advisory của các tin trước và không xoá draft/lối gửi lại của thao tác lỗi đã giữ.
+- Mô tả bong bóng lỗi/dấu chấm than trên client Zalo chính thức trong issue là tin cộng đồng chưa kiểm chứng; không dùng làm bằng chứng nghiệm thu GUI. Thiết kế app dựa trên hành vi API đã ghi nhận.
+
+### 4.3. Ánh xạ lỗi trên thẻ
+
+| Đáp node | Cách hiện và retry |
+| --- | --- |
+| 403 `SEND_PREFLIGHT` / `group_locked` | Hiện nguyên văn `message`; giữ nháp/quote. Không cache nhóm khoá phía app. |
+| 403 `SEND_PREFLIGHT` / `not_member` | Hiện nguyên văn `message`; giữ nháp/quote. Không suy hoặc persist membership. |
+| 403 `SEND_BLOCKED` | Hiện nguyên văn `message` do Guard policy; không tự sửa policy. |
+| 502 `API_ERROR` chứa mã 119 | Hiện nguyên văn câu 119, giữ nháp/quote và nút Gửi lại; không tiền kiểm hoặc cache chặn. |
+| Lỗi mạng / timeout | Báo chưa rõ kết quả, giữ operation; retry cùng body/idem như send hiện có. Không mint key mới chỉ vì timeout. |
+| 400 do quote thiếu ID hoặc metadata không hợp lệ | Giữ draft/chip và hiện lỗi; sửa dữ liệu/đổi ý định trước khi tạo request mới, không fallback gửi thường. |
+
+Không thay nguyên văn `message` bằng lời giải thích chung làm mất nguyên nhân. Phân loại lỗi từ response contract, không dò một sự kiện 119 giả trong SSE. Response success/deduped chỉ được diễn giải ở mức contract đảm bảo, không gọi là người nhận đã nhận/đọc.
+
+## 5. Yêu cầu hành vi và vòng đời UI
 
 | Tình huống | Reaction | Reply/quote |
 | --- | --- | --- |
-| Toast một tin | Bấm nút reaction của entry duy nhất, rồi chọn icon. | Bấm nút **Trả lời** của entry duy nhất để hiện quote và focus editor. Nhập trực tiếp không chọn quote vẫn gửi thường. |
-| Toast nhiều tin | Nút riêng trên từng entry; highlight và hiển thị sender/snippet tin đã chọn bên cạnh palette. | Nút **Trả lời** riêng trên từng entry; quote chip cho biết sender/snippet và có nút bỏ quote. |
-| Compact/expanded | Action gắn với entry ở cả hai mode; mở rộng khi cần chỗ cho palette. Tin cũ vẫn chọn được qua history scroll. | Bấm action ở compact sẽ mở rộng, đặt quote rồi focus editor; không chọn lại latest khi expand. |
-| Tin mới đến | Append history, giữ target và vị trí đọc của người đang thao tác. | Giữ target, text và focus; không tự đổi quote dù thẻ chuyển từ một tin thành nhiều tin. |
-| Bỏ/đổi target | Đóng palette không sửa draft hoặc quote composer. | Bỏ quote giữ text; chọn tin khác đổi chip nhưng giữ text. Không tự quote latest. |
-| Thành công | Báo kết quả tại đúng entry, giữ card/history/draft và quote đang soạn. | Single không có tin/thao tác mới có thể giữ cách dismiss hiện có. Grouped quote đề xuất giữ history; chỉ clear text/quote đã gửi nếu composer chưa thay đổi. |
-| Lỗi hoặc thiếu metadata/hỗ trợ | Không gửi nhầm sang tin khác; nêu lý do action không khả dụng hoặc lỗi tại target. | Giữ nháp và quote; không âm thầm hạ thành gửi thường. Người dùng chủ động bỏ quote nếu muốn gửi thường. |
+| Toast một/nhiều tin | Nút riêng trên entry, mở palette 17 icon, highlight sender/snippet đúng tin. | Nút Trả lời riêng chọn tin, hiện quote chip và focus editor khi advisory cho phép; nhập trực tiếp không chọn quote vẫn gửi thường. |
+| Compact/expanded/history scroll | Action chọn được tin cũ; mở rộng khi cần chỗ. | Mở rộng giữ target; chip có nút huỷ dễ thấy, đặt ngoài history scroll. |
+| Tin mới đến, single → grouped | Giữ target, trạng thái operation và vị trí đọc. | Giữ target/text/focus; không tự quote latest hoặc lấy advisory tin mới làm state thread. |
+| Bỏ/đổi target | Đóng palette không đổi composer. | Bỏ/đổi quote giữ text; ý định khác tạo operation mới khi gửi. |
+| Thành công/lỗi | Pending/success/error tại entry; không clear card/draft/quote. | Chỉ clear snapshot gửi thành công chưa bị sửa; lỗi giữ nháp/quote và retry theo §4. |
+| Thiếu metadata | Giải thích action không khả dụng, không đổi sang tin khác. | Giữ message và draft, không gửi quote thiếu ID hoặc âm thầm gửi thường. |
+| Advisory `can_reply=false` hợp lệ | Không suy rằng react cũng bị cấm; issue chỉ quy định ẩn reply. | Không dựng ô reply cho tin đó; giữ dữ liệu đang soạn, không tạo cache cấm hội thoại. |
+| Dismiss/Tắt hết/cap/reconnect trong flight | Bỏ completion stale, không làm sống lại card. | Bỏ completion stale; không xoá/khôi phục draft hoặc selection của session mới. |
 
-Quy tắc tương tác bắt buộc:
+Quy tắc layout/input:
 
-- Một request chỉ có một target. Hai tin giống nội dung vẫn được phân biệt bằng định danh, không bằng text hoặc row index.
-- Nếu tin được bấm vốn chứa quote, reply gắn với **tin được bấm**, không tự lần về tin được trích dẫn bên trong.
-- Quote chip và palette đặt ngoài history scroll; giữ các giới hạn layout hiện tại trong [toast-layout.md](toast-layout.md). Phép đo preview phải tính chiều rộng còn lại sau khi thêm action controls, không cắt `Message` gốc.
-- Child action không được vô tình kích hoạt gửi composer hoặc click body lần hai. Nút có accessible name, dùng được bằng bàn phím và không chỉ xuất hiện khi hover.
-- Arrival không lấy focus. Khi người dùng chủ động mở action, focus đến đúng control; Enter của palette không submit composer. Không submit khi Enter đang xác nhận IME composition.
-- Mở action giữ card rõ bằng trạng thái tương tác/expanded sẵn có; không thay idle fade, animation hoặc thêm busy repaint. Collapse phải giữ quote/draft; đóng palette khi collapse nếu không còn chỗ hiển thị.
+- Nút có accessible name, dùng được bằng bàn phím, không chỉ xuất hiện khi hover. Child action không kích hoạt click body hoặc submit composer lần hai.
+- Arrival không lấy focus. Mở action chủ động mới chuyển focus; Enter/Escape của palette đúng control, Enter xác nhận IME không gửi composer.
+- Chip/palette ngoài history scroll, đo preview theo chiều rộng còn lại sau controls; không cắt `Message` gốc. Giữ các giới hạn trong [toast layout](toast-layout.md).
+- Collapse giữ quote/draft; palette có thể đóng khi không đủ chỗ. Dùng trạng thái tương tác/expanded để giữ rõ, không đổi idle fade/animation hoặc thêm busy repaint.
+- Request đã ra mạng có thể đã thực hiện dù card đóng; đóng UI không phải bằng chứng hủy action trên node.
 
-## 4. Dữ liệu đầu vào cần bảo toàn
+## 6. Rủi ro kỹ thuật và hướng xử lý
 
-### 4.1. Target chung cho cả hai tính năng
-
-| Dữ liệu | Yêu cầu |
-| --- | --- |
-| Account và session/namespace/route provenance | Lấy từ message đã được engine kiểm tra; không tin trường target tùy ý từ UI. |
-| Conversation ID và loại user/group | Bất biến theo operation; cùng ID dạng chữ nhưng khác account hoặc user/group không phải cùng target. |
-| Message ID (`msgId`) | Định danh tin được chọn, giữ dưới dạng ID không mất độ chính xác. Không lấy latest lúc worker chạy. |
-| `cliMsgId` hoặc reference tương đương được backend bảo đảm resolve | CPUI chưa giữ. Bắt buộc nếu adapter thực tế cần; chưa biết node có phát field hoặc có cache để resolve. Không tự thay bằng `msgId`. |
-| Card/operation/session identity | Dùng để bỏ completion cũ khi card bị xóa, reconnect hoặc card khác được tạo. Không để result cũ tác động vào session mới. |
-
-`Message` hiện có các trường public và provenance riêng của account/route; khi thêm action theo ID tin, cần ràng buộc cả message reference với nguồn đã kiểm tra. Dùng metadata có kiểu và kiểm tra tại trust boundary hoặc opaque reference do node cấp; không coi ID do presentation sửa được là nguồn có thẩm quyền.
-
-### 4.2. Reaction
-
-- Target như trên; reaction thuộc allowlist mà node đã xác nhận.
-- Operation/idempotency key cùng quy tắc scope, duplicate, timeout và retry đã thỏa thuận với node.
-- Phân biệt add/change/remove trước khi thêm UI tương ứng. MVP chỉ gửi action được contract xác định; không suy toggle từ việc bấm icon lần hai.
-- SSE hiện subscribe `types=message`; chưa có luồng reaction updates. Không dùng thành công của POST để khẳng định tổng reaction, trạng thái trên các thiết bị khác hoặc khả năng gỡ đã đồng bộ.
-
-### 4.3. Quote theo schema tham chiếu `zca-js`
-
-| Trường nguồn | Consumer CPUI hiện tại | Điều cần làm nếu backend yêu cầu trường đó |
+| Mã | Rủi ro | Cách xử lý |
 | --- | --- | --- |
-| `msgId` | Giữ từ `payload.msg.msgId`. | Dùng ID tin được chọn. |
-| `cliMsgId` | Không giữ. | Node resolve từ reference có bảo đảm, hoặc giữ từ SSE. |
-| `uidFrom` | Không giữ UID riêng; sender ưu tiên `dName`, UID chỉ là fallback display. | Giữ UID riêng hoặc để node resolve; không dùng display name làm owner. |
-| `content` | String còn nguyên; object bị rút thành caption/nhãn media. | Dùng content gốc hợp lệ, không dùng preview/body render. MVP giới hạn tin text có đủ dữ liệu. |
-| `msgType` | Dùng suy nhãn media, không giữ trong DTO. | Giữ loại nguồn và kiểm tra loại hỗ trợ. Không mặc định mọi tin là text. |
-| `ts` | `Message.timestamp` lấy từ envelope `env.ts`; không đọc timestamp gốc `payload.msg.ts`. | Xác minh nguồn, kiểu và đơn vị timestamp; không dùng giờ display thay timestamp quote. |
-| `propertyExt` | Không giữ. | Giữ giá trị/absence hợp lệ mà adapter cần, không bịa object mặc định. |
-| `ttl` | Không giữ. | Giữ/resolve theo contract; không giả định bằng 0 nếu chưa xác nhận. |
+| MA-01 | Kế hoạch cũ còn coi backend là chưa biết | Dùng zrust 0.22.4 và contract issue; đọc guide gốc để chốt serializer/response, không mở lại khảo sát SDK/route lân cận. |
+| MA-02 | Parser bỏ ID/UID/metadata quote hoặc dùng dữ liệu display | DTO có kiểu, mapping nguồn rõ, fixture đầy đủ/thiếu/sai kiểu; thiếu action data không drop message. |
+| MA-03 | Latest đổi theo arrival | Snapshot target từ entry và provenance, không lookup latest/row index trong worker. |
+| MA-04 | Retry cùng text nhưng đổi target/quote/icon | Đóng băng toàn body + key của operation; đổi ý định tạo operation mới. Bảo toàn gửi thường hợp lệ. |
+| MA-05 | Completion chỉ xét count/draft | Composer revision gồm text + mode/quote; flush editor và selection trước resolve. Completion cũ không clear lựa chọn mới. |
+| MA-06 | Reply success xóa card/draft ngoài ý định | Reaction lifecycle riêng; grouped quote giữ history, clear đúng snapshot chưa sửa; không để draft đã gửi sẵn cho lần gửi trùng vô ý. |
+| MA-07 | Completion/arrival từ session cũ | Ràng buộc epoch/session/operation và card identity; kiểm dismiss/cap/reconnect không trộn phiên. |
+| MA-08 | Chip/palette bị cắt hoặc sai Enter/IME | Đo layout thật, kiểm compact/expanded/scroll/animation và keyboard; không đổi framework. |
+| MA-09 | Hiểu sai success/timeout/deduped | Test response theo contract; node dedupe sau settled success, retry giữ body/key; không dựng counter/toggle giả. |
+| MA-10 | Tăng RAM vì raw payload và copy-on-write | Giữ metadata tối thiểu, tái dùng snapshot/Arc; không thêm persistence/history cap/framework. Chưa có benchmark mới. |
+| MA-11 | Control không có SSE ID bị bỏ hoặc làm lệch cursor | Parse `bus.provide` riêng, xác nhận một lần mỗi kết nối, không ack/cursor/toast như message; reset granted khi reconnect. |
+| MA-12 | Biến advisory/lỗi 119 thành state nhóm phía app | Chỉ đọc dấu của từng frame và lưu trạng thái UI của operation; không theo dõi nhóm, cache lỗi hoặc tiền kiểm. Thiếu dấu vẫn mở reply. |
 
-Nested quote của tin nguồn không được giữ hiện tại. Không cần hiển thị chuỗi quote lồng nhau trong MVP; việc quote media hoặc bảo toàn metadata phức tạp phải được xác định riêng trước khi mở hỗ trợ loại tin đó.
+## 7. Thứ tự triển khai và đầu ra
 
-Ưu tiên contract nhỏ nhất có đủ dữ liệu: nếu node có cache/reference tin gốc với lifetime đã rõ, client gửi reference; nếu không, SSE cần thêm các trường metadata có kiểu cần thiết. Không bắt client gửi `qmsg*` nội bộ của một SDK chưa được xác nhận và không giữ toàn bộ raw payload chỉ để dự phòng.
+### P0 — Đồng bộ contract đã có và tạo fixtures
 
-Thiếu metadata action không được làm mất tin đang nhận: vẫn hiển thị message, giữ kỷ luật ack/cursor/dedupe; chỉ báo target không hỗ trợ action tương ứng.
+- [x] Đối chiếu kế hoạch với thân issue #1: version node, endpoint, 17 icon, quyền, quote, delivery fields và lỗi 119. Dấu hoàn thành này chỉ xác nhận cập nhật tài liệu từ issue.
+- [ ] Đọc ACT-GUIDE §3/§4 và delivery docs trong repo zrust; ghi revision/version nguồn, kiểu JSON/mapping metadata, success/error/deduped và chi tiết idem cần cho serializer/tests.
+- [ ] Tạo fixtures synthetic/khử định danh: direct/group, đủ/thiếu/sai ID/UID/quote fields, response success/deduped/403/400/119/timeout, `bus.provide` và `extra.interaction`.
+- [ ] Cập nhật [SPEC](../SPEC.md) khi triển khai contract phía app; không thêm capability handshake cho react/quote do app tự nghĩ ra.
 
-## 5. Đầu vào cần có trước khi nối mạng thật
+**Điều kiện ra:** viết request/parser test đúng contract mà không đoán kiểu/route. Node đã sẵn sàng theo issue; P0 là chuẩn bị tích hợp app, không chờ node release hoặc xin thêm quyền. Không commit token/cookie, UID thật hoặc nội dung chat thật vào fixtures.
 
-| Đầu vào cần xác nhận | Bằng chứng tối thiểu / đầu ra của bước contract |
-| --- | --- |
-| Backend đang phục vụ CPUI | Repo/path, revision hoặc version, adapter thực tế và người/phần code sở hữu contract. Chưa biết là blocker, không dùng repo liền kề thay thế. |
-| Reaction và quoted reply API | Method/path thực, schema request/response, required/optional fields, user/group routing, loại tin/reaction được hỗ trợ. Tài liệu này chưa đặt tên endpoint mới. |
-| Availability và quyền | Cách node báo hỗ trợ; account/platform/loại tin nào được dùng. Token hiện cần `data.read`, `data.events`, `zalo.act`, nhưng phải xác minh quyền cụ thể cho hai action. Không thêm cấu hình người dùng chỉ để lách việc thiếu capability. |
-| Dữ liệu tin nhận | Fixtures synthetic hoặc đã khử định danh cho direct/group/text; mô tả rõ `msgId`, `cliMsgId`, UID, `content`, `msgType`, `ts`, `ttl`, `propertyExt`, field vắng/sai kiểu. Không commit cookie/token, UID thật hoặc nội dung chat thật. |
-| Cách resolve nguồn | Node resolve hay client cung cấp metadata; scope account/thread, lifetime reference/cache, message bị thu hồi/sửa/hết TTL và behavior sau reconnect. |
-| Success/error | Node đã nhận, adapter đã gửi hay nền tảng đã xác nhận; mã unsupported/invalid target/permission/expired/rate limit và lỗi retry được. Không gọi trạng thái node-accepted là delivered. |
-| Idempotency và kết quả chưa rõ | Scope/lifetime key, cùng key khác body, duplicate, timeout sau POST, phân biệt từ chối chắc chắn với chưa biết đã gửi hay chưa. |
-| Môi trường nghiệm thu | Bộ fixtures và môi trường kiểm thử có quyền, account direct/group cùng toolchain Windows sẵn có; GUI/live checks cần được ghi bằng chứng riêng, không suy ra từ offscreen. |
+### P1 — Metadata, subscription và state dùng chung
 
-**Gate:** chưa có contract và target đủ tin cậy thì chưa bật action gửi thật. Có thể kiểm UI/state bằng fixture synthetic, nhưng không coi demo thành công là đã có backend hỗ trợ. Không dùng credential thật để tìm contract.
-
-## 6. Trở ngại kỹ thuật và cách xử lý
-
-| Mã | Trở ngại | Hướng xử lý và điều kiện vượt qua |
-| --- | --- | --- |
-| MA-01 | Chưa xác định node/contract thật | Chốt các đầu vào mục 5, có request/response fixtures và bằng chứng adapter; chưa xong thì dừng phần tích hợp thật. |
-| MA-02 | Mất `cliMsgId` và metadata quote trong parser | Bổ sung DTO/parser có kiểu hoặc reference resolve ở node; kiểm fixture đầy đủ/thiếu/sai kiểu mà không drop message. |
-| MA-03 | `Card.message` luôn đổi theo arrival | Chụp target từ entry được chọn và giữ bất biến trong operation; không lookup latest/row index khi worker chạy. |
-| MA-04 | Retry hiện có thể lấy latest Message với cùng idem nếu text không đổi | Đường quoted reply phải đóng băng destination + text + quote. Retry cùng operation giữ nguyên body/key; đổi ý định tạo operation mới. Regression đang mô tả latest nằm trong `src/cards/tests.rs`; cập nhật kỳ vọng cho quote, bảo toàn hành vi gửi thường hợp lệ. |
-| MA-05 | Completion chỉ xét count/draft, chưa biết quote selection | Bổ sung composer revision hoặc so mode/target snapshot; flush cả editor và lựa chọn trước resolve. Result cũ không xóa target mới dù text/count không đổi. |
-| MA-06 | Success của reply có thể xóa card hoặc giữ lại draft đã gửi khi có incoming | Reaction có lifecycle riêng, không gọi `send_succeeded`. Với quote giữ card, chỉ clear phần text/quote đúng snapshot đã gửi nếu người dùng chưa sửa; tránh để lần Gửi tiếp gửi trùng bản cũ bằng key mới. Gửi thường giữ chính sách hiện tại. |
-| MA-07 | Clear/dismiss/cap/reconnect trong lúc HTTP đang chạy | Completion mang operation và session identity; bỏ result stale, không phục hồi card/draft đã xóa. Hủy/bỏ UI không chứng minh request ngoài mạng chưa thực hiện. |
-| MA-08 | Palette/chip bị history scroll hoặc animated viewport cắt; nested click/Enter sai đích | Dùng layout/child controls sẵn có, đo chiều rộng/chiều cao thật; kiểm compact/expanded/transition/keyboard/IME. Không đổi CPUI chỉ để giải quyết bố cục nhỏ. |
-| MA-09 | Không có authoritative reaction updates; HTTP success/timeout dễ bị diễn giải sai | Chỉ hiện trạng thái được contract bảo đảm. Chưa có idempotency/error semantics thì không tự retry mù reaction/quote khi outcome không rõ; không dựng counter/toggle giả. |
-| MA-10 | Lịch sử RAM unbounded và Arc copy-on-write có sẵn | Chỉ giữ metadata/reference cần thiết, tránh clone raw payload mỗi frame. Dùng lại snapshot/Arc; không thêm persistence, history cap hoặc framework action ngoài phạm vi. Chưa có benchmark mới. |
-
-Không tự áp dụng số lần retry của gửi text hiện tại cho action mới trước khi xác minh semantics node. Nếu timeout sau POST có thể đã thực hiện, giữ đúng operation và báo kết quả chưa rõ theo contract; không mint key mới chỉ để thử lại.
-
-## 7. Thứ tự triển khai và sản phẩm mỗi bước
-
-### P0 — Chốt contract và fixtures
-
-- [ ] Xác định backend/revision/adapter và hoàn thành mục 5.
-- [ ] Chốt schema, availability/quyền, metadata/reference, semantics success/error/idem.
-- [ ] Có fixtures direct/group, thiếu ID, unsupported và timeout/duplicate.
-- [ ] Cập nhật chính tài liệu này và SPEC với contract đã xác minh; đánh dấu rõ endpoint nào là thật.
-
-**Điều kiện ra:** có thể viết adapter và test request chính xác mà không đoán field/route. Nếu chưa đạt, ghi blocker MA-01/MA-02 và chỉ tiến hành UI/state synthetic độc lập với phần bị chặn.
-
-### P1 — Target, metadata và state an toàn dùng chung
-
-- [ ] Bảo toàn metadata/reference trong engine, không đổi ack/cursor vì action thiếu dữ liệu.
-- [ ] Chọn đúng entry bằng identity ổn định và provenance; snapshot theo operation.
-- [ ] Tách trạng thái reaction khỏi composer; quote composer có mode/target và cơ chế phát hiện revision.
-- [ ] Giữ đúng body/key khi retry; xử lý stale completion, incoming, dismiss và reconnect.
-- [ ] Có unit tests ở parser/engine/cards trước khi bật tích hợp UI.
-
-Dùng lại model/message/worker/bus sẵn có. Chỉ thêm phần state cần cho hai action, không dựng hệ plugin hoặc abstraction tổng quát.
+- [ ] Giữ hai ID, owner UID và metadata quote hợp lệ trong model/parser; kiểm provenance và không đổi ack/cursor/dedupe vì action thiếu dữ liệu.
+- [ ] Thêm `provide=interaction`; parse control không có ID, granted/unknown và reset theo kết nối; fallback khi không được cấp.
+- [ ] Giữ advisory theo frame, quyết định reply theo §4, không tạo group-state/cache lỗi.
+- [ ] Có selection identity, operation snapshot, composer revision, stale completion guard và retry bất biến.
+- [ ] Unit tests parser/engine/cards cho các quy tắc này trước tích hợp UI gửi thật.
 
 ### P2 — Reaction từng tin
 
-- [ ] Thêm nút trên entry, highlight/snippet và palette cơ bản theo allowlist thật.
-- [ ] Worker gửi request theo contract, UI có pending/success/error đúng target; chống submit lặp khi đang gửi.
-- [ ] Thành công/lỗi không xóa card/history/draft/quote đang soạn; retry không đổi target.
-- [ ] Capability/metadata thiếu được giải thích tại action, không fallback sang tin khác.
+- [ ] Engine gửi `POST /v1/accounts/{id}/react`, đúng một destination, đủ ID, icon và idem; test request shape và response deduped.
+- [ ] Nút trên từng entry, palette đủ 17 icon, highlight/snippet và keyboard/focus đúng target.
+- [ ] Pending/success/error và retry riêng, chống submit lặp; không clear card/history/draft/quote hoặc đổi target sau incoming.
+- [ ] Thiếu metadata báo tại action; không tự hạn chế reaction chỉ vì advisory reply là false.
 
-### P3 — Reply/quote tin text
+### P3 — Reply/quote và xử lý lỗi gửi
 
-- [ ] Nút Trả lời chọn tin, mở rộng card và focus composer; quote chip bỏ/đổi được mà không mất text.
-- [ ] Gửi thường vẫn dùng được; không tự quote latest cho toast một tin hoặc nhiều tin.
-- [ ] Tạo native quoted request theo contract; không ghép preview thành nội dung thay cho quote.
-- [ ] Giữ target qua incoming/single → grouped/collapse; xử lý success theo mục 3 và MA-05/MA-06.
-- [ ] Tin thiếu metadata/loại không hỗ trợ không được gửi quote; giữ nháp và báo lý do.
+- [ ] Nút Trả lời chọn tin và focus editor, chip xem trước có nút huỷ; bỏ/đổi quote không mất text.
+- [ ] Mở rộng `send_reply` với `quote` đủ schema; gửi thường vẫn dùng được khi không chọn quote. Test đường dẫn/body/đích và deduped.
+- [ ] Thiếu hai ID chặn request quote với lỗi rõ; không bỏ quote hoặc tự chọn latest.
+- [ ] Không dựng ô reply khi tín hiệu false hợp lệ; thiếu dấu/không được granted thì mở như hiện nay. Giữ draft qua thay đổi layout/incoming.
+- [ ] Hiện nguyên văn lỗi preflight/Guard/119; 119 giữ draft/quote và Gửi lại, không tiền kiểm hoặc cache lỗi. Retry giữ operation/key, thử được sau khi gỡ chặn.
+- [ ] Kiểm completion sau đổi quote/text, incoming/single → grouped, collapse và reconnect; chỉ clear đúng composer đã gửi thành công.
 
 ### P4 — Kiểm chứng và đồng bộ tài liệu
 
-- [ ] Hoàn thành matrix mục 8, ghi số test/platform thực chạy và phần chưa verify.
-- [ ] Kiểm GUI Windows có quyền với direct/group/text; xác nhận quote/reaction hiện trên **đúng tin** trong ứng dụng chat gốc.
-- [ ] Đồng bộ README, SPEC, CHANGELOG, tài liệu này và toast-layout nếu thay đổi hành vi/layout.
-- [ ] Chỉ ghi tính năng đã hỗ trợ sau bằng chứng end-to-end; deploy/restart/commit/push là các thao tác riêng theo yêu cầu người dùng.
+- [ ] Hoàn thành matrix mục 8, ghi số tests/platform thực chạy và phần chưa verify; giữ regressions gửi thường.
+- [ ] GUI Windows thật: direct/group, chọn tin cũ, palette/chip, keyboard/IME/layout; xác nhận reaction/quote đúng tin trên chat gốc.
+- [ ] Live end-to-end trên node 0.22.4 trong môi trường thử được phép: grant/fallback, nhóm khoá/not_member, Guard, 119 rồi gỡ chặn/gửi lại; ghi riêng những ca chưa có điều kiện tái hiện.
+- [ ] Đồng bộ [README](../README.md), [SPEC](../SPEC.md), [CHANGELOG](../CHANGELOG.md), kế hoạch này và [toast layout](toast-layout.md) theo hành vi/evidence thực.
+- [ ] Không ghi app hoàn thành chỉ từ issue báo node đã release hoặc từ demo/offscreen. Deploy/restart/commit/push là thao tác riêng theo yêu cầu người dùng.
 
-## 8. Vùng code và kiểm thử phải chạm tới
+## 8. Vùng code và matrix nghiệm thu
 
 | Vùng | Công việc dự kiến |
 | --- | --- |
-| `src/engine/mod.rs` | DTO/provenance target, adapter/request/response và availability theo contract. |
-| `src/engine/sse.rs` | Đọc metadata/reference gốc; không thay display text bằng preview; thiếu action data không làm mất tin. |
-| `src/cards.rs` | Selection/operation snapshots, reaction status riêng, quote composer revision, retry và completion/clear lifecycle. |
-| `src/app.rs`, `src/app/toast.rs` | Per-entry controls, palette/quote chip, editor/selection flush, focus/keyboard, bounds/scroll/animation. Chỉ đổi file thực sự cần. |
-| `src/engine/tests.rs`, `src/cards/tests.rs`, `src/app/tests.rs` | Fixtures/request/provenance, state races và UI/offscreen/keyboard regressions. |
-| README/SPEC/CHANGELOG, `docs/toast-layout.md`, tài liệu này | Đồng bộ status/contract/hành vi và evidence thực sau triển khai. |
+| [Engine](../src/engine/mod.rs) | Metadata/provenance, request react và send-kèm-quote, error/response/deduped, đăng ký provide và vòng đời kết nối. |
+| [SSE](../src/engine/sse.rs) | Control `bus.provide`, envelope `extra.interaction`, metadata nguồn; giữ message/cursor/dedupe khi action data thiếu. |
+| [Cards](../src/cards.rs) | Selection/snapshot, trạng thái reaction riêng, quote revision, advisory UI, retry/completion/dismiss. |
+| [App](../src/app.rs), [toast](../src/app/toast.rs) | Controls từng entry, palette/chip, conditional reply, lỗi/Gửi lại, flush editor/selection, focus/input/bounds/scroll. |
+| [Engine tests](../src/engine/tests.rs), [cards tests](../src/cards/tests.rs), [app tests](../src/app/tests.rs) | Request/fixtures/control/cursor, state races, fallback/119, offscreen/keyboard regressions. |
 
-Không có lý do đổi `settings`, replay state trên đĩa, tray, monitor hay HTTP transport trong bước lập kế hoạch; chỉ mở phạm vi nếu contract thật chứng minh cần.
+Không mở rộng settings, replay state trên đĩa, tray, monitor hoặc thay HTTP transport chỉ để làm các action này. Giữ app nhẹ; state nhóm và quyết định preflight thuộc node.
 
 ### Matrix nghiệm thu tối thiểu
 
 | Ca | Kết quả phải đạt |
 | --- | --- |
-| Một tin: reaction và quote | Đúng account/hội thoại/tin; quote có thể bỏ để gửi thường. |
-| Nhiều tin: chọn tin đầu rồi nhận tin mới | Reaction/quote vẫn gắn tin đầu, lịch sử và draft được giữ. |
-| Tin trùng text, group đổi sender, IDs giống ở account/type khác | Không nhập nhằng target hoặc gộp sai route. |
-| Chuyển target/bỏ quote khi đang có draft | Text không mất; target mới tạo operation mới khi gửi. |
-| Retry sau incoming | Cùng body/key của operation cũ; không đổi sang latest. |
-| Đổi quote nhưng text/count giữ nguyên trong lúc gửi | Completion cũ không clear selection/draft mới. |
-| Grouped quote success và single → grouped trong flight | History còn; chỉ clear composer đã gửi nếu chưa bị sửa, không để text/quote đã gửi sẵn cho lần gửi lặp vô ý. |
-| Reaction trong khi có draft/quote | Không submit reply, không xóa hay thay draft/quote. |
-| Timeout outcome chưa rõ, duplicate, lỗi quyền/unsupported/target hết hiệu lực | Đúng error/idem policy, không retry mù hoặc fallback gửi thường. |
-| Thiếu/sai metadata, media không hỗ trợ | Message vẫn nhận/ack bình thường; action bị chặn với lý do phù hợp. |
-| Dismiss/Tắt hết/cap/disconnect/reconnect trong flight | Result cũ bị bỏ, card không sống lại, session mới không bị tác động. |
-| Tin nguồn có quote lồng | Target là tin được bấm, không nhảy về ancestor. |
-| Compact/expanded/scroll/idle fade/height animation/reduced motion | Nút/chip/palette không bị cắt; dữ liệu/nháp/focus không mất, không busy-loop. |
-| Bàn phím/IME/accessibility | Tab/focus/action name hợp lệ; Enter/Escape đúng control; xác nhận IME không vô tình gửi. |
-| Demo/offscreen | Synthetic, không chạm mạng; không dùng kết quả này làm bằng chứng node live. |
+| React direct/group với đủ 17 icon | Đúng route/account, đúng một destination, hai ID gốc, wire icon đúng; pending/success/error rõ tại entry. |
+| Send thường và send kèm quote | Đúng `/send`, text/idem/đích; quote đúng bảy trường theo guide; bỏ quote mới gửi thường. |
+| Response success và deduped của hai action | Xử lý đúng receipt; retry không gửi lại bằng key mới hoặc diễn giải thành counter/delivered. |
+| Thiếu `msg_id`/`cli_msg_id`, UID/metadata sai | Không gửi action sai; quote thiếu ID không ra request, message vẫn hiện/ack; draft/chip còn. |
+| Nhiều tin: chọn tin đầu rồi nhận tin mới | Target vẫn là tin đầu; giữ lịch sử, draft, focus và vị trí đọc. |
+| Trùng text, đổi sender, ID giống ở account/type khác | Không nhập nhằng hoặc gộp sai provenance. |
+| Bỏ/đổi quote trong lúc có draft hoặc in-flight | Text còn; operation mới khi đổi ý định; completion cũ không clear selection mới dù text/count giống. |
+| Retry sau incoming/timeout | Cùng body/key/target/icon/quote của operation; không lookup latest, không mint idem mới vì chưa rõ kết quả. |
+| Grouped quote success, single → grouped trong flight | Giữ history; clear đúng snapshot chưa sửa, không để gửi trùng vô ý bằng key mới. |
+| Reaction trong lúc soạn quote | Không submit reply, không thay/clear draft/quote hoặc dismiss card. |
+| URL SSE đang có filter/cursor | Thêm `provide=interaction` đúng query, giữ nguyên filter/resume. |
+| `bus.provide` có granted/unknown, không có SSE ID | Parse control, không toast/ack/đổi cursor; nhận message tiếp bình thường. |
+| Granted + false với từng reason/basis | Không dựng reply cho tin đó; basis không đổi quyết định, không cấm react theo suy luận. |
+| Không có extra, true hoặc interaction không granted | Reply hoạt động như hiện nay; không suy thiếu dữ kiện = bị cấm. |
+| Reconnect, thẻ gom có advisory khác nhau | Grant theo kết nối mới; không lấy advisory một tin thành state mọi tin/thread hoặc làm mất draft. |
+| 403 preflight group_locked/not_member, 403 SEND_BLOCKED | Hiện nguyên văn message, giữ draft; không cache/suy vai/theo dõi group events. |
+| 502 API_ERROR mã 119 lần đầu | Composer trước đó mở bình thường; giữ text/quote, hiện nguyên văn câu 119 và Gửi lại; không chờ SSE lỗi. |
+| Gỡ chặn rồi retry thao tác lỗi 119 | Cùng ý định/body/idem vẫn gửi được; không app-side precheck/cache chặn. |
+| Frame sau mang counterpart_blocked từ node | Tiêu thụ advisory theo grant; không tự sửa tin cũ hoặc xoá draft/lối retry thao tác lỗi. |
+| Dismiss/Tắt hết/cap/disconnect/reconnect in-flight | Result stale bị bỏ; card không sống lại, session mới không bị tác động. |
+| Tin nguồn có nested quote/loại nội dung khác text | Target là tin được bấm; theo loại/metadata guide hỗ trợ, không lấy preview hoặc bịa default để gửi. |
+| Compact/expanded/scroll/fade/animation/reduced motion | Nút/chip/palette không bị cắt, không mất dữ liệu/focus, không busy-loop. |
+| Keyboard/IME/accessibility | Tab/focus/name đúng; Enter/Escape đúng control, xác nhận IME không vô tình gửi. |
+| Demo/offscreen và live | Demo synthetic không chạm mạng; evidence GUI/node thật được ghi riêng. |
 
-### Lệnh cho giai đoạn triển khai — chưa chạy trong task viết kế hoạch
+### Lệnh dành cho giai đoạn triển khai — chưa chạy trong lần sửa kế hoạch
 
-PowerShell từ bất kỳ CWD nào. Chỉ chạy sau khi có source/tests tương ứng; các module dưới đây trực tiếp liên quan, không phải full suite. Số test hiện được ghi ở tài liệu cũ là lịch sử, không phải kết quả cho hai tính năng mới.
+PowerShell từ bất kỳ CWD nào. Chạy khi source/tests tương ứng đã có; xác nhận regressions mới được compile, không dùng số pass lịch sử làm nghiệm thu:
 
 ```powershell
-# Liệt kê trước để xác nhận các regression mới thực sự được compile.
 cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib engine::tests -- --list
 cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --lib cards::tests -- --list
 cargo test --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --locked --offline --target-dir D:/Code/zrust-notify-cpui/target/settings-final --bin zrust-notify-cpui app:: -- --list
@@ -243,27 +294,20 @@ cargo fmt --manifest-path D:/Code/zrust-notify-cpui/Cargo.toml --check
 git -C D:/Code/zrust-notify-cpui diff --check
 ```
 
-Windows MSVC cần unit/offscreen và GUI desktop thật; Windows GNU dùng cùng GUI source nhưng phải build/check khi toolchain có sẵn. Library engine/cards dùng chung nên cần kiểm các filter liên quan trên Linux/macOS khi có môi trường; GUI không tồn tại ở các target đó. Không tự cài toolchain, không coi kết quả MSVC là bằng chứng GNU/Linux/macOS, không chạy script build có deploy mặc định. Test fail, 0 tests, thiếu regression mới hoặc target/build lỗi là điều kiện dừng để điều tra; không xóa/hạ/skip test.
+Windows MSVC cần unit/offscreen và GUI desktop thật. Windows GNU dùng chung GUI source nhưng phải build/check riêng khi có toolchain; core engine/cards cần kiểm filter liên quan trên Linux/macOS khi có môi trường. Không tự cài toolchain hoặc suy kết quả nền tảng khác từ MSVC; không chạy script build có deploy mặc định. Tests fail/0 tests, thiếu regression hoặc lỗi target/build phải điều tra, không xóa/hạ/skip test.
 
-## 9. Đã nói sai hoặc dễ hiểu sai → thông tin đúng
+## 9. Điều chỉnh so với kế hoạch ban đầu và trạng thái tiếp tục
 
-- **Áp API Telegram cho repo này → sai.** Luồng hiện tại là Zalo qua zbus/1; không có Telegram SDK trong client.
-- **Toast chỉ giữ tin mới nhất → sai.** Latest nằm ở `Card.message`, toàn bộ arrivals nằm ở `Card.messages` trong đời thẻ.
-- **Reply hiện có là quote một tin → sai.** Payload hiện tại gửi text theo hội thoại, chưa có quote.
-- **Có `msgId` là đủ cho mọi adapter → chưa có bằng chứng.** API tham chiếu cần `cliMsgId`; quote còn cần metadata gốc hoặc node resolve tương đương.
-- **Lấy sender display/preview/timestamp UI dựng quote → sai.** UID có thể đã mất, object content bị rút gọn và `env.ts` chưa được chứng minh bằng timestamp tin gốc.
-- **Dùng `/v1/react` hoặc reply route repo bên cạnh là xong → sai.** Chưa xác lập được đó là backend zbus của CPUI.
-- **Cùng text thì có thể đổi quote mà giữ idem → sai khi payload quote thay đổi.** Key gắn với ý định/request bất biến; không chỉ text.
-- **HTTP success là giao thành công; timeout là chưa gửi → chưa có căn cứ.** Phải theo receipt/error/idempotency contract thật.
-- **Cần pin để chống auto-dismiss timer → sai với source hiện tại.** App có idle fade, không có auto-dismiss timer; tương tác action dùng cơ chế giữ rõ sẵn có.
+| Nhận định/đề xuất cũ | Kế hoạch sau đối chiếu issue |
+| --- | --- |
+| Chưa xác định backend/endpoint, chờ contract | zrust 0.22.4 đã live theo issue; route/quyền đã rõ, P0 đọc guide chi tiết và tạo fixtures. |
+| MVP sáu reaction nếu backend xác nhận | Bảng chọn đủ 17 tên icon chuẩn, `/react` với cả hai ID và idem bất biến. |
+| Quote theo SDK tham chiếu hoặc node resolve reference | `/send` có `quote = {msg_id, cli_msg_id, owner_uid, msg_type, ts, content, ttl}` theo ACT-GUIDE; bảo toàn metadata từ tin nguồn. |
+| Mặc định chỉ quote text là phạm vi cuối | Text là ca triển khai/kiểm đầu tiên; loại khác theo contract thật, phần chưa hỗ trợ ghi rõ thay vì tự thu hẹp issue. |
+| Chưa có kế hoạch provide/advisory | Khai báo provide, parse control không ID, fallback khi không granted; false hợp lệ mới ẩn reply. |
+| Theo dõi nhóm/học lỗi để khóa reply trong các comment issue cũ đã bị thay thế | Cấm tự duy trì state nhóm hoặc cache 119; chỉ tiêu thụ advisory của node. |
+| Kế hoạch cũ chưa có xử lý riêng lỗi 119 | 119 là lỗi đồng bộ của lượt gửi, giữ draft và cho retry; không chờ SSE/self-echo. |
 
-## 10. Chưa làm / chưa verify và điều kiện tiếp tục
+**Chưa làm trong lần điều chỉnh này:** chưa đọc trực tiếp các guide gốc trong repo zrust, chưa sửa source/UI, chưa gọi API action thật, chưa kiểm node độc lập, chưa chạy Rust tests/build/benchmark hoặc GUI/live. Chỉ sửa kế hoạch và kiểm diff/whitespace/liên kết cục bộ; không đọc credential, deploy/restart, commit/push hoặc thay package/dependency/schema.
 
-- Chưa triển khai source/UI/endpoint/capability cho hai action; mọi checklist P0–P4 còn mở.
-- Chưa xác định backend đang chạy, SDK/version của nó, reaction/quote contract hoặc việc zbus SSE phát đầy đủ metadata.
-- Chưa gọi API action thật, chưa dùng real-message fixtures/credential, chưa kiểm reaction/quote hiển thị trên chat gốc.
-- Chưa chạy tests/build/benchmark cho tính năng mới; không lấy các số pass lịch sử trong README/SPEC làm nghiệm thu.
-- Chưa kiểm GUI/IME/Unikey/DPI/multi-monitor, Windows GNU hoặc library Linux/macOS cho hai tính năng này.
-- Task 2026-12-07 chỉ ghi kế hoạch và liên kết tài liệu; không đổi package 0.1.0, dependency, runtime/schema, deploy/restart hoặc commit/push. Bỏ qua Rust tests/build vì chỉ thay Markdown; kiểm tài liệu bằng diff/whitespace và liên kết cục bộ.
-
-**Bước tiếp theo:** bắt đầu P0 với source/revision và contract thực của zbus node; không nối request đoán vào tài khoản thật. Sau P0, thực hiện P1 → P2 → P3 và các kiểm chứng tương ứng trong P4.
+**Bước tiếp theo:** thực hiện P0 bằng các tài liệu contract zrust đã được issue chỉ định và fixtures synthetic, rồi P1 → P2 → P3 → P4. Không còn chờ node release; tiêu chí hoàn thành phía app là request đúng tin, UI/state đúng, xử lý provide/119 đúng và có bằng chứng kiểm thử thực tế tương ứng.

@@ -23,7 +23,7 @@ CPUI ghim git rev `d16c826fe74e2052f20b3fea3c40a815176b21b3` vì app dùng API c
 
 ## Kế hoạch reaction và reply/quote — chưa triển khai
 
-[Kế hoạch phát triển từng tin](docs/message-actions-plan.md), ghi ngày 2026-12-07, là nguồn cho phạm vi MVP, hành vi toast một/nhiều tin, metadata/reference đầu vào, contract backend còn thiếu, các gate P0–P4 và regression matrix. Đây là kế hoạch tương lai, không bổ sung endpoint/schema hoặc thay đổi hành vi đang đặc tả bên dưới. Reply hiện có gửi text theo hội thoại; reaction và quoted reply chưa được hỗ trợ. Trước tích hợp phải xác minh node thực tế, giữ target/payload bất biến qua incoming/retry và bảo vệ quote selection/draft khi xử lý completion.
+[Kế hoạch phát triển từng tin](docs/message-actions-plan.md), điều chỉnh ngày 2026-12-08 theo issue #1, là nguồn cho phạm vi đủ 17 reaction, quote qua `/send`, subscription `provide=interaction`, control `bus.provide`, advisory từng tin, lỗi đồng bộ 119 và các gate P0–P4/matrix nghiệm thu. Theo issue, node zrust 0.22.4 đã sẵn sàng; P0 còn đọc guide contract gốc để chốt kiểu dữ liệu/response và chuẩn bị fixtures. Đây là kế hoạch tương lai, không bổ sung endpoint/schema vào app hoặc thay đổi hành vi đang đặc tả bên dưới. Reply hiện có gửi text theo hội thoại; reaction, quoted reply và xử lý interaction mới chưa được hỗ trợ. Khi tích hợp phải giữ target/body/idem bất biến qua incoming/retry, bảo vệ quote selection/draft khi completion và không tự duy trì state nhóm hoặc cache lỗi 119 phía app.
 
 ## Công cụ đo tài nguyên ngoài app
 

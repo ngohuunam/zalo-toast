@@ -80,7 +80,7 @@ Thay `15632` bằng PID hiện tại. Mặc định nhận cả tên Cargo `zrus
 
 ## Kế hoạch phát triển chưa triển khai
 
-[Reaction và reply/quote từng tin](docs/message-actions-plan.md) ghi kế hoạch cho toast một tin và toast gom nhiều tin, dữ liệu đầu vào còn thiếu, contract zbus cần xác minh, các trở ngại về target/retry/completion và matrix nghiệm thu. Hiện app chỉ gửi text vào hội thoại; chưa có reaction hoặc quoted reply. Kế hoạch bắt đầu bằng xác minh backend/metadata, không coi API ở repo tham chiếu là contract node đang chạy.
+[Reaction, reply/quote và tương tác thích nghi từng tin](docs/message-actions-plan.md), điều chỉnh ngày 2026-12-08 theo issue #1, ghi kế hoạch đủ 17 reaction, quote qua `/send`, đăng ký `interaction` và xử lý lỗi 119 giữ nháp/cho gửi lại. Theo issue, node zrust 0.22.4 đã sẵn sàng; P0 còn đọc guide contract gốc và chuẩn bị fixtures, không chờ xác định endpoint. Hiện app chỉ gửi text vào hội thoại; các tính năng trên chưa triển khai hoặc kiểm live phía app. Kế hoạch quy định giữ đúng target/body/idem qua incoming/retry/completion và không tự duy trì state nhóm hoặc cache chặn phía app.
 
 ## Build và kiểm tra
 
