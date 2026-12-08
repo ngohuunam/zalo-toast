@@ -42,6 +42,8 @@ pub enum AppMsg {
     /// The popup card set changed.
     PopupChanged,
     Update(UpdateEvent),
+    /// Update-only status, including attempts made while an operation is busy.
+    UpdateStatus(String),
     UpdateReady(update::Release),
 }
 
@@ -87,7 +89,7 @@ fn dark_theme() -> Theme {
 
 fn main_options() -> Options {
     Options::new(crate::APP_TITLE)
-        .size(720.0, 760.0)
+        .size(720.0, 680.0)
         .min_size(430.0, 500.0)
         .appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme())
@@ -158,7 +160,7 @@ fn start_update_check(bus: Arc<Bus>) {
         )
         .is_err()
     {
-        bus.push(AppMsg::StatusLine("Đang kiểm tra cập nhật…".to_string()));
+        bus.push(AppMsg::UpdateStatus("Đang kiểm tra cập nhật…".to_string()));
         return;
     }
     std::thread::spawn(move || {
@@ -184,7 +186,7 @@ fn start_update_install(bus: Arc<Bus>, release: update::Release) {
         )
         .is_err()
     {
-        bus.push(AppMsg::StatusLine("Đang xử lý cập nhật…".to_string()));
+        bus.push(AppMsg::UpdateStatus("Đang xử lý cập nhật…".to_string()));
         return;
     }
     std::thread::spawn(move || {
@@ -260,6 +262,7 @@ pub struct NotifyApp {
     env_path: Option<PathBuf>,
     settings_status: String,
     status: String,
+    update_status: String,
     pending_update: Option<update::Release>,
     editors: HashMap<u64, String>,
     popup_open: bool,
@@ -528,33 +531,37 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::PopupChanged => {}
+                AppMsg::UpdateStatus(status) => {
+                    self.update_status = status;
+                }
                 AppMsg::UpdateReady(release) => {
                     self.pending_update = Some(release);
                 }
                 AppMsg::Update(event) => match event {
                     UpdateEvent::Checking => {
-                        self.status = "Đang kiểm tra cập nhật…".to_string();
+                        self.update_status = "Đang kiểm tra cập nhật…".to_string();
                     }
                     UpdateEvent::Available(tag) => {
-                        self.status = format!("Có bản cập nhật {tag}; bấm Cập nhật để cài.");
+                        self.update_status = format!("Có bản cập nhật {tag}; bấm Cập nhật để cài.");
                     }
                     UpdateEvent::Downloading => {
-                        self.status = "Đang tải bản cập nhật…".to_string();
+                        self.update_status = "Đang tải bản cập nhật…".to_string();
                     }
                     UpdateEvent::Installing => {
-                        self.status = "Đang cài cập nhật và chuẩn bị khởi động lại…".to_string();
+                        self.update_status =
+                            "Đang cài cập nhật và chuẩn bị khởi động lại…".to_string();
                     }
                     UpdateEvent::RestartRequired => {
                         self.pending_update = None;
-                        self.status = "Đã cài cập nhật; đang khởi động lại…".to_string();
+                        self.update_status = "Đã cài cập nhật; đang khởi động lại…".to_string();
                         self.want_quit = true;
                     }
                     UpdateEvent::NoUpdate => {
                         self.pending_update = None;
-                        self.status = "Đã kiểm tra: app đang ở bản mới nhất.".to_string();
+                        self.update_status = "Đã kiểm tra: app đang ở bản mới nhất.".to_string();
                     }
                     UpdateEvent::Error(error) => {
-                        self.status = format!("Cập nhật lỗi: {error}");
+                        self.update_status = format!("Cập nhật lỗi: {error}");
                     }
                 },
             }
@@ -643,6 +650,7 @@ impl NotifyApp {
             .map(|monitor| format!("Màn hình thông báo: {}", monitor.device))
             .unwrap_or_else(|| "Màn hình thông báo: mặc định hệ thống".to_string());
         let status = self.status.clone();
+        let update_status = self.update_status.clone();
         let settings_status = self.settings_status.clone();
         let env_label = self
             .env_path
@@ -654,77 +662,86 @@ impl NotifyApp {
                 ui.heading(crate::APP_TITLE);
                 ui.text("Chat qua popup riêng tự vẽ (CPUI) · Rust native")
                     .muted();
-                ui.separator();
-                ui.text("Địa chỉ node").muted();
-                ui.text_input(&mut self.node_url).max_length(4096);
-                ui.text("Bearer token (ẩn; chỉ lưu khi bấm Lưu .env)")
-                    .muted();
-                ui.text_input(&mut self.token).password().max_length(4096);
-                ui.text("Account ID — để trống: theo quyền token").muted();
-                ui.text_input(&mut self.account).max_length(512);
-                ui.text("Conversation ID — để trống: theo quyền token")
-                    .muted();
-                ui.text_input(&mut self.thread).max_length(512);
-                ui.checkbox(
-                    &mut self.trust_http,
-                    "Cho phép HTTP riêng (LAN / Tailnet, chỉ trên mạng tin cậy)",
-                );
-                ui.row().gap(8.0).children(|ui| {
-                    if ui.button("Lưu .env").clicked() {
-                        save = true;
+                ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
+                    ui.heading("Kết nối");
+                    ui.text("Địa chỉ node").muted();
+                    ui.text_input(&mut self.node_url).max_length(4096);
+                    ui.text("Bearer token (ẩn; chỉ lưu khi bấm Lưu .env)")
+                        .muted();
+                    ui.text_input(&mut self.token).password().max_length(4096);
+                    ui.text("Account ID — để trống: theo quyền token").muted();
+                    ui.text_input(&mut self.account).max_length(512);
+                    ui.text("Conversation ID — để trống: theo quyền token")
+                        .muted();
+                    ui.text_input(&mut self.thread).max_length(512);
+                    ui.checkbox(
+                        &mut self.trust_http,
+                        "Cho phép HTTP riêng (LAN / Tailnet, chỉ trên mạng tin cậy)",
+                    );
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui.button("Lưu .env").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Nạp .env").clicked() {
+                            load = true;
+                        }
+                    });
+                    ui.text("Nạp: chọn file .env. Lưu/khởi động: .env cạnh executable.")
+                        .muted();
+                    ui.text("Khởi động sẽ tự kết nối ẩn nếu .env có địa chỉ node và token.")
+                        .muted();
+                    ui.text("Token lưu dạng văn bản thuần.").muted();
+                    ui.text(env_label).muted();
+                    if !settings_status.is_empty() {
+                        ui.text(settings_status).muted();
                     }
-                    if ui.button("Nạp .env").clicked() {
-                        load = true;
-                    }
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui.button("Kết nối").primary().clicked() {
+                            connect = true;
+                        }
+                        if ui.button("Ngắt kết nối").clicked() {
+                            disconnect = true;
+                        }
+                    });
+                    ui.text(status);
                 });
-                ui.text("Nạp: chọn file .env. Lưu/khởi động: .env cạnh executable.")
-                    .muted();
-                ui.text("Khởi động sẽ tự kết nối ẩn nếu .env có địa chỉ node và token.")
-                    .muted();
-                ui.text("Token lưu dạng văn bản thuần.").muted();
-                ui.text(env_label).muted();
-                if !settings_status.is_empty() {
-                    ui.text(settings_status).muted();
-                }
-                ui.row().gap(8.0).children(|ui| {
-                    if ui.button("Kết nối").primary().clicked() {
-                        connect = true;
-                    }
-                    if ui.button("Ngắt kết nối").clicked() {
-                        disconnect = true;
-                    }
+                ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
+                    ui.heading("Cập nhật");
+                    ui.text(update_status);
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui.button("Kiểm tra cập nhật").clicked() {
+                            check_update = true;
+                        }
+                        if ui
+                            .button("Cập nhật")
+                            .disabled(self.pending_update.is_none())
+                            .clicked()
+                        {
+                            install_update = true;
+                        }
+                    });
                 });
-                ui.text(status);
-                ui.row().gap(8.0).children(|ui| {
-                    if ui.button("Kiểm tra cập nhật").clicked() {
-                        check_update = true;
-                    }
+                ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
+                    ui.heading("Hiển thị");
+                    ui.text(monitor_label).muted();
                     if ui
-                        .button("Cập nhật")
-                        .disabled(self.pending_update.is_none())
+                        .button("Chuyển màn hình thông báo")
+                        .disabled(monitors.len() < 2)
                         .clicked()
                     {
-                        install_update = true;
+                        next_monitor = true;
                     }
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui.button("Thử thông báo").clicked() {
+                            demo = true;
+                        }
+                        if ui.button("Ẩn vào khay").clicked() {
+                            hide = true;
+                        }
+                    });
+                    ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
+                        .muted();
                 });
-                ui.text(monitor_label).muted();
-                if ui
-                    .button("Chuyển màn hình thông báo")
-                    .disabled(monitors.len() < 2)
-                    .clicked()
-                {
-                    next_monitor = true;
-                }
-                ui.row().gap(8.0).children(|ui| {
-                    if ui.button("Thử thông báo").clicked() {
-                        demo = true;
-                    }
-                    if ui.button("Ẩn vào khay").clicked() {
-                        hide = true;
-                    }
-                });
-                ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
-                    .muted();
             });
         });
         if save {
@@ -1289,6 +1306,26 @@ mod tests;
 // ---------------------------------------------------------------------------
 // Entry point.
 
+// Keep updater cleanup failures independent of connection/tray status.
+fn startup_statuses(
+    cleanup_error: Option<&str>,
+    tray_error: Option<&str>,
+    tray_hint: impl FnOnce() -> String,
+) -> (String, String) {
+    let status = match tray_error {
+        Some(e) => format!(
+            "App vẫn chạy nhưng không có biểu tượng khay ({}). {}",
+            e,
+            tray_hint()
+        ),
+        None => "Chưa kết nối. Token cần data.read + data.events + zalo.act.".to_string(),
+    };
+    let update_status = cleanup_error
+        .map(|e| format!("Không thể dọn bản cập nhật cũ: {e}"))
+        .unwrap_or_else(|| "Chưa kiểm tra cập nhật".to_string());
+    (status, update_status)
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
@@ -1337,18 +1374,8 @@ pub fn run() {
         Err(e) => (false, Some(e.clone())),
     };
 
-    let mut status = cleanup_error
-        .map(|e| format!("Không thể dọn bản cập nhật cũ: {e}"))
-        .unwrap_or_else(|| {
-            "Chưa kết nối. Token cần data.read + data.events + zalo.act.".to_string()
-        });
-    if let Some(e) = &tray_error {
-        status = format!(
-            "App vẫn chạy nhưng không có biểu tượng khay ({}). {}",
-            e,
-            tray_hint()
-        );
-    }
+    let (status, update_status) =
+        startup_statuses(cleanup_error.as_deref(), tray_error.as_deref(), tray_hint);
 
     let env_path = std::env::current_exe()
         .ok()
@@ -1371,6 +1398,7 @@ pub fn run() {
         env_path,
         settings_status: String::new(),
         status,
+        update_status,
         pending_update: None,
         editors: HashMap::new(),
         popup_open: false,

@@ -230,6 +230,7 @@ fn popup() -> Popup {
         env_path: None,
         settings_status: String::new(),
         status: String::new(),
+        update_status: "Chưa kiểm tra cập nhật".to_string(),
         pending_update: None,
         editors: HashMap::new(),
         popup_open: true,
@@ -243,6 +244,182 @@ fn popup() -> Popup {
         demo_on_start: false,
         tray_mode: false,
     })
+}
+
+// Keep these tests under a shared filter: the whole app module exceeds the
+// targeted-run budget. started=true in popup() avoids startup network checks.
+#[test]
+fn status_separation_startup_defaults() {
+    let (status, update_status) = startup_statuses(None, None, || {
+        panic!("tray hint must not be queried without a tray error")
+    });
+    assert_eq!(
+        status,
+        "Chưa kết nối. Token cần data.read + data.events + zalo.act."
+    );
+    assert_eq!(update_status, "Chưa kiểm tra cập nhật");
+}
+
+#[test]
+fn status_separation_startup_cleanup_error_only_updates_update_status() {
+    let (status, update_status) = startup_statuses(Some("cleanup fixture"), None, || {
+        panic!("tray hint must not be queried without a tray error")
+    });
+    assert_eq!(
+        status,
+        "Chưa kết nối. Token cần data.read + data.events + zalo.act."
+    );
+    assert_eq!(
+        update_status,
+        "Không thể dọn bản cập nhật cũ: cleanup fixture"
+    );
+}
+
+#[test]
+fn status_separation_startup_tray_error_preserves_update_default() {
+    let (status, update_status) = startup_statuses(None, Some("tray fixture"), || {
+        "tray hint fixture".to_string()
+    });
+    assert_eq!(
+        status,
+        "App vẫn chạy nhưng không có biểu tượng khay (tray fixture). tray hint fixture"
+    );
+    assert_eq!(update_status, "Chưa kiểm tra cập nhật");
+}
+
+#[test]
+fn status_separation_startup_cleanup_and_tray_errors_remain_independent() {
+    let (status, update_status) =
+        startup_statuses(Some("cleanup fixture"), Some("tray fixture"), || {
+            "tray hint fixture".to_string()
+        });
+    assert_eq!(
+        status,
+        "App vẫn chạy nhưng không có biểu tượng khay (tray fixture). tray hint fixture"
+    );
+    assert_eq!(
+        update_status,
+        "Không thể dọn bản cập nhật cũ: cleanup fixture"
+    );
+}
+
+#[test]
+fn status_separation_update_events_preserve_connection_status() {
+    let release = update::Release {
+        tag_name: "v99.0.0".to_string(),
+        assets: Vec::new(),
+    };
+    for (event, expected, clears_pending, quits) in [
+        (
+            UpdateEvent::Checking,
+            "Đang kiểm tra cập nhật…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Available("v99.0.0".to_string()),
+            "Có bản cập nhật v99.0.0; bấm Cập nhật để cài.",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Downloading,
+            "Đang tải bản cập nhật…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Installing,
+            "Đang cài cập nhật và chuẩn bị khởi động lại…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::RestartRequired,
+            "Đã cài cập nhật; đang khởi động lại…",
+            true,
+            true,
+        ),
+        (
+            UpdateEvent::NoUpdate,
+            "Đã kiểm tra: app đang ở bản mới nhất.",
+            true,
+            false,
+        ),
+        (
+            UpdateEvent::Error("fixture error".to_string()),
+            "Cập nhật lỗi: fixture error",
+            false,
+            false,
+        ),
+    ] {
+        let mut app = popup().0;
+        app.status = "Đã kết nối — đang nhận tin nhắn…".to_string();
+        assert_eq!(app.update_status, "Chưa kiểm tra cập nhật");
+        app.pending_update = Some(release.clone());
+        app.bus.push(AppMsg::Update(event));
+        cpui::doctest::update(|control| app.update(control));
+        assert_eq!(app.status, "Đã kết nối — đang nhận tin nhắn…");
+        assert_eq!(app.update_status, expected);
+        assert_eq!(app.pending_update.is_none(), clears_pending);
+        assert_eq!(app.want_quit, quits);
+    }
+
+    let mut app = popup().0;
+    app.status = "Kết nối dừng: fixture".to_string();
+    app.update_status = "Có bản cập nhật v99.0.0; bấm Cập nhật để cài.".to_string();
+    app.bus.push(AppMsg::UpdateReady(release.clone()));
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.status, "Kết nối dừng: fixture");
+    assert_eq!(
+        app.update_status,
+        "Có bản cập nhật v99.0.0; bấm Cập nhật để cài."
+    );
+    assert_eq!(app.pending_update, Some(release));
+    assert!(!app.want_quit, "discovering a release must not install it");
+}
+
+#[test]
+fn status_separation_connection_events_preserve_update_status() {
+    let mut app = popup().0;
+    app.epoch = 7;
+    app.update_status = "Đang tải bản cập nhật…".to_string();
+    for (msg, expected) in [
+        (AppMsg::Status(7, "Đã kết nối".to_string()), "Đã kết nối"),
+        (
+            AppMsg::Status(6, "obsolete connection".to_string()),
+            "Đã kết nối",
+        ),
+        (
+            AppMsg::StatusLine("Thông báo kết nối".to_string()),
+            "Thông báo kết nối",
+        ),
+        (
+            AppMsg::RunEnded(6, Some(failure("STALE", "obsolete"))),
+            "Thông báo kết nối",
+        ),
+    ] {
+        app.bus.push(msg);
+        cpui::doctest::update(|control| app.update(control));
+        assert_eq!(app.status, expected);
+        assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+    }
+    app.bus.push(AppMsg::RunEnded(
+        7,
+        Some(failure("NO_CONN", "fixture disconnect")),
+    ));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.status.starts_with("Kết nối dừng: "));
+    assert!(app.status.contains("fixture disconnect"));
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+
+    app.disconnect(true);
+    assert_eq!(app.status, "Đã ngắt kết nối. Bấm Kết nối để kết nối lại.");
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+    // Empty-token validation exercises connect() without starting a session.
+    app.connect();
+    assert_eq!(app.status, "Nhập Bearer token để kết nối.");
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
 }
 
 fn static_context() -> Context {
