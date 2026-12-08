@@ -230,6 +230,7 @@ fn popup() -> Popup {
         env_path: None,
         settings_status: String::new(),
         status: String::new(),
+        pending_update: None,
         editors: HashMap::new(),
         popup_open: true,
         popup_ready: false,

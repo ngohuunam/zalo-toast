@@ -211,33 +211,41 @@ pub enum UpdateEvent {
     Error(String),
 }
 
-/// Run one check. The callback is deliberately the only UI seam: the core
-/// remains independent of CPUI and is safe to run on a worker thread.
-pub fn check_and_install<F>(manual: bool, emit: F) -> Result<(), UpdateError>
+/// Check for a newer release without downloading or installing anything.
+pub fn check_latest<F>(emit: F) -> Result<Option<Release>, UpdateError>
 where
     F: Fn(UpdateEvent),
 {
-    if manual {
-        emit(UpdateEvent::Checking);
-    }
-    let release = match latest_newer_release() {
+    check_with(latest_newer_release, emit)
+}
+
+fn check_with<L, F>(lookup: L, mut emit: F) -> Result<Option<Release>, UpdateError>
+where
+    L: FnOnce() -> Result<Option<Release>, UpdateError>,
+    F: FnMut(UpdateEvent),
+{
+    emit(UpdateEvent::Checking);
+    let release = match lookup() {
         Ok(release) => release,
         Err(error) => {
-            if manual {
-                emit(UpdateEvent::Error(error.to_string()));
-            }
+            emit(UpdateEvent::Error(error.to_string()));
             return Err(error);
         }
     };
-    let Some(release) = release else {
-        if manual {
-            emit(UpdateEvent::NoUpdate);
-        }
-        return Ok(());
-    };
-    emit(UpdateEvent::Available(release.tag_name.clone()));
+    match &release {
+        Some(release) => emit(UpdateEvent::Available(release.tag_name.clone())),
+        None => emit(UpdateEvent::NoUpdate),
+    }
+    Ok(release)
+}
+
+/// Download, verify, install, and restart one release after explicit user action.
+pub fn install_update<F>(release: &Release, emit: F) -> Result<InstallResult, UpdateError>
+where
+    F: Fn(UpdateEvent),
+{
     emit(UpdateEvent::Downloading);
-    let exe = match download_verified(&release) {
+    let exe = match download_verified(release) {
         Ok(exe) => exe,
         Err(error) => {
             emit(UpdateEvent::Error(error.to_string()));
@@ -246,13 +254,15 @@ where
     };
     emit(UpdateEvent::Installing);
     match install_verified(&exe) {
-        Ok(InstallResult::Restarted) => emit(UpdateEvent::RestartRequired),
+        Ok(result) => {
+            emit(UpdateEvent::RestartRequired);
+            Ok(result)
+        }
         Err(error) => {
             emit(UpdateEvent::Error(error.to_string()));
-            return Err(error);
+            Err(error)
         }
     }
-    Ok(())
 }
 
 fn github_get_asset(asset: &ReleaseAsset, limit: usize) -> Result<Vec<u8>, UpdateError> {
@@ -335,18 +345,34 @@ fn replace_and_restart(exe: &Path, temp: &Path, old: &Path) -> Result<(), Update
     }
     fs::rename(exe, old).map_err(|error| UpdateError::Io(error.to_string()))?;
     if let Err(error) = fs::rename(temp, exe) {
-        let _ = fs::rename(old, exe);
-        return Err(UpdateError::Io(error.to_string()));
+        return Err(rollback_after_failed_handoff(error.to_string(), exe, old));
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mut command = Command::new(exe);
     command.args(args).arg("--update-restart");
     if let Err(error) = command.spawn() {
-        let _ = fs::remove_file(exe);
-        let _ = fs::rename(old, exe);
-        return Err(UpdateError::Io(error.to_string()));
+        return Err(rollback_after_failed_handoff(error.to_string(), exe, old));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn rollback_after_failed_handoff(original: String, exe: &Path, old: &Path) -> UpdateError {
+    let rollback = (|| {
+        match fs::remove_file(exe) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        fs::rename(old, exe).map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    })();
+    match rollback {
+        Ok(()) => UpdateError::Io(original),
+        Err(rollback) => {
+            UpdateError::Io(format!("{original}; khôi phục bản cũ thất bại: {rollback}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -402,6 +428,20 @@ mod tests {
         assert!(verify_checksum(bytes, &format!("{sidecar}extra")).is_err());
         assert!(verify_checksum(bytes, &format!("{hash}  other.exe")).is_err());
         assert!(verify_checksum(b"changed", &sidecar).is_err());
+    }
+
+    #[test]
+    fn install_is_explicit_and_does_not_run_from_check_events() {
+        let release = release("v9.9.9");
+        let mut events = Vec::new();
+        let checked = check_with(|| Ok(Some(release.clone())), |event| events.push(event));
+        assert_eq!(checked.unwrap(), Some(release));
+        assert!(matches!(events[0], UpdateEvent::Checking));
+        assert!(matches!(events[1], UpdateEvent::Available(ref tag) if tag == "v9.9.9"));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            UpdateEvent::Downloading | UpdateEvent::Installing | UpdateEvent::RestartRequired
+        )));
     }
 
     #[test]

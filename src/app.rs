@@ -14,8 +14,8 @@ use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, W
 
 use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus, REACTION_ICONS};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
-use zrust_notify_cpui::update::{self, UpdateEvent};
 use zrust_notify_cpui::settings::{self, Settings};
+use zrust_notify_cpui::update::{self, UpdateEvent};
 
 use crate::tray;
 use crate::winutil;
@@ -27,6 +27,7 @@ pub enum AppMsg {
     TrayOpen,
     TrayDemo,
     TrayCheckUpdate,
+    InstallUpdate,
     TrayNextMonitor,
     TrayQuit,
     /// A message arrived; the engine thread blocks on the ack so the
@@ -41,6 +42,7 @@ pub enum AppMsg {
     /// The popup card set changed.
     PopupChanged,
     Update(UpdateEvent),
+    UpdateReady(update::Release),
 }
 
 pub struct Bus {
@@ -145,7 +147,7 @@ fn update_running() -> Arc<std::sync::atomic::AtomicBool> {
         .clone()
 }
 
-fn start_update_check(bus: Arc<Bus>, manual: bool) {
+fn start_update_check(bus: Arc<Bus>) {
     let running = update_running();
     if running
         .compare_exchange(
@@ -156,24 +158,41 @@ fn start_update_check(bus: Arc<Bus>, manual: bool) {
         )
         .is_err()
     {
-        if manual {
-            bus.push(AppMsg::StatusLine("Đang kiểm tra cập nhật…".to_string()));
-        }
+        bus.push(AppMsg::StatusLine("Đang kiểm tra cập nhật…".to_string()));
         return;
     }
     std::thread::spawn(move || {
         let emit_bus = bus.clone();
-        let _ = update::check_and_install(manual, move |event| {
+        let result = update::check_latest(move |event| {
             emit_bus.push(AppMsg::Update(event));
         });
+        if let Ok(Some(release)) = result {
+            bus.push(AppMsg::UpdateReady(release));
+        }
         running.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
-fn start_periodic_updates(bus: Arc<Bus>) {
-    std::thread::spawn(move || loop {
-        start_update_check(bus.clone(), false);
-        std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+fn start_update_install(bus: Arc<Bus>, release: update::Release) {
+    let running = update_running();
+    if running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        bus.push(AppMsg::StatusLine("Đang xử lý cập nhật…".to_string()));
+        return;
+    }
+    std::thread::spawn(move || {
+        let emit_bus = bus.clone();
+        let _ = update::install_update(&release, move |event| {
+            emit_bus.push(AppMsg::Update(event));
+        });
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -241,6 +260,7 @@ pub struct NotifyApp {
     env_path: Option<PathBuf>,
     settings_status: String,
     status: String,
+    pending_update: Option<update::Release>,
     editors: HashMap<u64, String>,
     popup_open: bool,
     popup_ready: bool,
@@ -470,7 +490,7 @@ impl App for NotifyApp {
             app.open_window(Window::MAIN, main_options());
         }
         if first_update {
-            start_periodic_updates(self.bus.clone());
+            start_update_check(self.bus.clone());
         }
         for msg in self.bus.drain() {
             match msg {
@@ -480,7 +500,12 @@ impl App for NotifyApp {
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayCheckUpdate => {
                     app.open_window(Window::MAIN, main_options());
-                    start_update_check(self.bus.clone(), true);
+                    start_update_check(self.bus.clone());
+                }
+                AppMsg::InstallUpdate => {
+                    if let Some(release) = self.pending_update.clone() {
+                        start_update_install(self.bus.clone(), release);
+                    }
                 }
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
@@ -503,12 +528,15 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::PopupChanged => {}
+                AppMsg::UpdateReady(release) => {
+                    self.pending_update = Some(release);
+                }
                 AppMsg::Update(event) => match event {
                     UpdateEvent::Checking => {
                         self.status = "Đang kiểm tra cập nhật…".to_string();
                     }
                     UpdateEvent::Available(tag) => {
-                        self.status = format!("Có bản cập nhật {tag}; đang tải…");
+                        self.status = format!("Có bản cập nhật {tag}; bấm Cập nhật để cài.");
                     }
                     UpdateEvent::Downloading => {
                         self.status = "Đang tải bản cập nhật…".to_string();
@@ -517,10 +545,12 @@ impl App for NotifyApp {
                         self.status = "Đang cài cập nhật và chuẩn bị khởi động lại…".to_string();
                     }
                     UpdateEvent::RestartRequired => {
+                        self.pending_update = None;
                         self.status = "Đã cài cập nhật; đang khởi động lại…".to_string();
                         self.want_quit = true;
                     }
                     UpdateEvent::NoUpdate => {
+                        self.pending_update = None;
                         self.status = "Đã kiểm tra: app đang ở bản mới nhất.".to_string();
                     }
                     UpdateEvent::Error(error) => {
@@ -606,6 +636,8 @@ impl NotifyApp {
         let mut save = false;
         let mut load = false;
         let mut next_monitor = false;
+        let mut check_update = false;
+        let mut install_update = false;
         let monitors = winutil::monitors();
         let monitor_label = winutil::selected_monitor(&monitors, &self.monitor)
             .map(|monitor| format!("Màn hình thông báo: {}", monitor.device))
@@ -663,6 +695,18 @@ impl NotifyApp {
                     }
                 });
                 ui.text(status);
+                ui.row().gap(8.0).children(|ui| {
+                    if ui.button("Kiểm tra cập nhật").clicked() {
+                        check_update = true;
+                    }
+                    if ui
+                        .button("Cập nhật")
+                        .disabled(self.pending_update.is_none())
+                        .clicked()
+                    {
+                        install_update = true;
+                    }
+                });
                 ui.text(monitor_label).muted();
                 if ui
                     .button("Chuyển màn hình thông báo")
@@ -693,6 +737,12 @@ impl NotifyApp {
                 dialog = dialog.directory(dir);
             }
             ui.show_file_dialog("load-env", dialog);
+        }
+        if check_update {
+            start_update_check(self.bus.clone());
+        }
+        if install_update {
+            self.bus.push(AppMsg::InstallUpdate);
         }
         if next_monitor {
             self.next_monitor();
@@ -1199,9 +1249,11 @@ impl NotifyApp {
             // ACT completion clears only the unchanged attempted revision;
             // newer edits (including edit-away-then-back) remain in the manager.
             // This also covers demo sends, which complete synchronously above.
-            if mgr.snapshot().iter().any(|c| {
-                c.id == card.id && c.status == CardStatus::Succeeded && c.draft.is_empty()
-            }) {
+            if mgr
+                .snapshot()
+                .iter()
+                .any(|c| c.id == card.id && c.status == CardStatus::Succeeded && c.draft.is_empty())
+            {
                 if let Some(editor) = self.editors.get_mut(&card.id) {
                     editor.clear();
                 }
@@ -1319,6 +1371,7 @@ pub fn run() {
         env_path,
         settings_status: String::new(),
         status,
+        pending_update: None,
         editors: HashMap::new(),
         popup_open: false,
         popup_ready: false,
