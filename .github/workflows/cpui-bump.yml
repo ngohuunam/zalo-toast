@@ -1,0 +1,73 @@
+name: CPUI bump bot
+
+# Bot tang 1 (hybrid, anh Nam chot 2026-12-08): tu phat hien release moi cua
+# DEEIX-AI/cpui, bump rev trong Cargo.toml + Cargo.lock, chay test ngay trong
+# workflow, roi mo PR kieu Dependabot. KHONG bao gio tu merge.
+# Tang 2 (worker local cua Muse) theo doi PR nay: do CI thi vao sua code
+# tuong thich va day commit sua len branch cua PR.
+# Repo nay co CI windows-latest chay tren pull_request (ci.yml) — nhung PR
+# tao bang GITHUB_TOKEN khong kich hoat workflow khac, nen test van chay
+# ngay trong workflow nay va ghi ket qua vao body PR.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve latest CPUI release
+        id: rel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh api repos/DEEIX-AI/cpui/releases/latest --jq .tag_name)
+          SHA=$(git ls-remote https://github.com/DEEIX-AI/cpui.git "refs/tags/${TAG}^{}" | cut -f1)
+          if [ -z "$SHA" ]; then SHA=$(git ls-remote https://github.com/DEEIX-AI/cpui.git "refs/tags/${TAG}" | cut -f1); fi
+          CUR=$(grep -oE 'DEEIX-AI/cpui", rev = "[0-9a-f]+"' Cargo.toml | grep -oE '[0-9a-f]{40}')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "cur=$CUR" >> "$GITHUB_OUTPUT"
+          if [ "$CUR" = "$SHA" ]; then echo "needed=false" >> "$GITHUB_OUTPUT"; else echo "needed=true" >> "$GITHUB_OUTPUT"; fi
+          echo "CPUI latest=$TAG ($SHA), pinned=$CUR"
+      - name: Bump rev + update lock
+        if: steps.rel.outputs.needed == 'true'
+        shell: bash
+        run: |
+          sed -i "s/rev = \"${{ steps.rel.outputs.cur }}\"/rev = \"${{ steps.rel.outputs.sha }}\"/" Cargo.toml
+          cargo update -p cpui
+      - name: Test
+        if: steps.rel.outputs.needed == 'true'
+        id: test
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo test --release 2>&1 | tee /tmp/test.log
+          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: Create PR
+        if: steps.rel.outputs.needed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: cpui-bump/${{ steps.rel.outputs.tag }}
+          delete-branch: true
+          commit-message: "Bump CPUI to ${{ steps.rel.outputs.tag }}"
+          title: "Bump CPUI to ${{ steps.rel.outputs.tag }}"
+          body: |
+            CPUI upstream release: https://github.com/DEEIX-AI/cpui/releases/tag/${{ steps.rel.outputs.tag }}
+            Rev: `${{ steps.rel.outputs.cur }}` -> `${{ steps.rel.outputs.sha }}`
+
+            Ket qua `cargo test --release` ngay trong workflow bump: exit=${{ steps.test.outputs.exit }}
+            (chi tiet o log cua workflow run nay — worker local cua Muse se kiem
+            chung lai va sua code tuong thich neu do.)
+
+            Danh muc thanh phan dung CPUI: xem `cpui-catalog` (CATALOG.md muc 3.2).
+            Khong tu merge — cho duyet.
