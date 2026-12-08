@@ -37,14 +37,19 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\zrust-notify-cpui.exe dist\Zrust.NotifyCpui.exe -Force
+          Copy-Item target\release\zrust-notify-cpui.exe dist\ZaloToast.exe -Force
           Copy-Item README.md dist\README.md -Force
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          Compress-Archive -Path dist\Zrust.NotifyCpui.exe, dist\README.md -DestinationPath "zrust-notify-cpui-v$version-windows-x86_64.zip" -Force
-          Write-Host "Packaged zrust-notify-cpui-v$version-windows-x86_64.zip"
+          $hash = (Get-FileHash -LiteralPath 'dist\ZaloToast.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ZaloToast.exe" | Set-Content -LiteralPath 'dist\ZaloToast.exe.sha256' -Encoding ascii
+          Compress-Archive -Path dist\ZaloToast.exe, dist\README.md -DestinationPath "ZaloToast-v$version-windows-x86_64.zip" -Force
+          Write-Host "Packaged ZaloToast-v$version-windows-x86_64.zip and checksum assets"
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: zrust-notify-cpui-v*-windows-x86_64.zip
+          files: |
+            ZaloToast-v*-windows-x86_64.zip
+            dist/ZaloToast.exe
+            dist/ZaloToast.exe.sha256
           generate_release_notes: true

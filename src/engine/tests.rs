@@ -2015,6 +2015,83 @@ fn media_event(msg_type: &str, content: Value) -> String {
 }
 
 #[test]
+fn incoming_mentions_preserve_multiword_names_and_validate_utf16_boundaries() {
+    let text = "😀 @Nguyễn Thị An + @All + @A😀B";
+    let names = ["@Nguyễn Thị An", "@All", "@A😀B"];
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let start = text.find(name).unwrap();
+            start..start + name.len()
+        })
+        .collect();
+    let span = |range: &std::ops::Range<usize>| {
+        serde_json::json!({
+            "uid": "synthetic-user", "type": 0,
+            "pos": text[..range.start].encode_utf16().count(),
+            "len": text[range.clone()].encode_utf16().count()
+        })
+    };
+    let last_pos = text[..expected[2].start].encode_utf16().count();
+    let mut event: Value = serde_json::from_str(&event_json(
+        "acct", "room", "one", "group", "live", false, text,
+    ))
+    .unwrap();
+    event["payload"]["msg"]["mentions"] = serde_json::json!([
+        span(&expected[2]), span(&expected[0]), span(&expected[1]), span(&expected[0]),
+        {"pos": 1, "len": 1},
+        {"pos": last_pos, "len": 3},
+        {"pos": last_pos, "len": 1000},
+        {"pos": -1, "len": 4},
+        {"pos": "3", "len": 4},
+        {"pos": 3.5, "len": 4},
+        {"pos": u64::MAX, "len": 2},
+        {"pos": 3, "len": u64::MAX},
+        {"pos": 3, "len": 0},
+        null
+    ]);
+    let dir = temp_dir("mentions");
+    let s = test_session("https://example.test", &dir);
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let received = got.clone();
+    let mut on_msg = move |m: Message| -> Result<(), Error> {
+        received.lock().unwrap().push(m);
+        Ok(())
+    };
+    s.handle_frame(
+        "mention-cursor",
+        event.to_string().as_bytes(),
+        &mut on_msg,
+        &no_status,
+    )
+    .unwrap();
+    {
+        let messages = got.lock().unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "malformed spans must not drop the message"
+        );
+        assert_eq!(messages[0].text, text);
+        assert_eq!(messages[0].mentions, expected);
+        for (range, name) in messages[0].mentions.iter().zip(names) {
+            assert_eq!(&messages[0].text[range.clone()], name);
+        }
+    }
+    event["payload"]["msg"]["msgId"] = serde_json::json!("two");
+    event["payload"]["msg"]["mentions"] = serde_json::json!({"pos": 3, "len": 4});
+    s.handle_frame(
+        "mention-cursor-2",
+        event.to_string().as_bytes(),
+        &mut on_msg,
+        &no_status,
+    )
+    .unwrap();
+    assert!(got.lock().unwrap()[1].mentions.is_empty());
+    s.close();
+}
+
+#[test]
 fn media_message_labels() {
     // Content objects mirror the real wire shapes: share.file /
     // chat.photo / chat.voice share the {action, childnumber,

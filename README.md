@@ -1,100 +1,124 @@
-# Zrust Notify CPUI — popup tự vẽ, bản Rust (bản so sánh thứ ba)
+# Zalo Toast
 
-Biến thể thứ ba của **Zrust Notify**: cùng một engine kết nối zbus/1 và cùng kỷ luật popup tự vẽ như bản Go custom (`zrust-notify-custom`), nhưng viết bằng **Rust + CPUI** (framework UI native render bằng CPU, không GPU, không WebView). Mục đích duy nhất là **chạy song song với hai bản Go trên cùng một máy để so sánh cảm giác dùng thực tế**: độ nhẹ khi chạy nền 24/7, banner/thẻ chồng nhau, gõ trả lời tiếng Việt, và độ mượt của popup.
+[![CI](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml/badge.svg)](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ngohuunam/zalo-toast)](https://github.com/ngohuunam/zalo-toast/releases)
 
-Engine (`src/engine/`) và state machine thẻ popup (`src/cards.rs`) được **port trung thực từ code Go** (`Core/` và `Popups/popups.go` của bản custom) cùng toàn bộ kịch bản test của chúng: kỷ luật cursor (chỉ commit sau khi xử lý frame thành công), chống trùng FIFO 4096, tiền kiểm tra manifest `zrust-bus-manifest/1`, nhãn media (`[Ảnh]`, `[File] <tên>`, …), gửi trả lời tối đa 4 lần với cùng `idem` khi nội dung không đổi, backoff 1s → 30s và dừng hẳn sau 8 lần rớt liên tiếp, 401/403 dừng và yêu cầu cấu hình lại. Đích trả lời nằm trong các trường riêng của engine trong `Message` — tầng UI không thể giả mạo.
+**Thông báo Zalo dạng toast cho desktop Windows** — nhận tin nhắn Zalo theo thời gian thực từ một node [zrust](https://github.com/ngohuunam) qua giao thức zbus/1, hiển thị thành thẻ popup gọn ở góc màn hình, trả lời / react / trích dẫn ngay trên thẻ mà không cần mở ứng dụng Zalo.
 
-## Khác gì so với hai bản Go
+Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://github.com/DEEIX-AI/cpui) (render bằng CPU, không WebView, không GPU), thiết kế để chạy nền 24/7: nhẹ, không cướp focus khi tin đến, và mọi thao tác gửi đều có trạng thái rõ ràng.
 
-- **Không Windows toast, không WinRT/COM, không AUMID/CLSID** — giống bản Go custom: popup là cửa sổ CPUI không viền, topmost, neo góc dưới-phải vùng làm việc; tối đa **5 thẻ**, thẻ thứ 6 đến thì thẻ cũ nhất bị bỏ và chân stack hiện "+N tin nữa — mở app để xem"; thẻ mới nhất nằm dưới cùng.
-- **Layout đo thật, nền trong suốt theo pixel**: CPUI đo nội dung text/xuống dòng/ô trả lời/lỗi gửi sau layout, không ước lượng số dòng. Từng thẻ có nền riêng; khoảng ngoài thẻ và khe hở để lộ desktop. Stack chỉ bị giới hạn bởi vùng làm việc thực (có lề), không còn trần 70% hoặc đuôi trống tối thiểu; nội dung vượt vùng khả dụng được cuộn, footer vẫn ở ngoài vùng cuộn.
-- **Animation có reduced motion**: thẻ fade/slide ngang tối đa 12 logical pixel, entry cấu hình **180 ms**, exit **140 ms**. Snapshot exit còn vẽ nhưng không tương tác, cửa sổ chỉ đóng sau thẻ cuối. Khi Windows tắt animation/không đọc được tùy chọn, hoặc theme tắt motion, UI chuyển trạng thái ngay; các thời lượng trên là hằng số thiết kế, không phải số đo độ trễ desktop.
-- **Popup hiện mà không cướp focus**: cửa sổ popup mở với `Options::focused(false)` — CPUI ánh xạ xuống `winit::WindowAttributes::with_active(false)` — nên thẻ tới không giật bàn phím khỏi app đang dùng. Bấm vào thẻ thì ô trả lời của thẻ đó được focus. (Bản Go custom gỡ `WS_EX_NOACTIVATE` bằng Win32 sau cú bấm đầu; bản này không có lớp style đó — xem mục chưa kiểm chứng.)
-- **Khay hệ thống** là cửa sổ ẩn message-only bằng `windows-sys` trên thread riêng (cùng cách bản Go làm), vì vòng lặp sự kiện thuộc CPUI/winit. Crate `tray-icon` không được dùng: nó cần tự sở hữu vòng lặp sự kiện, không ghép được với runner của CPUI.
-- **HTTP client viết tay** (HTTP/1.1 trên `TcpStream`/`rustls`) thay vì `ureq`: để giữ đúng ngữ nghĩa transport của bản Go (không redirect, không proxy từ env, không cookie jar) và quan trọng nhất là **đóng socket để ngắt ngay một SSE đang treo** — tương đương hủy context trong Go. JSON qua `serde_json`; không async runtime, mọi thứ chạy trên thread thường.
+## Tính năng
 
-## Chạy song song ba bản để so sánh
+- **Toast thời gian thực**: popup neo góc dưới-phải vùng làm việc của màn hình đã chọn, tối đa **5 thẻ hội thoại** + bộ đếm thẻ tràn, nền trong suốt theo pixel, không cướp focus khi tin đến.
+- **Gom theo hội thoại, giữ lịch sử**: tin cùng tài khoản / Conversation ID / loại user-group và provenance cập nhật một thẻ, không gom theo tên người gửi. Giữ nháp, focus và trạng thái mở rộng; chặn replay cùng message ID khác rỗng trong thẻ đang mở. Thẻ thu gọn mặc định hiện khoảng 5 preview mới nhất, tối đa 3 dòng đã wrap mỗi tin và dấu `...` nếu còn nội dung; cuộn lên xem tin cũ. Mở rộng để đọc đủ và soạn trả lời. Lịch sử ở RAM, không bị cắt theo viewport.
+- **Trả lời ngay trên thẻ**: Enter để gửi; đích trả lời luôn là đúng tài khoản / hội thoại của tin nguồn. Tin mới hoặc nháp sửa trong lúc gửi phải được giữ, kể cả buffer editor trong cùng frame hoàn tất gửi.
+- **React & trích dẫn (quote)**: thả cảm xúc bằng bộ chọn icon (17 biểu tượng Zalo), trả lời kèm trích dẫn tin gốc có chip xem trước và nút hủy.
+- **Tôn trọng trạng thái hội thoại**: khi node cấp advisory `can_reply = false`, thẻ ẩn ô trả lời; lỗi 119, `SEND_PREFLIGHT` và `SEND_BLOCKED` giữ nguyên thông báo không rỗng từ node và cho thử lại rõ ràng, giữ nháp/quote. Không tự cache trạng thái khóa/chặn phía app.
+- **Phân biệt lỗi gửi thật**: phản hồi `msgId = "0"` là *không giao được* — không báo thành công giả, không xóa nháp.
+- **Tên người gửi & @mention nổi bật**: tên in đậm, mention màu nhấn trong cả hai chế độ. Metadata mention được chuyển UTF-16 sang UTF-8 an toàn; thiếu metadata dùng fallback `@tên` liền nhau, tránh email. Chưa xác minh metadata qua node live.
+- **Animation & tự mờ**: fade/slide, nội suy chiều cao đo thật; tôn trọng reduced motion. Tin mới rõ 7 giây rồi nền còn 10%, nội dung 50%; hover khôi phục, rời thẻ thu gọn chờ 2 giây, thẻ mở rộng luôn rõ. Không auto-dismiss. Hover **Tắt hết** giữ rõ và pause animation/countdown toàn stack; rời nút có grace 2 giây. Nút chỉ hiện khi có hơn một thẻ live; slot footer trong suốt vẫn được giữ để toast đơn không đổi vị trí.
+- **Chọn màn hình thông báo**: chuyển từ form hoặc menu khay, giữ nguyên thẻ/nháp; màn hình đã lưu biến mất thì dùng màn hình chính.
+- **Khay hệ thống & form cấu hình**: cửa sổ chính giữ kết nối/settings/status và trả lời inline/trích dẫn của main (Issue #1), không còn danh sách 12 tin gần nhất. Popup vẫn hỗ trợ trả lời/react/trích dẫn. `--demo` tạo thẻ thử không chạm mạng; `--tray` khởi động ẩn.
+- **Lưu/nạp `.env` tùy chọn**: tự nạp file cạnh executable; đủ node/token thì tự kết nối ẩn và báo một lần qua khay khi SSE mở thành công. Lỗi cấu hình/kết nối ban đầu hoặc khay không sẵn sàng mở form. Token được che trên form nhưng file lưu là **plaintext**; chỉ bấm **Lưu .env** mới ghi token ra đĩa.
+- **Đo CPU/RAM ngoài app**: script PowerShell theo PID hoặc tên, không cần build/restart, không đọc credential; xem [resource monitor](docs/resource-monitor.md).
 
-Ba app **chạy đồng thời được** vì mọi định danh đã tách riêng:
+Chi tiết layout, timer, hover và bằng chứng lịch sử: [docs/toast-layout.md](docs/toast-layout.md). Trạng thái hợp nhất và giới hạn xác minh: [docs/merge-ui-line.md](docs/merge-ui-line.md).
 
-| | Bản native (zrust `apps/notify`) | Bản custom (Go/Gio) | Bản CPUI (repo này) |
-| --- | --- | --- | --- |
-| Executable | `Zrust.Notify.exe` | `Zrust.NotifyCustom.exe` | `Zrust.NotifyCpui.exe` |
-| Thư mục deploy + state | `%LOCALAPPDATA%\ZrustNotify` | `%LOCALAPPDATA%\ZrustNotifyCustom` | `%LOCALAPPDATA%\ZrustNotifyCpui` |
-| Mutex single-instance | `Local\ZrustNotify.SingleInstance.v1` | `Local\ZrustNotifyCustom.SingleInstance.v1` | `Local\ZrustNotifyCpui.SingleInstance.v1` |
-| Class cửa sổ khay ẩn | `ZrustNotifyWindow.v1` | `ZrustNotifyCustomWindow.v1` | `ZrustNotifyCpuiWindow.v1` |
-| Tiêu đề cửa sổ / tooltip khay | "Zrust Notify" | "Zrust Notify Custom" | "Zrust Notify CPUI" |
+## Thông số & benchmark
 
-Cả ba dùng **chung một địa chỉ node và một operator token** (token cần `data.read` + `data.events` + `zalo.act`, scope theo tài khoản được nghe). Mỗi app giữ cursor và state riêng trong thư mục của mình, nên cùng một tin nhắn sẽ hiện ở cả ba bản — đó là chủ đích để so sánh; đừng ngạc nhiên khi nhận thông báo trùng trong lúc thử.
+**Bằng chứng lịch sử, không phải benchmark hoặc số test của bản merge 0.1.2.** Số liệu v0.1.1 dưới đây được giữ từ README main (Windows CI/desktop); chưa đo lại sau hợp nhất:
 
-**Quan trọng về integrity:** trên máy này, Windows chỉ cấp integrity Medium cho tiến trình khởi chạy từ **ổ C:**; executable trên ổ `D:` chạy ở mức **Low** và ở mức đó Windows từ chối thêm biểu tượng khay. Vì vậy `scripts/build.ps1` tự copy bản chạy được sang `%LOCALAPPDATA%\ZrustNotifyCpui\Zrust.NotifyCpui.exe` — **hãy chạy bản đó**. Bản này không đăng ký COM/AUMID nên khay là bề mặt duy nhất còn cần Medium.
+| Thông số | Giá trị lịch sử v0.1.1 |
+| --- | --- |
+| Kích thước executable | **7.006.208 byte (~6,7 MiB)** |
+| Kích thước gói release (.zip) | **3.156.168 byte (~3,0 MiB)** |
+| RAM khi chạy nền (idle) | **28–30 MB** |
+| CPU khi idle | **~0%** |
+| Bộ test tự động | **82 test pass, 0 fail** (60 library + 22 app/UI) trên Windows CI |
+
+Số đo riêng của nhánh UI, ghi trong [docs/resource-monitor.md](docs/resource-monitor.md), ngày **2026-12-06**, Windows PowerShell 5.1, máy **4 logical CPU**: ba mẫu app đang chạy lúc 12:30:34–12:30:36 cho **CPU 0,00%, RAM Working Set 29,30–29,31 MiB**, cửa sổ đo thực **1,031–1,292 giây**. Đây là snapshot idle, không tương tác UI; không chứng minh binary khớp source merge, không phải workload benchmark. Sáu scoped checks của script là bằng chứng riêng, không cộng vào Rust tests.
+
+| Giới hạn / cấu hình thiết kế | Giá trị |
+| --- | --- |
+| Thẻ toast đồng thời | 5 thẻ hội thoại + bộ đếm thẻ tràn |
+| Viewport lịch sử | tối đa `min(240 logical px, 30% chiều cao work-area)`; compact còn giới hạn theo chiều cao đo thật của 5 preview cuối |
+| Animation | vào 180 ms / ra 140 ms; fade 180 ms giữa hai mức cuối; chiều cao 180 ms cho 200 logical px, quãng ngắn kết thúc sớm |
+| Kết nối | SSE; backoff 1s → 30s, dừng sau 8 lần rớt liên tiếp |
+| Gửi trả lời thông thường | tối đa 4 lần thử cùng khóa idempotency khi nội dung không đổi; lỗi policy/119 hoặc nondelivery không tự retry |
+
+Thời lượng animation là hằng số thiết kế, không phải số đo độ trễ desktop.
+
+## Yêu cầu backend
+
+Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Backend bắt buộc:
+
+- **Một node [zrust](https://github.com/ngohuunam) đang chạy, phiên bản ≥ 0.22.4** để có endpoint react/quote và `provide`/`extra.interaction` cho `can_reply`; node cũ hơn không cung cấp đầy đủ hành vi này.
+- Node phục vụ **HTTP + SSE theo zbus/1**, có manifest `zrust-bus-manifest/1` để tiền kiểm tra.
+- **Ít nhất một tài khoản Zalo đã đăng nhập trên node**.
+- **Operator token** có ba capability `data.read`, `data.events`, `zalo.act`.
+- **Đường mạng** từ app tới node (LAN, Tailscale hoặc HTTPS; HTTP chỉ dùng trong mạng nội bộ tin cậy).
+
+## Cài đặt
+
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Package source **0.1.2** là đợt merge UI; việc đổi version không tự tạo release.
+2. Chạy `Zrust.NotifyCpui.exe` (build Cargo trực tiếp tạo `zrust-notify-cpui.exe`).
+
+> Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZrustNotifyCpui\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
 
 ## Cách dùng
 
-1. Nhập địa chỉ node + token, điền Account ID / Conversation ID nếu muốn lọc, nhấn **Kết nối** (app kiểm tra manifest node trước khi mở SSE, như hai bản Go).
-2. Tin đến sẽ bật thẻ popup ở góc dưới-phải. Bấm vào thẻ để gõ trả lời ngay trong thẻ, nhấn **Enter** hoặc nút **Gửi**. Đích trả lời luôn là đúng tài khoản/hội thoại của tin nguồn. HTTP thành công nghĩa là node đã nhận yêu cầu, không xác nhận đã giao tận người nhận.
-3. Nút **Thử thông báo** (trong cửa sổ hoặc menu khay) tạo một thẻ demo; reply demo hoàn tất cục bộ, không gửi lên mạng. Nút **Tắt hết** ở chân popup xóa các thẻ, nháp và bộ đếm tràn hiện tại, nhưng thông báo đến sau vẫn hoạt động. Đóng cửa sổ popup cũng xóa stack, không mở lại thẻ cũ.
-4. Cửa sổ chính có danh sách 12 tin gần nhất (chỉ trong RAM) và ô **Trả lời tin gần nhất** (Enter để gửi; gửi lỗi thì bản nháp được khôi phục vào ô và `idem` được giữ nguyên nếu nội dung không đổi).
-5. Đóng cửa sổ / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; menu chuột phải → **Thoát** để dừng. Chạy với `--demo` mở cửa sổ chính kèm một thẻ demo, không chạm mạng. Chạy với `--tray` khởi động ẩn ở khay.
+1. Nhập **địa chỉ node**, **token nhà vận hành** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
+2. Tin đến bật thẻ thu gọn; cuộn đọc lịch sử, bấm nội dung để mở rộng, trả lời/react/trích dẫn. **Thu gọn** giữ nháp. HTTP thành công chỉ có nghĩa node nhận yêu cầu, không chứng minh giao tận người nhận.
+3. **Thử thông báo** tạo demo cục bộ. **Tắt hết** hoặc đóng popup xóa stack/nháp/bộ đếm hiện tại; tin tương lai vẫn được nhận.
+4. **Chuyển màn hình thông báo** trên form hoặc menu khay đổi màn hình mà không xóa thẻ. Bấm **Lưu .env** để nhớ lựa chọn.
+5. Đóng cửa sổ chính / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; chuột phải → **Thoát** để dừng hẳn. Version trên form/title/menu lấy từ `CARGO_PKG_VERSION`.
 
-Token chỉ ở RAM và ô nhập bị xóa sau khi tạo kết nối; khởi động lại phải nhập lại token. App lưu cursor mờ và hash chống trùng trong `%LOCALAPPDATA%\ZrustNotifyCpui\state`; không lưu token, nội dung chat hay bản nháp ra đĩa.
+### Lưu/nạp credential `.env`
 
-## Giới hạn của bản này (0.1.0, nói thẳng)
+- Startup nạp `.env` **cạnh executable thực đang chạy**, không theo working directory. File thiếu hoặc lỗi mở form; `--demo` không tự kết nối, `--tray` vẫn cho khởi động ẩn khi thiếu credentials.
+- **Nạp .env** dùng file picker native chọn file bất kỳ; hủy hoặc lỗi không nạp một phần, không thay session đang chạy. **Lưu .env** luôn ghi cạnh executable, không ghi đè file vừa chọn để nạp. Bấm **Kết nối** để áp dụng cấu hình mới.
+- Sáu key: `ZRUST_NOTIFY_NODE_URL`, `ZRUST_NOTIFY_TOKEN`, `ZRUST_NOTIFY_ACCOUNT_ID`, `ZRUST_NOTIFY_CONVERSATION_ID`, `ZRUST_NOTIFY_TRUST_PRIVATE_HTTP`, `ZRUST_NOTIFY_MONITOR` (rỗng = màn hình chính). Dùng UTF-8/quoted strings, không nội suy `$VAR` hoặc đọc process environment; có thể bắt đầu từ [.env.example](.env.example).
+- Lưu giữ dòng/biến ngoài sáu key, gom key app trùng; file hỏng bị từ chối trước khi ghi. Không sửa file đồng thời từ app khác. Token plaintext: không chia sẻ file; Unix tạo mode `0600`, Windows dùng ACL kế thừa. Git ignore không bảo vệ khỏi backup/app khác.
+- Cursor/hash chống trùng ở `%LOCALAPPDATA%\ZrustNotifyCpui\state`, tách khỏi `.env`. Không lưu nội dung chat hoặc bản nháp ra đĩa.
 
-- **Chưa có thumbnail ảnh trong thẻ** — tin media hiện nhãn chữ do engine suy ra, giống hai bản Go. Vẽ ảnh thật là việc của vòng sau.
-- **Thẻ chỉ ở RAM**: tắt app là mất thẻ và nháp chưa gửi.
-- **Không tích hợp Notification Center / Focus Assist / Do Not Disturb**, không hiện trên màn hình khóa Windows hay desktop bảo mật (UAC).
-- **Chiều cao đo từ layout cần vài frame để ổn định**; nội dung vượt vùng làm việc phải cuộn. Geometry dùng vùng làm việc do Win32 cung cấp, chưa có chọn monitor theo cửa sổ; kiểm tra offscreen không chứng minh hành vi multi-monitor/DPI thực.
-- Chưa có tự chạy cùng Windows; build chưa được ký số.
+## Kiến trúc
 
-## Build và kiểm tra
+- `src/engine/` — HTTP/1.1 trên `TcpStream` + `rustls`, không redirect/proxy/cookie ngoài ý muốn; đóng socket để hủy SSE. Cursor chỉ commit sau frame xử lý thành công, FIFO chống trùng 4096 và tiền kiểm manifest.
+- `src/cards.rs` — state machine của thẻ, grouping/history và actions tách khỏi UI.
+- `src/app.rs`, `src/app/toast.rs` — CPUI popup không viền/topmost, layout đo thật; khay Windows bằng `windows-sys`.
+- `src/settings.rs` — parser/load/save cấu hình `.env`; `src/winutil.rs` — màn hình/work-area/DPI và helpers native.
+- `scripts/monitor-resources.ps1` — monitor CPU/RAM độc lập, hướng dẫn tại [docs/resource-monitor.md](docs/resource-monitor.md).
 
-Trên Windows (tại thư mục này):
+## Build từ mã nguồn
+
+Trên Windows, tại thư mục repo:
 
 ```powershell
-# Build + test + tự deploy bản chạy được sang %LOCALAPPDATA%\ZrustNotifyCpui
+# Build + test + deploy sang %LOCALAPPDATA%
 ./scripts/build.ps1 -Test
-# Chạy bản đã deploy (Medium integrity, có khay)
-& "$env:LOCALAPPDATA\ZrustNotifyCpui\Zrust.NotifyCpui.exe"
-# Chạy ẩn ở khay / mở kèm thẻ demo
-& "$env:LOCALAPPDATA\ZrustNotifyCpui\Zrust.NotifyCpui.exe" --tray
-& "$env:LOCALAPPDATA\ZrustNotifyCpui\Zrust.NotifyCpui.exe" --demo
+
+# Đo bản đang chạy (chọn PID nếu có nhiều process cùng tên)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/monitor-resources.ps1
 ```
 
-Đường cross-build trên VM Linux đã dùng **trước thay đổi popup này** (không chạy lại trong lần kiểm 2026-12-06):
+CI chạy `cargo test --release` trên `windows-latest`; workflow release kiểm tag `v*` khớp version trước khi build/phát hành. Đợt merge này không tag hoặc release.
 
-```bash
-./scripts/build-cross.sh   # cargo test (Linux) + build release x86_64-pc-windows-gnu
-```
+CPUI ghim bất biến tại rev **`ba175f0fcb75f94c045a3ac5a3b1d82173d5220f`** của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui); không tự nâng dependency khi merge UI.
 
-Toolchain cross nằm hoàn toàn trong `~/workspace/tools/`: rustup/cargo tại `~/workspace/tools/cargo`, target `x86_64-pc-windows-gnu`, linker/CC là **llvm-mingw** tại `~/workspace/tools/llvm-mingw` (khai báo trong `.cargo/config.toml` của repo). Không cài package hệ thống nào.
+## Changelog
 
-**Phụ thuộc CPUI — đường đã dùng:** dependency là **git dependency ghim ở rev `d16c826fe74e2052f20b3fea3c40a815176b21b3`** (nhánh dev của DEEIX-AI/cpui sau v0.1.3), KHÔNG phải crates.io `cpui = "0.1"`. Lý do: bản crates.io 0.1.3 **không có** `run_in_background`, `App::update` và `AppControl` — toàn bộ mô hình chạy nền ở khay mà app này cần; các API đó chỉ có ở nhánh dev (chính là bản nguồn đã review tại `~/workspace/cpui-review`). Khi CPUI phát hành bản crates.io mới có đủ API, nên chuyển dependency về crates.io.
+- **0.1.2** — 2026-12-08 — hợp nhất UI line: settings `.env`, grouped toast/history, mention, animation/hover/dedupe, chọn màn hình, tự kết nối ẩn và resource monitor; giữ react/quote/`can_reply`/lỗi 119 của main.
+- **0.1.1** — 2026-12-08 — react/quote, trạng thái hội thoại, xử lý lỗi 119 và CI/CD/GitHub Release đầu tiên.
+- **0.1.0** — 2026-12-06 — bản CPUI đầu tiên: popup tự vẽ, trả lời trên thẻ, khay và engine zbus/1.
 
-## Đã kiểm chứng / chưa kiểm chứng
+Tự cập nhật được dời sang **0.1.3**, không thuộc 0.1.2 và chưa được nghiệm thu trong job merge này. Chi tiết: [CHANGELOG.md](CHANGELOG.md).
 
-**Bằng chứng hiện tại — 2026-12-06, snapshot popup trên Windows:**
+## Giới hạn hiện tại
 
-- `cargo test --locked --offline`: **37/37 test pass** (**29 library + 8 Windows UI**) trước các thay đổi settings độc lập trong working tree; `cargo fmt --check` pass. Trước commit kiểm lại **8/8 Windows UI** bằng `cargo test --locked --offline --bin zrust-notify-cpui` và format trên snapshot chính xác của staged tree trong `target/`, không lấy kết quả từ working tree đang được sửa đồng thời.
-- 8 test mới dùng **CPUI offscreen + accessibility tree**: hai thẻ/nút đều được vẽ, footer khi overflow, alpha nền, geometry/scale, xuống dòng thật, Tắt hết/nhận tin mới, transition/reduced motion, và cửa sổ giữ thẻ cuối trong exit. Test UI last-card exit trở về sớm nếu Windows tắt animation; test transition thuần luôn kiểm cả motion/reduced motion. Đây không phải xác nhận GUI desktop trực tiếp.
-- Không deploy, cài dependency hay tạo release mới. Kiến trúc/schema/ma trận sửa lỗi nằm trong [SPEC.md](SPEC.md), thay đổi trong [CHANGELOG.md](CHANGELOG.md).
+- Media chỉ hiện nhãn chữ (`[Ảnh]`, `[File] <tên>`), chưa có thumbnail.
+- Thẻ/nháp/history ở RAM và mất khi xóa thẻ hoặc tắt app; history không có trần dữ liệu nên RAM tăng theo nội dung. `Arc<Vec<Message>>` tránh clone sâu mỗi frame nhưng copy-on-write khi nhận tin có thể tốn chi phí với thẻ rất dài.
+- Chưa tích hợp Notification Center / Focus Assist / màn hình khóa; chưa ký số hoặc tự khởi động cùng Windows.
+- Offscreen tests không chứng minh compositor/taskbar, IME, click-through, balloon khay, mixed-DPI hoặc node/Zalo live. Các số test/build của nhánh UI trong docs là lịch sử có phạm vi riêng, không phải nghiệm thu 0.1.2.
+- [Kế hoạch message actions](docs/message-actions-plan.md) là tài liệu lịch sử của nhánh UI trước merge; các đoạn nói reaction/quote “chưa triển khai” không phủ định implementation Issue #1 của main. Xem [ghi chú merge](docs/merge-ui-line.md) trước khi dùng làm contract hiện tại.
 
-Kiểm tra liên quan từ repo root khi working tree ổn định:
-
-```powershell
-cargo test --locked --offline --bin zrust-notify-cpui
-cargo fmt --check
-```
-
-**Bằng chứng lịch sử — VM Linux, trước thay đổi popup (không đại diện build mới):**
-
-- `cargo test`: **29/29 test pass** — engine (17: validation URL & token, preflight & các lỗi hợp đồng, degraded được cache + giữ prefix, 401/403/redirect không retry, streaming SSE từng mảnh 7 byte + dedupe + resume bằng cursor, callback lỗi thì frame được phát lại, biến thể xuống dòng SSE, `resync` dừng mà không nhảy cursor, định tuyến trả lời + idem + provenance, retry mạng cùng body, backoff & reset sau 60s ổn định, hủy stream đang treo, namespace state & file hỏng, cửa sổ dedupe 4096 & di trú state v1, cursor chứa token thì không ghi đĩa, frame quá cỡ, **11 ca nhãn media**) và thẻ popup (**12 test** port từ `popups_test.go`: thứ tự & id, trần 5 thẻ + bộ đếm tràn, dismiss, nháp sống sót, kỷ luật idem, gửi qua callback, lỗi giữ thẻ + nháp, demo không chạm mạng, clear/close, sự kiện on-change).
-- `cargo build --release --target x86_64-pc-windows-gnu` thành công: exe **13,282,304** byte (~12.7 MiB; hai bản Go: 10,846,720 và 10,895,360 byte), sha256 **4253cf60e596bd7564af655280daa8a351da1283a749ec02a23db9a5376caba4**.
-- `cargo fmt --check` sạch.
-
-**Chưa kiểm chứng (cần desktop Windows thật):**
-
-- Toàn bộ cảm giác dùng thật: popup nổi trên app fullscreen, không cướp focus khi thẻ tới, bấm vào thẻ rồi gõ ngay được, chồng 5 thẻ, khay + menu + nhấp đúp, single-instance chuyển tiếp.
-- **Gõ tiếng Việt Unikey/IME trong ô trả lời CPUI** — CPUI đi qua giao diện IME của hệ điều hành theo thiết kế của framework, nhưng chưa xác nhận trực tiếp trong GUI Windows cho snapshot này.
-- **Đường TLS thật**: HTTP client viết tay đã được test kỹ qua HTTP cục bộ (kể cả SSE chunked); nhánh rustls của nó mới chỉ biên dịch, chưa từng bắt tay TLS với node thật (hai bản Go dùng TLS của Go stdlib).
-- Transparency/compositing và animation trên desktop thật; layout sau resize trên nhiều màn hình / scale khác 100%. Các con số 180/140 ms đã có test state machine, chưa đo độ mượt hoặc thời gian trình diễn thực.
+Tài liệu chi tiết: [SPEC.md](SPEC.md) · [CHANGELOG.md](CHANGELOG.md)

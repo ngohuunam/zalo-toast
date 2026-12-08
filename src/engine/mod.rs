@@ -23,6 +23,95 @@ pub use state::DurableState;
 use http::{Client, Exchange};
 use sse::RecvErr;
 
+/// Public, anonymous GitHub GETs for the self-updater. This stays on the
+/// engine's handwritten HTTP client rather than adding another HTTP stack.
+pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Error> {
+    static TLS_INIT: std::sync::Once = std::sync::Once::new();
+    TLS_INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+    let client = Client::new();
+    let mut target = path.to_string();
+    let headers = vec![
+        ("Accept", "application/vnd.github+json".to_string()),
+        ("User-Agent", "ZaloToast-updater".to_string()),
+        ("Connection", "close".to_string()),
+    ];
+    for _ in 0..4 {
+        let (base, request_target) = github_target(&target)?;
+        let mut exchange = client.execute(&base, "GET", &request_target, &headers, &[])?;
+        let status = exchange.head.status;
+        let location = exchange.head.header("location").map(str::to_string);
+        let body = http::read_full(
+            &mut exchange.body,
+            Instant::now() + Duration::from_secs(30),
+            limit.saturating_add(1),
+        )?;
+        if body.len() > limit {
+            return Err(failure(
+                "UPDATE_SIZE",
+                "GitHub response exceeds the supported size.",
+            ));
+        }
+        if (300..400).contains(&status) {
+            if let Some(location) = location {
+                target = if location.starts_with("/") {
+                    format!("https://{}{}", base.authority, location)
+                } else {
+                    location
+                };
+                continue;
+            }
+        }
+        return Ok((status, body));
+    }
+    Err(failure(
+        "UPDATE_REDIRECT",
+        "GitHub returned too many redirects.",
+    ))
+}
+
+fn github_target(target: &str) -> Result<(http::Base, String), Error> {
+    let (authority, request_target) = if let Some(rest) = target.strip_prefix("https://") {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return Err(failure("UPDATE_URL", "GitHub URL has no request path."));
+        };
+        (authority, format!("/{path}"))
+    } else if target.starts_with('/') {
+        ("api.github.com", target.to_string())
+    } else {
+        return Err(failure("UPDATE_URL", "GitHub request target is invalid."));
+    };
+    let authority = authority.to_ascii_lowercase();
+    let allowed = matches!(
+        authority.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    );
+    if !allowed {
+        return Err(failure(
+            "UPDATE_URL",
+            "GitHub redirect host is not allowed.",
+        ));
+    }
+    Ok((
+        http::Base {
+            tls: true,
+            authority: authority.clone(),
+            host: authority,
+            port: 443,
+            path_prefix: "/".to_string(),
+        },
+        request_target,
+    ))
+}
+/// Emitted only after the SSE response status and content type are validated.
+pub const STATUS_CONNECTED: &str = "Connected to the message bus.";
+
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +141,8 @@ pub struct Message {
     pub conversation_name: String,
     pub sender: String,
     pub text: String,
+    /// Validated UTF-8 byte ranges in `text`; wire offsets are UTF-16 units.
+    pub mentions: Vec<std::ops::Range<usize>>,
     pub message_id: String,
     /// Original identifiers; never derive the client ID from the timestamp.
     pub msg_id: String,
@@ -131,6 +222,7 @@ impl Message {
             quote_ts: String::new(),
             quote_content: String::new(),
             quote_ttl: 0,
+            mentions: Vec::new(),
             message_id,
             is_group,
             timestamp,
@@ -140,6 +232,19 @@ impl Message {
             route_conversation,
             namespace,
         }
+    }
+
+    /// Conversation identity includes the receiving session, never the sender's label.
+    pub(crate) fn same_conversation(&self, other: &Self) -> bool {
+        !self.account.is_empty()
+            && !self.conversation_id.is_empty()
+            && self.account == other.account
+            && self.conversation_id == other.conversation_id
+            && self.is_group == other.is_group
+            && self.namespace == other.namespace
+            && self.route == other.route
+            && self.route_account == other.route_account
+            && self.route_conversation == other.route_conversation
     }
 
     /// A message with no reply provenance (display and tests only).
@@ -162,6 +267,7 @@ impl Message {
             conversation_name: conversation_name.to_string(),
             sender: sender.to_string(),
             text: text.to_string(),
+            mentions: Vec::new(),
             message_id: message_id.to_string(),
             msg_id: message_id.to_string(),
             cli_msg_id: String::new(),
@@ -644,7 +750,7 @@ impl Session {
             ));
         }
         on_connected();
-        status("Connected to the message bus.");
+        status(STATUS_CONNECTED);
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
             self.handle_frame(id, data, on_message, status)
         };
