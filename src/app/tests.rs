@@ -1,6 +1,159 @@
 use super::*;
 use cpui::{Context, Offscreen};
 
+fn hover_message_row(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    card_id: u64,
+    index: usize,
+) {
+    let &(x, y, w, h) = app
+        .0
+        .message_rows
+        .get(&(card_id, index))
+        .expect("missing row geometry");
+    assert!(w > 0.0 && h > 0.0);
+    context.input.pointer = Some((x + 2.0, y + h / 2.0));
+    // Hover visibility uses retained geometry and may need a repaint.
+    for _ in 0..3 {
+        context.frame(target, app);
+    }
+}
+
+fn assert_no_large_row_actions(tree: &cpui::accesskit::TreeUpdate) {
+    for label in ["Cảm xúc…", "Trích dẫn"] {
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "obsolete large action {label}"
+        );
+    }
+}
+
+#[test]
+fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
+    let mut app = popup();
+    let first = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "first body",
+        "first",
+        true,
+        0,
+    );
+    let mut locked = first.clone();
+    locked.sender = "Bob".into();
+    locked.text = "locked body".into();
+    locked.message_id = "locked".into();
+    locked.interaction = Some(advisory(Some(false)));
+    let mut latest = first.clone();
+    latest.sender = "Carol".into();
+    latest.text = "latest body".into();
+    latest.message_id = "latest".into();
+    let id = app.0.popup_mgr.add(locked);
+    assert_eq!(app.0.popup_mgr.add(first.clone()), id);
+    assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
+    app.0.popup_mgr.set_draft(id, "retained draft");
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    // Compact cards never expose row actions, even over message text.
+    context.input.pointer = Some((30.0, 70.0));
+    context.frame(&mut target, &mut app);
+    for label in ["☺", "↶"] {
+        assert!(!context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(label)));
+    }
+    app.0.toasts.items[0].expanded = true;
+    context.input.pointer = None;
+    target = settle(&mut app, &mut context);
+    let tree = context.accessibility();
+    assert_no_large_row_actions(&tree);
+    for label in ["☺", "↶"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    let tree = context.accessibility();
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
+    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        let actions: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label))
+            .collect();
+        assert_eq!(actions.len(), 1, "only hovered row exposes {label}");
+        let bounds = actions[0].1.bounds().unwrap();
+        assert!(
+            bounds.x1 - bounds.x0 <= 20.5 && bounds.y1 - bounds.y0 <= 20.5,
+            "row action too large: {bounds:?}"
+        );
+    }
+    click_label(&mut app, &mut context, &mut target, "↶");
+    target = settle(&mut app, &mut context);
+    let cards = app.0.popup_mgr.snapshot();
+    assert!(cards[0].quoted);
+    assert_eq!(cards[0].quote_message(), &first);
+    assert_eq!(cards[0].message, latest);
+    assert_eq!(cards[0].draft, "retained draft");
+    assert_eq!(app.0.editors[&id], "retained draft");
+    assert_static_text(&context.accessibility(), "Trích dẫn Alice: first body");
+    context.input.text.push('!');
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "retained draft!");
+    assert_no_large_row_actions(&context.accessibility());
+}
+
+#[test]
+fn row_actions_picker_keeps_selected_identity_across_new_arrival_and_reacts_to_it() {
+    let mut app = popup();
+    let selected = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "selected body",
+        "selected",
+        true,
+        0,
+    );
+    let mut latest = selected.clone();
+    latest.sender = "Bob".into();
+    latest.text = "latest body".into();
+    latest.message_id = "latest".into();
+    let id = app.0.popup_mgr.add(selected.clone());
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    app.0.toasts.items[0].expanded = true;
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    click_label(&mut app, &mut context, &mut target, "☺");
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
+    assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
+    context.input.pointer = None;
+    target = settle(&mut app, &mut context);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
+    assert_no_large_row_actions(&context.accessibility());
+    click_label(&mut app, &mut context, &mut target, "heart");
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(
+        cards[0]
+            .reaction_for(&selected)
+            .expect("selected row reaction missing")
+            .icon,
+        "heart"
+    );
+    assert!(cards[0].reaction_for(&latest).is_none());
+    assert_eq!(cards[0].message, latest);
+}
+
 // CPUI exports ordinary ui.text as Role::Label/value, not a control label.
 // Compare the complete value so newlines and trailing spaces remain significant.
 fn assert_static_text(tree: &cpui::accesskit::TreeUpdate, expected: &str) {
@@ -36,9 +189,17 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         toast.expanded = true;
     }
     let mut context = static_context();
-    settle(&mut app, &mut context);
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, restricted, 0);
     let tree = context.accessibility();
-    for label in ["Gửi", "Gửi lại", "Trích dẫn", "Huỷ trích dẫn"] {
+    for label in [
+        "Gửi",
+        "Gửi lại",
+        "↶",
+        "Trích dẫn",
+        "Huỷ trích dẫn",
+        "Cảm xúc…",
+    ] {
         assert!(
             !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "unexpected {label}"
@@ -48,23 +209,31 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         n.role(),
         cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
     )));
-    for label in ["✕", "Cảm xúc…"] {
+    for label in ["✕", "☺"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
         );
     }
     assert_static_text(&tree, "restricted body");
-    app.0.popup_mgr.add(message("legacy body"));
+    let legacy = app.0.popup_mgr.add(message("legacy body"));
     app.0
         .toasts
         .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
     for toast in &mut app.0.toasts.items {
         toast.expanded = true;
     }
-    settle(&mut app, &mut context);
+    target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, legacy, 0);
     let tree = context.accessibility();
-    for (label, count) in [("Gửi", 1), ("Trích dẫn", 1), ("✕", 2), ("Cảm xúc…", 2)] {
+    for (label, count) in [
+        ("Gửi", 1),
+        ("↶", 1),
+        ("✕", 2),
+        ("☺", 1),
+        ("Trích dẫn", 0),
+        ("Cảm xúc…", 0),
+    ] {
         assert_eq!(
             tree.nodes
                 .iter()
@@ -109,7 +278,8 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         let allowed = msg.can_reply();
         let id = app.0.popup_mgr.add(msg);
         app.0.popup_mgr.set_draft(id, "  retained draft  ");
-        app.0.reaction_pickers.insert(id);
+        let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
+        app.0.reaction_pickers.insert(id, target_message);
         app.0
             .toasts
             .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
@@ -121,6 +291,7 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         for _ in 0..3 {
             context.frame(&mut target, &mut app);
         }
+        hover_message_row(&mut app, &mut context, &mut target, id, 0);
         let tree = context.accessibility();
         let inputs = tree
             .nodes
@@ -128,13 +299,13 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
             .filter(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
             .count();
         assert_eq!(inputs, usize::from(allowed));
-        for label in ["Gửi", "Trích dẫn"] {
+        for label in ["Gửi", "↶"] {
             assert_eq!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 allowed
             );
         }
-        for label in ["Cảm xúc…", "heart", "pray", "✕"] {
+        for label in ["☺", "heart", "pray", "✕"] {
             assert!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 "missing {label}"
@@ -166,9 +337,10 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
     }
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     assert_static_text(&tree, ERROR);
-    for label in ["Gửi lại", "Cảm xúc…"] {
+    for label in ["Gửi lại", "☺", "↶"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
@@ -181,7 +353,8 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
 fn popup_picker_exposes_all_seventeen_named_reactions() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
-    app.0.reaction_pickers.insert(id);
+    let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
+    app.0.reaction_pickers.insert(id, target_message);
     app.0
         .toasts
         .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
@@ -223,7 +396,8 @@ fn popup() -> Popup {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reaction_pickers: HashSet::new(),
+        reaction_pickers: HashMap::new(),
+        message_rows: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,

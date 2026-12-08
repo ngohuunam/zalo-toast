@@ -1,5 +1,155 @@
 //! Ported scenarios from the Go build's Popups/popups_test.go.
 
+fn row_message(id: &str) -> Message {
+    let mut msg = test_message("rows");
+    msg.message_id = id.into();
+    msg.msg_id = id.into();
+    msg.cli_msg_id = format!("cli-{id}");
+    msg.owner_uid = format!("sender-{id}");
+    msg.sender = format!("Sender {id}");
+    msg.text = format!("body {id}");
+    msg.quote_content = msg.text.clone();
+    msg.quote_msg_type = Some(1);
+    msg.quote_ts = "1795970058546".into();
+    msg
+}
+
+#[test]
+fn row_quote_target_survives_arrivals_preserves_draft_and_changes_retry_identity() {
+    let m = Manager::new(None);
+    let first = row_message("first");
+    let second = row_message("second");
+    let id = m.add(first.clone());
+    m.add(second.clone());
+    assert_eq!(m.snapshot()[0].quote_message(), &second);
+    m.set_draft(id, "  keep exact\ndraft  ");
+    m.set_quote_message(id, &first);
+    let before = m.snapshot().remove(0);
+    assert!(before.quoted);
+    assert_eq!(before.quote_message(), &first);
+    let (sent, _, first_key) = m.begin_send(id).unwrap();
+    assert_eq!(sent, first);
+    m.send_failed(id, &failure("NETWORK", "uncertain"));
+    assert!(m.snapshot()[0].is_reply_retry());
+    m.add(row_message("third"));
+    assert_eq!(m.snapshot()[0].quote_message(), &first);
+    assert_eq!(m.begin_send(id).unwrap().2, first_key);
+    m.send_failed(id, &failure("NETWORK", "uncertain"));
+    m.set_quote_message(id, &second);
+    let after = m.snapshot().remove(0);
+    assert!(!after.is_reply_retry());
+    assert_eq!(after.draft, before.draft);
+    assert_eq!(after.draft_revision, before.draft_revision);
+    assert_eq!(after.attempted_draft, before.draft);
+    let (sent, _, second_key) = m.begin_send(id).unwrap();
+    assert_eq!(sent, second);
+    assert_ne!(second_key, first_key);
+}
+
+#[test]
+fn row_quote_callback_receives_selected_message_and_all_quote_fields() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reply: QuoteSendFunc = Arc::new(move |msg, text, _, quoted| {
+        tx.send((msg, text, quoted)).unwrap();
+        Err(failure("API_ERROR", "119 fixture"))
+    });
+    let m = Arc::new(Manager::with_actions(Some(reply), None));
+    let mut selected = row_message("selected");
+    selected.quote_ttl = 120;
+    let id = m.add(selected.clone());
+    m.add(row_message("latest"));
+    m.set_draft(id, "reply");
+    m.set_quote_message(id, &selected);
+    m.send(id);
+    let (sent, text, quoted) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(quoted);
+    assert_eq!(text, "reply");
+    assert_eq!(sent, selected);
+    assert_eq!(sent.quote().unwrap(), selected.quote().unwrap());
+    wait_until(
+        || m.snapshot()[0].status == Status::Failed,
+        "row quote failure",
+    );
+    assert_eq!(m.snapshot()[0].quote_message(), &selected);
+    assert_eq!(m.snapshot()[0].draft, "reply");
+}
+
+#[test]
+fn row_quote_permissions_use_target_and_reject_foreign_or_modified_messages() {
+    let m = Manager::new(None);
+    let allowed = row_message("allowed");
+    let mut locked = row_message("locked");
+    locked.interaction = Some(interaction(Some(false)));
+    let id = m.add(allowed.clone());
+    m.add(locked.clone());
+    m.set_draft(id, "retained");
+    m.set_quote_message(id, &locked);
+    assert!(!m.snapshot()[0].quoted);
+    assert!(m.begin_send(id).is_none());
+    let mut forged = locked.clone();
+    forged.interaction = None;
+    m.set_quote_message(id, &forged);
+    assert!(!m.snapshot()[0].quoted);
+    m.set_quote_message(id, &row_message("foreign"));
+    assert!(!m.snapshot()[0].quoted);
+    m.set_quote_message(id, &allowed);
+    m.set_quote_message(id, &locked);
+    assert_eq!(m.snapshot()[0].quote_message(), &allowed);
+    assert_eq!(m.begin_send(id).unwrap().0, allowed);
+    assert_eq!(m.snapshot()[0].draft, "retained");
+}
+
+#[test]
+fn row_reactions_keep_target_keys_and_inflight_state_separate() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let gate = Mutex::new(finish_rx);
+    let react: ReactFunc = Arc::new(move |msg, icon, idem| {
+        started_tx.send((msg, icon, idem)).unwrap();
+        gate.lock().unwrap().recv().unwrap();
+        Err(failure("NETWORK", "uncertain"))
+    });
+    let m = Arc::new(Manager::with_actions(None, Some(react)));
+    let first = row_message("first");
+    let second = row_message("second");
+    let id = m.add(first.clone());
+    m.add(second.clone());
+    m.set_draft(id, "draft");
+    let mut keys = Vec::new();
+    for target in [&first, &second, &first] {
+        m.react_message(id, target, "heart");
+        let (sent, icon, key) = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(&sent, target);
+        assert_eq!(icon, "heart");
+        keys.push(key);
+        let c = m.snapshot().remove(0);
+        assert_eq!(c.react_message.as_ref(), Some(target));
+        assert_eq!(c.reaction_for(target).unwrap().status, Status::Sending);
+        assert!(m.begin_send(id).is_none());
+        m.react_message(id, &second, "like");
+        m.set_quote_message(id, &second);
+        assert!(!m.snapshot()[0].quoted);
+        assert!(started_rx.try_recv().is_err());
+        m.add(row_message("arrival"));
+        assert_eq!(m.snapshot()[0].react_message.as_ref(), Some(target));
+        finish_tx.send(()).unwrap();
+        wait_until(
+            || m.snapshot()[0].react_status == Status::Failed,
+            "row reaction failure",
+        );
+        assert_eq!(
+            m.snapshot()[0].reaction_for(target).unwrap().err,
+            "uncertain"
+        );
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], keys[2]);
+    let c = m.snapshot().remove(0);
+    assert_eq!(c.reaction_for(&first).unwrap().status, Status::Failed);
+    assert_eq!(c.reaction_for(&second).unwrap().status, Status::Failed);
+    assert_eq!(c.draft, "draft");
+}
+
 fn conversation_message(account: &str, conversation: &str, group: bool, sender: &str) -> Message {
     Message::display_only(
         account,
@@ -1037,7 +1187,10 @@ fn assert_deferred_act_completion(edits: &[&str], expected: &str) {
     assert_eq!(pending.draft, "first");
     assert!(!pending.idem.is_empty());
     assert_eq!(pending.draft_revision, pending.attempted_revision);
-    assert!(m.begin_send(id).is_none(), "pending success still locks sends");
+    assert!(
+        m.begin_send(id).is_none(),
+        "pending success still locks sends"
+    );
     {
         let attempts = attempts.lock().unwrap();
         assert_eq!(attempts.len(), 1);
@@ -1055,7 +1208,10 @@ fn assert_deferred_act_completion(edits: &[&str], expected: &str) {
     }
     let persisted = m.snapshot().remove(0);
     assert_eq!(persisted.status, Status::Sending);
-    assert!(persisted.completion_pending, "set_draft cannot finalize success");
+    assert!(
+        persisted.completion_pending,
+        "set_draft cannot finalize success"
+    );
     if expected.is_empty() {
         assert_eq!(persisted.draft_revision, pending.attempted_revision);
         assert_eq!(persisted.draft, "first");

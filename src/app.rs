@@ -261,7 +261,8 @@ pub struct NotifyApp {
     account: String,
     thread: String,
     trust_http: bool,
-    reaction_pickers: HashSet<u64>,
+    reaction_pickers: HashMap<u64, Message>,
+    message_rows: HashMap<(u64, usize), (f32, f32, f32, f32)>,
     monitor: String,
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
@@ -796,7 +797,8 @@ impl NotifyApp {
         let toasts = self.toasts.items.clone();
         let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
-        self.reaction_pickers.retain(|id| ids.contains(id));
+        self.reaction_pickers.retain(|id, _| ids.contains(id));
+        self.message_rows.retain(|(id, _), _| ids.contains(id));
         if toasts.is_empty() {
             self.popup_open = false;
             self.popup_ready = false;
@@ -945,9 +947,15 @@ impl NotifyApp {
             .entry(card.id)
             .or_insert_with(|| card.draft.clone());
         let busy = card.status == CardStatus::Sending || card.react_status == CardStatus::Sending;
-        let can_reply = card.message.can_reply();
+        let can_reply = if card.quoted {
+            card.quote_message().can_reply()
+        } else {
+            card.message.can_reply()
+        };
         let mut quote_change = None;
-        let mut picker_open = self.reaction_pickers.contains(&card.id);
+        let mut quote_target = None;
+        let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
+        let message_rows = &mut self.message_rows;
         let mut reaction = None;
         let title = if !card.message.conversation_name.is_empty() {
             card.message.conversation_name.clone()
@@ -1055,7 +1063,56 @@ impl NotifyApp {
                                                                 .w_fill()
                                                                 .children_with_response(|ui| {
                                                                     if expanded {
-                                                                        body.render(ui, true);
+                                                                        // Retain row geometry: parent responses arrive after
+                                                                        // their children. Fixed action space prevents reflow.
+                                                                        let row_hovered = message_rows.get(&(card.id, index))
+                                                                            .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
+                                                                                px >= x && px < x + w && py >= y && py < y + h));
+                                                                        let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
+                                                                            ui.column().w_fill().children(|ui| body.render(ui, true));
+                                                                            let mut actions_theme = ui.theme();
+                                                                            actions_theme.control_height_sm = 20.0;
+                                                                            actions_theme.spacing = 0.0;
+                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(42.0).h(20.0).gap(2.0).disabled(busy).children(|ui| {
+                                                                                if row_hovered {
+                                                                                    if ui.button("☺").ghost().small().w(20.0).clicked() {
+                                                                                        if picker_target.as_ref() == Some(message) {
+                                                                                            picker_target = None;
+                                                                                        } else {
+                                                                                            picker_target = Some(message.clone());
+                                                                                        }
+                                                                                    }
+                                                                                    if message.can_reply() && ui.button("↶").ghost().small().w(20.0).clicked() {
+                                                                                        quote_target = Some(message.clone());
+                                                                                        expand = true;
+                                                                                    }
+                                                                                }
+                                                                            }));
+                                                                        });
+                                                                        let rect = row.rect();
+                                                                        message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
+                                                                        let hovered_now = ui.pointer().is_some_and(|(px, py)|
+                                                                            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
+                                                                        if row_hovered != hovered_now { ui.request_repaint(); }
+                                                                        if picker_target.as_ref() == Some(message) {
+                                                                            for icons in REACTION_ICONS.chunks(4) {
+                                                                                ui.row().gap(4.0).disabled(busy).children(|ui| {
+                                                                                    for icon in icons {
+                                                                                        if ui.button(*icon).clicked() {
+                                                                                            reaction = Some((message.clone(), *icon));
+                                                                                        }
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                        if let Some(state) = card.reaction_for(message) {
+                                                                            match state.status {
+                                                                                CardStatus::Sending => { ui.text(format!("Đang gửi cảm xúc {}…", state.icon)).muted(); }
+                                                                                CardStatus::Succeeded => { ui.text(format!("Cảm xúc {} thành công: node đã nhận.", state.icon)).muted(); }
+                                                                                CardStatus::Failed => { ui.text(format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err)).muted(); }
+                                                                                CardStatus::Idle => {}
+                                                                            }
+                                                                        }
                                                                     } else {
                                                                         let preview = body.compact(
                                                                             ui.available_width(),
@@ -1098,8 +1155,8 @@ impl NotifyApp {
                                     if can_reply && card.quoted {
                                         ui.text(format!(
                                             "Trích dẫn {}: {}",
-                                            card.message.sender,
-                                            display_text(&card.message.text, 160)
+                                            card.quote_message().sender,
+                                            display_text(&card.quote_message().text, 160)
                                         ))
                                         .muted();
                                     }
@@ -1108,48 +1165,8 @@ impl NotifyApp {
                                             if ui.button("Huỷ trích dẫn").clicked() {
                                                 quote_change = Some(false);
                                             }
-                                        } else if can_reply && ui.button("Trích dẫn").clicked() {
-                                            quote_change = Some(true);
-                                        }
-                                        if ui.button("Cảm xúc…").clicked() {
-                                            picker_open = !picker_open;
                                         }
                                     });
-                                    if picker_open {
-                                        for icons in REACTION_ICONS.chunks(4) {
-                                            ui.row().gap(4.0).disabled(busy).children(|ui| {
-                                                for icon in icons {
-                                                    if ui.button(*icon).clicked() {
-                                                        reaction = Some(*icon);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                    match card.react_status {
-                                        CardStatus::Sending => {
-                                            ui.text(format!(
-                                                "Đang gửi cảm xúc {}…",
-                                                card.react_icon
-                                            ))
-                                            .muted();
-                                        }
-                                        CardStatus::Succeeded => {
-                                            ui.text(format!(
-                                                "Cảm xúc {} thành công: node đã nhận.",
-                                                card.react_icon
-                                            ))
-                                            .muted();
-                                        }
-                                        CardStatus::Failed => {
-                                            ui.text(format!(
-                                                "Cảm xúc lỗi: {} — chọn lại để thử lại.",
-                                                card.react_err
-                                            ))
-                                            .muted();
-                                        }
-                                        CardStatus::Idle => {}
-                                    }
                                 }
                                 // Stable explicit keys keep the composer focused even when
                                 // counts, timestamps or the latest sender change above it.
@@ -1244,16 +1261,19 @@ impl NotifyApp {
         if !exiting && current != card.draft {
             mgr.set_draft(card.id, &current);
         }
-        if picker_open {
-            self.reaction_pickers.insert(card.id);
+        if let Some(target) = picker_target {
+            self.reaction_pickers.insert(card.id, target);
         } else {
             self.reaction_pickers.remove(&card.id);
         }
         if let Some(quoted) = quote_change {
             mgr.set_quote(card.id, quoted);
         }
-        if let Some(icon) = reaction {
-            mgr.react(card.id, icon);
+        if let Some(target) = quote_target {
+            mgr.set_quote_message(card.id, &target);
+        }
+        if let Some((target, icon)) = reaction {
+            mgr.react_message(card.id, &target, icon);
             self.reaction_pickers.remove(&card.id);
         }
         if !exiting {
@@ -1402,7 +1422,8 @@ pub fn run() {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reaction_pickers: HashSet::new(),
+        reaction_pickers: HashMap::new(),
+        message_rows: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,
