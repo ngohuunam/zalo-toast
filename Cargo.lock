@@ -565,7 +565,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=c780030f08501e0288086edd9522b3c994d2a23f#c780030f08501e0288086edd9522b3c994d2a23f"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=ba175f0fcb75f94c045a3ac5a3b1d82173d5220f#ba175f0fcb75f94c045a3ac5a3b1d82173d5220f"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -595,12 +595,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=c780030f08501e0288086edd9522b3c994d2a23f#c780030f08501e0288086edd9522b3c994d2a23f"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=ba175f0fcb75f94c045a3ac5a3b1d82173d5220f#ba175f0fcb75f94c045a3ac5a3b1d82173d5220f"
 
 [[package]]
 name = "cpui-render"
 version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=c780030f08501e0288086edd9522b3c994d2a23f#c780030f08501e0288086edd9522b3c994d2a23f"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=ba175f0fcb75f94c045a3ac5a3b1d82173d5220f#ba175f0fcb75f94c045a3ac5a3b1d82173d5220f"
 dependencies = [
  "fontconfig",
  "harfrust",
