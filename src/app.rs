@@ -1292,7 +1292,12 @@ impl NotifyApp {
             self.popup_ready = true;
             return;
         };
-        let ((width, height), (x, y)) = toast::geometry(bounds, ui.scale_factor(), content_height);
+        let ((width, height), (x, y)) = toast::geometry_dimmed(
+            bounds,
+            ui.scale_factor(),
+            content_height,
+            self.toasts.width_dim(),
+        );
         if (width - self.popup_size.0).abs() > 0.5 || (height - self.popup_size.1).abs() > 0.5 {
             ui.set_window_size(width, height);
             self.popup_size = (width, height);
