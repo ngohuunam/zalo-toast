@@ -1382,7 +1382,7 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
         "title alpha={title_alpha}"
     );
     assert_eq!(dim.pixels[0] >> 24, 0);
-    assert_eq!(app.0.popup_size, size);
+    assert_eq!(app.0.popup_size, (190.0, size.1));
     save_render(&target, "idle-dimmed-popup.bmp");
 
     // Hovering a child button must restore the entire card without expanding.
@@ -1394,6 +1394,7 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
     assert!(app.0.toasts.items[0].dim_at.is_none());
     context.frame(&mut target, &mut app);
     assert_eq!(target.snapshot().pixels[surface] >> 24, 255);
+    assert_eq!(app.0.popup_size, (380.0, size.1));
     assert!(!app.0.toasts.items[0].expanded);
     context.input.pointer = None;
     let output = context.frame(&mut target, &mut app);
@@ -3120,7 +3121,14 @@ fn timed_popup_frame(
 ) -> (bool, Option<Instant>, bool) {
     app.now = now;
     context.input.time = Some(now);
+    let old_position = app.app.popup_pos;
     let output = context.frame(target, app);
+    // Model a stationary desktop pointer when the right/bottom-anchored popup
+    // moves on resize. Keeping local coordinates would move it off the button.
+    if let Some((x, y)) = context.input.pointer.as_mut() {
+        *x += old_position.0 - app.app.popup_pos.0;
+        *y += old_position.1 - app.app.popup_pos.1;
+    }
     if let Some(size) = output.window_size {
         *target = Offscreen::new_transparent(size.0, size.1, 1.0).unwrap();
     }
@@ -3183,11 +3191,18 @@ fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_l
         }
         assert!(app.app.toasts.highlighted());
         let bright = target.snapshot();
+        assert_eq!(dim_width, 190);
+        assert_eq!(bright.width, 380);
         let mut card_rows = 0;
         let x = dim_width / 2;
-        for y in 0..dim_height {
-            let pixel = y * dim_width + x;
-            if (25..=27).contains(&(dim_pixels[pixel] >> 24)) && bright.pixels[pixel] >> 24 == 255 {
+        for y in 0..dim_height.min(bright.height as usize) {
+            let dim_pixel = y * dim_width + x;
+            // The snapshots have different strides after width restoration;
+            // compare the same distance from their anchored right edge.
+            let bright_pixel = y * bright.width as usize + bright.width as usize - dim_width + x;
+            if (25..=27).contains(&(dim_pixels[dim_pixel] >> 24))
+                && bright.pixels[bright_pixel] >> 24 == 255
+            {
                 card_rows += 1;
             }
         }
@@ -3237,6 +3252,14 @@ fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_l
         );
         assert!(!wake.0);
         assert!(wake.1.is_some(), "grace period must schedule the restore");
+        timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_secs(23),
+        );
+        // The restore shrinks the native window. The offscreen replacement is
+        // blank until the following frame paints into its new allocation.
         timed_popup_frame(
             &mut app,
             &mut context,
