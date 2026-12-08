@@ -68,4 +68,6 @@ jobs:
             chung lai va sua code tuong thich neu do.)
 
             Danh muc thanh phan dung CPUI: xem `cpui-catalog` (CATALOG.md muc 3.2).
-            Khong tu merge — cho duyet.
+            Worker local kiem chung xanh se tu merge (anh da cap quyen
+            2026-12-08 cho PR bump CPUI o repo nay); do khong sua duoc thi
+            de mo cho anh quyet.
