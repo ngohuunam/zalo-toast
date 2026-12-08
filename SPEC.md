@@ -1,7 +1,7 @@
-# Đặc tả Zrust Notify CPUI
+# Đặc tả Zalo Toast
 
-- **Phiên bản package:** 0.1.0, theo [Cargo.toml](Cargo.toml); không bump version cho thay đổi popup/settings này.
-- **Cập nhật:** 2026-12-07.
+- **Phiên bản package:** 0.1.3, theo [Cargo.toml](Cargo.toml). Tên package nội bộ vẫn là `zrust-notify-cpui`; tên sản phẩm và file phát hành là **Zalo Toast** / `ZaloToast.exe` (repo và sản phẩm đổi tên 2026-12-08).
+- **Cập nhật:** 2026-12-08 (đổi tên sản phẩm sang Zalo Toast; phần phạm vi dưới đây là của đợt TOAST-017, các mục bằng chứng giữ nguyên theo ngày lịch sử).
 - **Phạm vi:** TOAST-017: Tắt hết chỉ khi `cards.len() > 1` thẻ hội thoại live; luôn giữ slot footer cao control_height và gap/clearance kể cả khi không có action để toast đơn giữ cùng vị trí đáy stack có Tắt hết; vị trí/kích thước bootstrap trước frame native đầu và layout đo thật đều dùng work-area màn hình chọn để tránh taskbar/đồng hồ, padding trong 6 logical px, không lề ngoài; chặn nhá sai vị trí khi mở popup bằng native geometry feedback trước reveal; chống append lặp cùng message ID trong thẻ hội thoại đang mở; hover nút Tắt hết hiển thị rõ toàn bộ toast, pause/resume timer và phase từng thẻ, rời nút 2 giây mới khôi phục; tin nhận trong hover bắt đầu 7 giây ngay khi rời nút; chọn màn hình thông báo qua form/menu khay, lưu vào `.env`, fallback màn hình chính; startup tự kết nối ẩn khi `.env` có node+token và chỉ báo thành công qua system tray sau khi SSE mở; nâng riêng cụm toast thêm 42 logical px so với khoảng nâng 1,5 lần chiều cao nút Tắt hết, giữ nguyên vị trí nút; version trên heading/tiêu đề cửa sổ, tooltip và menu khay lấy chung từ Cargo; fade hai chiều rõ ↔ mờ và animation chiều cao mở rộng ↔ thu gọn; toast compact tự mờ nền 10%/nội dung 50% sau arrival 7 giây hoặc hết hover 2 giây, hover/expanded khôi phục độ rõ; tên người gửi in đậm và @mention highlight trong compact/expanded; gom toast theo hội thoại; compact viewport khoảng 5 preview mới nhất, tối đa 3 rendered lines mỗi tin với literal `...` khi cắt; cả hai mode có cap chiều cao/history scrollbar và chỉ dẫn tin cũ; click-to-expand và form/lưu credential `.env`; công cụ ngoài app đo CPU/RAM live trên Windows.
 
 ## Kiến trúc và target
@@ -80,7 +80,7 @@ Thư mục `%LOCALAPPDATA%\ZrustNotifyCpui\state` (fallback temp nếu không c�
 
 ### Credential `.env` tách khỏi replay state
 
-`src/settings.rs` là module library đa nền tảng, không thêm dependency hoặc mutate/read process environment. Startup và **Lưu .env** dùng `current_exe().parent()/.env`, không tìm ở CWD/thư mục cha. Không có executable path thì không fallback. Bản deploy: `%LOCALAPPDATA%\ZrustNotifyCpui\.env`; bản dist: `D:/Code/zrust-notify-cpui/dist/.env`.
+`src/settings.rs` là module library đa nền tảng, không thêm dependency hoặc mutate/read process environment. Startup và **Lưu .env** dùng `current_exe().parent()/.env`, không tìm ở CWD/thư mục cha. Không có executable path thì không fallback. Bản deploy: `.env` nằm cạnh executable (thư mục gợi ý `%LOCALAPPDATA%\ZaloToast\`); bản dist lịch sử: `D:/Code/zrust-notify-cpui/dist/.env`.
 **Nạp .env** là explicit import: hộp chọn file native của CPUI (không filter extension để chọn được dotfile), kết quả đưa nguyên đường dẫn vào cùng `settings::load`. Hủy/không có kết quả giữ form; file không đọc được hoặc sai cú pháp fail toàn bộ trước khi apply. Import không tự lưu/ghi đè; nút **Lưu .env** sau đó mới ghi về đường dẫn cạnh executable.
 
 | Key | Mặc định nếu thiếu trong file hợp lệ |

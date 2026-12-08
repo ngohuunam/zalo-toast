@@ -60,10 +60,10 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Package source **0.1.2** là đợt merge UI; việc đổi version không tự tạo release.
-2. Chạy `Zrust.NotifyCpui.exe` (build Cargo trực tiếp tạo `zrust-notify-cpui.exe`).
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản mới nhất là **0.1.3**.
+2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
-> Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZrustNotifyCpui\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
+> Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
 
 ## Cách dùng
 
@@ -107,11 +107,12 @@ CPUI ghim bất biến tại rev **`ba175f0fcb75f94c045a3ac5a3b1d82173d5220f`** 
 
 ## Changelog
 
+- **0.1.3** — 2026-12-08 — tự cập nhật từ GitHub Releases (kiểm tra lúc khởi động và mỗi 6 giờ, xác thực SHA-256 trước khi thay exe) và đổi tên file phát hành sang `ZaloToast.exe` / `ZaloToast-v<version>-windows-x86_64.zip`.
 - **0.1.2** — 2026-12-08 — hợp nhất UI line: settings `.env`, grouped toast/history, mention, animation/hover/dedupe, chọn màn hình, tự kết nối ẩn và resource monitor; giữ react/quote/`can_reply`/lỗi 119 của main.
 - **0.1.1** — 2026-12-08 — react/quote, trạng thái hội thoại, xử lý lỗi 119 và CI/CD/GitHub Release đầu tiên.
 - **0.1.0** — 2026-12-06 — bản CPUI đầu tiên: popup tự vẽ, trả lời trên thẻ, khay và engine zbus/1.
 
-Tự cập nhật được dời sang **0.1.3**, không thuộc 0.1.2 và chưa được nghiệm thu trong job merge này. Chi tiết: [CHANGELOG.md](CHANGELOG.md).
+Chi tiết: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
