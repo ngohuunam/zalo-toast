@@ -1,6 +1,18 @@
 use super::*;
 use cpui::{Context, Offscreen};
 
+// CPUI exports ordinary ui.text as Role::Label/value, not a control label.
+// Compare the complete value so newlines and trailing spaces remain significant.
+fn assert_static_text(tree: &cpui::accesskit::TreeUpdate, expected: &str) {
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.role() == cpui::accesskit::Role::Label
+                && node.value() == Some(expected)),
+        "missing static text {expected:?}"
+    );
+}
+
 fn fields_restricted(text: &str) -> Message {
     let mut msg = message(text);
     msg.interaction = Some(zrust_notify_cpui::engine::Interaction {
@@ -30,12 +42,13 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         n.role(),
         cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
     )));
-    for label in ["✕", "Cảm xúc…", "restricted body"] {
+    for label in ["✕", "Cảm xúc…"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
         );
     }
+    assert_static_text(&tree, "restricted body");
     app.0.popup_mgr.add(message("legacy body"));
     settle(&mut app, &mut context);
     let tree = context.accessibility();
@@ -303,12 +316,13 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
                 allowed
             );
         }
-        for label in ["Cảm xúc…", "heart", "pray", "✕", "visible body"] {
+        for label in ["Cảm xúc…", "heart", "pray", "✕"] {
             assert!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 "missing {label}"
             );
         }
+        assert_static_text(&tree, "visible body");
         assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "  retained draft  ");
     }
 }
@@ -376,7 +390,7 @@ fn main_accessibility_uses_effective_target_and_retains_exact_error_and_retry_la
                     .any(|(_, n)| n.label() == Some("Huỷ trích dẫn")),
                 quoted
             );
-            assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(ERROR)));
+            assert_static_text(&tree, ERROR);
             assert_eq!(app.0.reply_text, "  retained  ");
         }
     }
@@ -398,7 +412,8 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
         context.frame(&mut target, &mut app);
     }
     let tree = context.accessibility();
-    for label in [ERROR, "Gửi lại", "Cảm xúc…"] {
+    assert_static_text(&tree, ERROR);
+    for label in ["Gửi lại", "Cảm xúc…"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"

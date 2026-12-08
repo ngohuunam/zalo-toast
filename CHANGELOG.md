@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Windows CI accessibility assertions (2026-12-08, unreleased)
+
+- Fix four app tests to inspect ordinary CPUI text as `Role::Label` with an exact `value()`, while retaining `label()` assertions for controls. CPUI revision `d16c826f` deliberately uses these separate properties; the failing tests queried control labels for message bodies and errors.
+- Preserve full body/error assertions, including multiline API_ERROR 119 text and trailing spaces. No rendering, reply permissions, retry behavior, workflow, dependency or version changes.
+- Investigation and verification evidence: `docs/CI-ACCESSIBILITY-20261208.md`; original test and changelog backups use `.bak-20261208-cifix`.
+
 ### Issue #1 — ACT + FIELDS (2026-12-08 work batch, unreleased)
 
 - ACT: preserve original message/client IDs and trustworthy text quote metadata; add reaction and quoted-reply actions with sending/success/error UI, operation-specific idempotency and explicit uncertain-operation retry. Missing quote IDs/metadata never silently degrade to plain send. The verified `data.response.msgId == "0"` means nondelivery, retains the draft and does not auto-retry; other opaque successful envelopes do not prove delivery.
