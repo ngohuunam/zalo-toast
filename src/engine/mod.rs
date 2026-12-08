@@ -23,6 +23,9 @@ pub use state::DurableState;
 use http::{Client, Exchange};
 use sse::RecvErr;
 
+/// Emitted only after the SSE response status and content type are validated.
+pub const STATUS_CONNECTED: &str = "Connected to the message bus.";
+
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +55,8 @@ pub struct Message {
     pub conversation_name: String,
     pub sender: String,
     pub text: String,
+    /// Validated UTF-8 byte ranges in `text`; wire offsets are UTF-16 units.
+    pub mentions: Vec<std::ops::Range<usize>>,
     pub message_id: String,
     /// Original identifiers; never derive the client ID from the timestamp.
     pub msg_id: String,
@@ -131,6 +136,7 @@ impl Message {
             quote_ts: String::new(),
             quote_content: String::new(),
             quote_ttl: 0,
+            mentions: Vec::new(),
             message_id,
             is_group,
             timestamp,
@@ -140,6 +146,19 @@ impl Message {
             route_conversation,
             namespace,
         }
+    }
+
+    /// Conversation identity includes the receiving session, never the sender's label.
+    pub(crate) fn same_conversation(&self, other: &Self) -> bool {
+        !self.account.is_empty()
+            && !self.conversation_id.is_empty()
+            && self.account == other.account
+            && self.conversation_id == other.conversation_id
+            && self.is_group == other.is_group
+            && self.namespace == other.namespace
+            && self.route == other.route
+            && self.route_account == other.route_account
+            && self.route_conversation == other.route_conversation
     }
 
     /// A message with no reply provenance (display and tests only).
@@ -162,6 +181,7 @@ impl Message {
             conversation_name: conversation_name.to_string(),
             sender: sender.to_string(),
             text: text.to_string(),
+            mentions: Vec::new(),
             message_id: message_id.to_string(),
             msg_id: message_id.to_string(),
             cli_msg_id: String::new(),
@@ -644,7 +664,7 @@ impl Session {
             ));
         }
         on_connected();
-        status("Connected to the message bus.");
+        status(STATUS_CONNECTED);
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
             self.handle_frame(id, data, on_message, status)
         };

@@ -1,5 +1,5 @@
 //! Small Win32 helpers shared by the app and tray modules:
-//! single-instance mutex, window lookup, the primary work area,
+//! single-instance mutex, window lookup, monitor bounds/work areas,
 //! local-time formatting and the process integrity level (used by
 //! the tray-failure hint).
 
@@ -7,14 +7,20 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, RECT, SYSTEMTIME,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, LPARAM, RECT,
+    SYSTEMTIME,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TokenIntegrityLevel, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
+    FindWindowExW, FindWindowW, PostMessageW, SystemParametersInfoW, HWND_MESSAGE,
+    MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
 };
 
 /// UTF-16 string with a terminating NUL, for Win32 W APIs. Embedded
@@ -44,7 +50,10 @@ pub fn create_mutex(name: &str) -> (HANDLE, bool) {
 pub fn post_to_window(class: &str, msg: u32) -> bool {
     let w = wide(class);
     unsafe {
-        let h = FindWindowW(w.as_ptr(), null_mut());
+        let mut h = FindWindowExW(HWND_MESSAGE, null_mut(), w.as_ptr(), null_mut());
+        if h.is_null() {
+            h = FindWindowW(w.as_ptr(), null_mut());
+        }
         if h.is_null() {
             false
         } else {
@@ -53,23 +62,92 @@ pub fn post_to_window(class: &str, msg: u32) -> bool {
     }
 }
 
-/// The primary monitor's work area in physical pixels:
-/// (left, top, right, bottom).
-pub fn work_area() -> Option<(i32, i32, i32, i32)> {
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+pub struct Monitor {
+    pub device: String,
+    pub work_area: (i32, i32, i32, i32),
+    pub primary: bool,
+}
+
+/// Enumerate current displays rather than retaining handles across hot-plug/DPI changes.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo) != 0 {
+            let end = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let rc = info.monitorInfo.rcMonitor;
+            let work = info.monitorInfo.rcWork;
+            if rc.right > rc.left
+                && rc.bottom > rc.top
+                && work.left >= rc.left
+                && work.top >= rc.top
+                && work.right <= rc.right
+                && work.bottom <= rc.bottom
+                && work.right > work.left
+                && work.bottom > work.top
+            {
+                (*(data as *mut Vec<Monitor>)).push(Monitor {
+                    device: String::from_utf16_lossy(&info.szDevice[..end]),
+                    work_area: (work.left, work.top, work.right, work.bottom),
+                    primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                });
+            }
+        }
+        1
+    }
+    let mut result: Vec<Monitor> = Vec::new();
     let ok = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0)
+        EnumDisplayMonitors(
+            null_mut(),
+            std::ptr::null(),
+            Some(collect),
+            &mut result as *mut Vec<Monitor> as LPARAM,
+        )
     };
     if ok == 0 {
-        None
-    } else {
-        Some((rc.left, rc.top, rc.right, rc.bottom))
+        result.clear();
     }
+    result.sort_by(|a, b| a.device.cmp(&b.device));
+    result
+}
+
+/// A missing/disconnected selection falls back to primary without losing the saved choice.
+pub fn selected_monitor<'a>(monitors: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
+    monitors
+        .iter()
+        .find(|m| m.device == device)
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+}
+
+pub fn next_monitor<'a>(monitors: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
+    let current = selected_monitor(monitors, device)?;
+    let index = monitors.iter().position(|m| m.device == current.device)?;
+    Some(&monitors[(index + 1) % monitors.len()])
+}
+
+/// Bootstrap only; use the actual window scale once CPUI reports it.
+pub fn system_scale_factor() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+/// Selected monitor work area in physical pixels: (left, top, right, bottom).
+pub fn work_area(device: &str) -> Option<(i32, i32, i32, i32)> {
+    selected_monitor(&monitors(), device).map(|m| m.work_area)
 }
 
 /// Windows' Accessibility → Animation effects preference. Fail closed: if the
@@ -159,5 +237,109 @@ pub fn integrity_rid() -> Option<u32> {
         }
         let rid_ptr = sid.add(8 + 4 * (count - 1)) as *const u32;
         Some(u32::from_le(*rid_ptr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_selection_cycles_and_falls_back_without_using_enumeration_indices() {
+        let mut displays = vec![
+            Monitor {
+                device: "left".to_string(),
+                work_area: (-1920, -200, 0, 840),
+                primary: false,
+            },
+            Monitor {
+                device: "primary".to_string(),
+                work_area: (0, 0, 2560, 1400),
+                primary: true,
+            },
+        ];
+        assert_eq!(selected_monitor(&displays, "").unwrap().device, "primary");
+        assert_eq!(next_monitor(&displays, "").unwrap().device, "left");
+        assert_eq!(next_monitor(&displays, "left").unwrap().device, "primary");
+        assert_eq!(
+            selected_monitor(&displays, "left").unwrap().work_area,
+            (-1920, -200, 0, 840)
+        );
+        displays.reverse();
+        assert_eq!(selected_monitor(&displays, "left").unwrap().device, "left");
+        displays.retain(|m| m.primary);
+        assert_eq!(
+            selected_monitor(&displays, "left").unwrap().device,
+            "primary"
+        );
+        assert_eq!(next_monitor(&displays, "left").unwrap().device, "primary");
+        displays[0].primary = false;
+        assert_eq!(
+            selected_monitor(&displays, "missing").unwrap().device,
+            "primary"
+        );
+        assert!(selected_monitor(&[], "left").is_none());
+        assert!(next_monitor(&[], "left").is_none());
+    }
+
+    #[test]
+    fn native_monitor_enumeration_has_valid_device_names_and_work_areas() {
+        assert!(system_scale_factor().is_finite() && system_scale_factor() > 0.0);
+        let displays = monitors();
+        assert!(!displays.is_empty(), "Windows returned no displays");
+        assert_eq!(displays.iter().filter(|m| m.primary).count(), 1);
+        for monitor in &displays {
+            let (left, top, right, bottom) = monitor.work_area;
+            assert!(!monitor.device.is_empty());
+            assert!(right > left && bottom > top);
+            println!(
+                "{}: work_area={:?}, primary={}",
+                monitor.device, monitor.work_area, monitor.primary
+            );
+            assert_eq!(work_area(&monitor.device), Some(monitor.work_area));
+        }
+    }
+
+    #[test]
+    fn posts_to_message_only_windows_used_by_the_tray() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassExW,
+            UnregisterClassW, MSG, PM_REMOVE, WM_APP, WNDCLASSEXW,
+        };
+        let name = format!("ZrustNotifyCpui.TestPost.{}", std::process::id());
+        let class = wide(&name);
+        unsafe {
+            let instance = GetModuleHandleW(null_mut());
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassExW(&wc), 0);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let posted = post_to_window(&name, WM_APP + 100);
+            let mut msg: MSG = std::mem::zeroed();
+            let received = PeekMessageW(&mut msg, hwnd, WM_APP + 100, WM_APP + 100, PM_REMOVE);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), instance);
+            assert!(posted, "message-only tray window was not found");
+            assert_ne!(received, 0);
+            assert_eq!(msg.message, WM_APP + 100);
+        }
     }
 }
