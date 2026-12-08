@@ -1,8 +1,14 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại vẫn là **0.1.0**; mục Unreleased không phải một bản phát hành mới.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.1** (GitHub Release đầu tiên, 2026-12-08).
 
-## [Unreleased]
+## [0.1.1] — 2026-12-08
+
+### CI/CD + CPUI bump (2026-12-08)
+
+- Thêm GitHub Actions: `ci.yml` (cargo test --release trên windows-latest cho push/PR) và `release.yml` (gắn tag `v*`: kiểm tag khớp version, test, build exe, đóng zip `Zrust.NotifyCpui.exe` + README, tạo GitHub Release). Bản 0.1.1 là GitHub Release đầu tiên của app.
+- CPUI rev `d16c826f` → `f6a9c89a` (cpui 0.1.4-dev, upstream DEEIX-AI/cpui HEAD, gồm `Ui::take_key`); Cargo.lock tạo lại tương ứng. CI trên baseline mới: lib 60/0, app Windows 22/0 (run 47969187363).
+
 
 ### Windows CI accessibility assertions (2026-12-08, unreleased)
 
