@@ -12,6 +12,9 @@ mod tray;
 mod winutil;
 
 #[cfg(windows)]
+const APP_TITLE: &str = concat!("Zrust Notify CPUI v", env!("CARGO_PKG_VERSION"));
+
+#[cfg(windows)]
 fn main() {
     app::run();
 }

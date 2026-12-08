@@ -1,0 +1,146 @@
+use super::*;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zrust-settings-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join(".env")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn missing_file_and_empty_file_use_defaults() {
+    let temp = Temp::new();
+    assert!(load(&temp.path()).unwrap().is_none());
+    fs::write(temp.path(), "# empty\n").unwrap();
+    assert!(load(&temp.path()).unwrap().unwrap() == Settings::default());
+}
+
+#[test]
+fn roundtrip_preserves_all_fields_blank_filters_and_http_choice() {
+    let temp = Temp::new();
+    let mut original = Settings {
+        node_url: "http://192.168.1.2:8790/prefix".to_string(),
+        token: "synthetic-test-only".to_string(),
+        account: String::new(),
+        thread: String::new(),
+        trust_http: true,
+        monitor: r"\\.\DISPLAY2".to_string(),
+    };
+    save(&temp.path(), &original).unwrap();
+    assert!(load(&temp.path()).unwrap().unwrap() == original);
+    original.account = "account".to_string();
+    original.thread = "conversation".to_string();
+    original.trust_http = false;
+    save(&temp.path(), &original).unwrap();
+    assert!(load(&temp.path()).unwrap().unwrap() == original);
+}
+
+#[test]
+fn escaping_roundtrips_quotes_backslashes_dollars_hash_unicode_and_whitespace() {
+    let temp = Temp::new();
+    let original = Settings {
+        token: " quote\" slash\\ # hash $literal ${NO_EXPANSION} ' tab\tline\nreturn\r tiếng Việt "
+            .to_string(),
+        ..Settings::default()
+    };
+    save(&temp.path(), &original).unwrap();
+    assert!(load(&temp.path()).unwrap().unwrap() == original);
+}
+
+#[test]
+fn accepts_export_bom_crlf_comments_single_quotes_and_last_duplicate() {
+    let parsed = parse("\u{feff}export ZRUST_NOTIFY_NODE_URL = 'https://example.test/a#b' # note\r\nZRUST_NOTIFY_TOKEN=first\r\nZRUST_NOTIFY_TOKEN=second#literal # comment\r\nZRUST_NOTIFY_ACCOUNT_ID=''\r\nZRUST_NOTIFY_TRUST_PRIVATE_HTTP=true\r\n").unwrap();
+    assert_eq!(parsed.node_url, "https://example.test/a#b");
+    assert_eq!(parsed.token, "second#literal");
+    assert!(parsed.account.is_empty());
+    assert!(parsed.trust_http);
+}
+
+#[test]
+fn save_preserves_other_variables_and_comments_exactly_and_removes_duplicate_app_keys() {
+    let temp = Temp::new();
+    let unrelated = "# retain comments\r\nOTHER=\"value # literal\"\r\nexport CUSTOM='${LITERAL}'\r\nUNKNOWN_WITHOUT_EQUALS\r\n";
+    fs::write(
+        temp.path(),
+        format!("{unrelated}ZRUST_NOTIFY_TOKEN=old\r\nexport ZRUST_NOTIFY_TOKEN=duplicate\r\n"),
+    )
+    .unwrap();
+    save(&temp.path(), &Settings::default()).unwrap();
+    let output = fs::read_to_string(temp.path()).unwrap();
+    assert!(output.starts_with(unrelated));
+    assert_eq!(output.matches("ZRUST_NOTIFY_TOKEN=").count(), 1);
+    save(&temp.path(), &Settings::default()).unwrap();
+    assert_eq!(fs::read_to_string(temp.path()).unwrap(), output);
+    assert_eq!(
+        fs::read_dir(&temp.0).unwrap().count(),
+        1,
+        "no leftover temporary credentials"
+    );
+}
+
+#[test]
+fn preserves_unrelated_last_line_without_newline() {
+    let temp = Temp::new();
+    fs::write(temp.path(), "OTHER=keep").unwrap();
+    save(&temp.path(), &Settings::default()).unwrap();
+    assert!(fs::read_to_string(temp.path())
+        .unwrap()
+        .starts_with("OTHER=keep\n"));
+}
+
+#[test]
+fn malformed_app_values_do_not_load_or_overwrite_and_errors_never_echo_values() {
+    let temp = Temp::new();
+    for input in [
+        "ZRUST_NOTIFY_TOKEN=\"synthetic-private-value",
+        "ZRUST_NOTIFY_TOKEN=\"synthetic-private-value\"junk",
+        "ZRUST_NOTIFY_TOKEN=\"synthetic-private-value\\q\"",
+        "ZRUST_NOTIFY_TOKEN synthetic-private-value",
+        "ZRUST_NOTIFY_TRUST_PRIVATE_HTTP=synthetic-private-value",
+    ] {
+        fs::write(temp.path(), input).unwrap();
+        let error = load(&temp.path()).err().expect("corrupt app key must fail");
+        assert!(!error.contains("synthetic-private-value"));
+        assert!(save(&temp.path(), &Settings::default()).is_err());
+        assert_eq!(fs::read_to_string(temp.path()).unwrap(), input);
+    }
+}
+
+#[test]
+fn non_utf8_and_unreadable_paths_fail_without_replacing_existing_data() {
+    let temp = Temp::new();
+    fs::write(temp.path(), [0xff, 0xfe]).unwrap();
+    assert!(load(&temp.path()).is_err());
+    assert!(save(&temp.path(), &Settings::default()).is_err());
+    assert_eq!(fs::read(temp.path()).unwrap(), [0xff, 0xfe]);
+    assert!(load(&temp.0).is_err());
+    assert!(save(&temp.0, &Settings::default()).is_err());
+    assert!(save(&temp.0.join("missing").join(".env"), &Settings::default()).is_err());
+}
+
+#[test]
+fn resolves_next_to_executable_not_working_directory() {
+    assert_eq!(
+        path_for_executable(Path::new("deploy/Zrust.NotifyCpui.exe")),
+        Some(PathBuf::from("deploy/.env"))
+    );
+}

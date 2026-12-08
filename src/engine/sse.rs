@@ -190,6 +190,46 @@ fn id_field(m: &Value, key: &str) -> String {
     String::new()
 }
 
+fn mention_ranges(msg: &Value, text: &str) -> Vec<std::ops::Range<usize>> {
+    let Some(mentions) = msg.get("mentions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    // Zalo positions count UTF-16 units. A position inside a surrogate pair is
+    // invalid; never use wire offsets directly to slice a UTF-8 Rust string.
+    let mut units = 0;
+    let mut boundaries = vec![(0, 0)];
+    for (byte, c) in text.char_indices() {
+        units += c.len_utf16();
+        boundaries.push((units, byte + c.len_utf8()));
+    }
+    let mut ranges: Vec<_> = mentions
+        .iter()
+        .filter_map(|mention| {
+            let pos = usize::try_from(mention.get("pos")?.as_u64()?).ok()?;
+            let len = usize::try_from(mention.get("len")?.as_u64()?).ok()?;
+            let end = pos.checked_add(len)?;
+            let start = boundaries
+                .binary_search_by_key(&pos, |&(unit, _)| unit)
+                .ok()?;
+            let end = boundaries
+                .binary_search_by_key(&end, |&(unit, _)| unit)
+                .ok()?;
+            let range = boundaries[start].1..boundaries[end].1;
+            (len > 1 && text.get(range.clone())?.starts_with('@')).then_some(range)
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut end = 0;
+    ranges.retain(|range| {
+        if range.start < end {
+            return false;
+        }
+        end = range.end;
+        true
+    });
+    ranges
+}
+
 impl Session {
     /// Handle one SSE frame. Mirrors the Go build's handleFrame step by
     /// step, including which failures are fatal (no acknowledgement) and
@@ -337,6 +377,7 @@ impl Session {
         if name.is_empty() {
             name = conversation.clone();
         }
+        let mentions = mention_ranges(&msg, &text);
         let mut message = Message::incoming(
             account.clone(),
             conversation.clone(),
@@ -376,6 +417,7 @@ impl Session {
         {
             message.quote_msg_type = Some(1);
         }
+        message.mentions = mentions;
         if on_message(message).is_err() {
             return Err(failure(
                 "DELIVERY",

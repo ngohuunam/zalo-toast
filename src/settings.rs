@@ -1,0 +1,223 @@
+//! Explicit, local dotenv persistence. Never reads or mutates process variables.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const KEYS: [&str; 6] = [
+    "ZRUST_NOTIFY_NODE_URL",
+    "ZRUST_NOTIFY_TOKEN",
+    "ZRUST_NOTIFY_ACCOUNT_ID",
+    "ZRUST_NOTIFY_CONVERSATION_ID",
+    "ZRUST_NOTIFY_TRUST_PRIVATE_HTTP",
+    "ZRUST_NOTIFY_MONITOR",
+];
+
+// Deliberately no Debug: credentials must not end up in diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub node_url: String,
+    pub token: String,
+    pub account: String,
+    pub thread: String,
+    pub trust_http: bool,
+    pub monitor: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            node_url: "http://127.0.0.1:8790".to_string(),
+            token: String::new(),
+            account: String::new(),
+            thread: String::new(),
+            trust_http: false,
+            monitor: String::new(),
+        }
+    }
+}
+
+/// Stable for shortcuts and tray startup, independent of the working directory.
+pub fn path_for_executable(executable: &Path) -> Option<PathBuf> {
+    executable.parent().map(|dir| dir.join(".env"))
+}
+
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim().strip_prefix('\u{feff}').unwrap_or(line.trim());
+    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+fn value(raw: &str) -> Result<String, &'static str> {
+    let quote = raw.chars().next();
+    if quote != Some('"') && quote != Some('\'') {
+        let end = raw
+            .char_indices()
+            .find(|(i, c)| *c == '#' && (*i == 0 || raw[..*i].ends_with(char::is_whitespace)))
+            .map(|(i, _)| i)
+            .unwrap_or(raw.len());
+        return Ok(raw[..end].trim_end().to_string());
+    }
+    let quote = quote.unwrap();
+    let mut chars = raw[1..].char_indices();
+    let mut result = String::new();
+    while let Some((i, c)) = chars.next() {
+        if c == quote {
+            let tail = raw[1 + i + c.len_utf8()..].trim_start();
+            return if tail.is_empty() || tail.starts_with('#') {
+                Ok(result)
+            } else {
+                Err(".env có giá trị sai định dạng; không nạp hoặc ghi đè.")
+            };
+        }
+        if quote == '"' && c == '\\' {
+            result.push(match chars.next().map(|(_, c)| c) {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('\\') => '\\',
+                Some('"') => '"',
+                Some('$') => '$',
+                _ => return Err(".env có escape không hỗ trợ; không nạp hoặc ghi đè."),
+            });
+        } else {
+            result.push(c);
+        }
+    }
+    Err(".env thiếu dấu đóng nháy; không nạp hoặc ghi đè.")
+}
+
+fn parse(input: &str) -> Result<Settings, &'static str> {
+    let mut settings = Settings::default();
+    for line in input.lines() {
+        let Some((key, raw)) = assignment(line) else {
+            if KEYS.iter().any(|key| {
+                let line = line
+                    .trim_start()
+                    .strip_prefix("export ")
+                    .unwrap_or(line.trim_start());
+                line.starts_with(key)
+                    && line[key.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+            }) {
+                return Err(".env có dòng cấu hình sai; không nạp hoặc ghi đè.");
+            }
+            continue;
+        };
+        if !KEYS.contains(&key) {
+            continue;
+        }
+        let decoded = value(raw)?;
+        match key {
+            "ZRUST_NOTIFY_NODE_URL" => settings.node_url = decoded,
+            "ZRUST_NOTIFY_TOKEN" => settings.token = decoded,
+            "ZRUST_NOTIFY_ACCOUNT_ID" => settings.account = decoded,
+            "ZRUST_NOTIFY_CONVERSATION_ID" => settings.thread = decoded,
+            "ZRUST_NOTIFY_TRUST_PRIVATE_HTTP" => {
+                settings.trust_http = match decoded.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(".env yêu cầu HTTP là true hoặc false; không nạp hoặc ghi đè.")
+                    }
+                }
+            }
+            "ZRUST_NOTIFY_MONITOR" => settings.monitor = decoded,
+            _ => unreachable!(),
+        }
+    }
+    Ok(settings)
+}
+
+fn read(path: &Path) -> Result<Option<String>, &'static str> {
+    match fs::read_to_string(path) {
+        Ok(input) => Ok(Some(input)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Không đọc được .env (quyền truy cập hoặc UTF-8 không hợp lệ)."),
+    }
+}
+
+/// Missing files are normal; a corrupt file is never partially applied.
+pub fn load(path: &Path) -> Result<Option<Settings>, &'static str> {
+    read(path)?.map(|input| parse(&input)).transpose()
+}
+
+fn quoted(input: &str) -> String {
+    let mut result = String::from("\"");
+    for c in input.chars() {
+        match c {
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            '$' => result.push_str("\\$"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            _ => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+
+/// Replace only our keys, preserving all other lines verbatim. Validate
+/// first, then write alongside the destination and atomically replace it.
+pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
+    let input = read(path)?.unwrap_or_default();
+    parse(&input)?;
+    let mut output = String::new();
+    for line in input.split_inclusive('\n') {
+        if !assignment(line).is_some_and(|(key, _)| KEYS.contains(&key)) {
+            output.push_str(line);
+        }
+    }
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    let http = settings.trust_http.to_string();
+    for (key, value) in KEYS.iter().zip([
+        settings.node_url.as_str(),
+        settings.token.as_str(),
+        settings.account.as_str(),
+        settings.thread.as_str(),
+        http.as_str(),
+        settings.monitor.as_str(),
+    ]) {
+        output.push_str(&format!("{}={}\n", key, quoted(value)));
+    }
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = format!(
+        ".env.{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp = path.with_file_name(name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp)
+        .map_err(|_| "Không tạo được file tạm .env; chưa lưu.")?;
+    let result = (|| {
+        file.write_all(output.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("Không lưu được .env; file cũ được giữ nguyên.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
