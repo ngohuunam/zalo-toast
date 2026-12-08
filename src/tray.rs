@@ -18,9 +18,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, IDI_ASTERISK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WNDCLASSEXW, WNDPROC,
+    GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_RIGHTBUTTON,
+    WM_COMMAND, WM_DESTROY, WNDCLASSEXW, WNDPROC,
 };
 
 use crate::app::{AppMsg, Bus};
@@ -112,6 +112,10 @@ fn run(ready: mpsc::Sender<Result<(), String>>) {
             return;
         }
         let mut data = icon_data(hwnd);
+        data.hIcon = crate::app_icon::tray_icon();
+        if !data.hIcon.is_null() {
+            data.uFlags |= NIF_ICON;
+        }
         if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             let _ = ready.send(Err(format!(
                 "Shell_NotifyIcon bị từ chối (lỗi {})",
@@ -134,9 +138,9 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
     data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uFlags = NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = MSG_TRAY;
-    data.hIcon = unsafe { LoadIconW(null_mut(), IDI_ASTERISK) };
+
     let tip = wide(&format!("{} — nhấp đúp để mở", crate::APP_TITLE));
     let n = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..n].copy_from_slice(&tip[..n]);

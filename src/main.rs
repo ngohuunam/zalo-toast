@@ -7,6 +7,10 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod app_icon;
+#[cfg(windows)]
+mod pe_icon;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod winutil;

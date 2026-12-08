@@ -88,11 +88,17 @@ fn dark_theme() -> Theme {
 }
 
 fn main_options() -> Options {
-    Options::new(crate::APP_TITLE)
+    let options = Options::new(crate::APP_TITLE)
         .size(720.0, 680.0)
         .min_size(430.0, 500.0)
         .appearance(Appearance::Dark)
-        .themes(dark_theme(), dark_theme())
+        .themes(dark_theme(), dark_theme());
+    let icon = crate::app_icon::window_icon_rgba(32)
+        .and_then(|icon| cpui::Bitmap::from_rgba(icon.width, icon.height, icon.rgba));
+    match icon {
+        Some(icon) => options.icon(icon),
+        None => options,
+    }
 }
 
 fn popup_options(bounds: Option<(i32, i32, i32, i32)>, scale: f32) -> Options {
