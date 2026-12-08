@@ -731,6 +731,17 @@ impl Manager {
         self.changed();
     }
 
+    /// Dismiss all cards except replies currently being delivered.
+    /// Their draft, quote target and in-flight state remain owned by the manager.
+    pub fn dismiss_all_except_sending(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.cards.retain(|c| c.status == Status::Sending);
+            g.overflow = 0;
+        }
+        self.changed();
+    }
+
     /// Drop every card and make later adds no-ops.
     pub fn close(&self) {
         {

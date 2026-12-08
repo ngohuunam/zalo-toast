@@ -844,6 +844,52 @@ fn demo_send_never_touches_network() {
 }
 
 #[test]
+fn dismiss_all_except_sending_preserves_draft_quote_and_resets_overflow() {
+    let m = Manager::new(None);
+    for key in ["idle-a", "idle-b", "idle-c", "idle-d"] {
+        m.add(test_message(key));
+    }
+
+    let sending_message = row_message("sending");
+    let sending_id = m.add(sending_message.clone());
+    let quote_target = row_message("quote-target");
+    assert_eq!(m.add(quote_target.clone()), sending_id);
+    let draft = "  giữ bản nháp\nnguyên văn  ";
+    m.set_draft(sending_id, draft);
+    m.set_quote_message(sending_id, &quote_target);
+    assert_eq!(
+        m.begin_send(sending_id).unwrap().1,
+        "giữ bản nháp\nnguyên văn"
+    );
+
+    // Overflow is still reset as it was for the old bulk clear.
+    m.add(test_message("overflow"));
+    assert_eq!(m.overflow(), 1);
+    m.dismiss_all_except_sending();
+
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, sending_id);
+    assert_eq!(cards[0].status, Status::Sending);
+    assert_eq!(cards[0].draft, draft);
+    assert!(cards[0].quoted);
+    assert_eq!(cards[0].quote_message(), &quote_target);
+    assert_eq!(m.overflow(), 0);
+}
+
+#[test]
+fn dismiss_all_except_sending_without_sending_clears_every_card() {
+    let m = Manager::new(None);
+    for index in 0..=MAX_CARDS {
+        m.add(test_message(&index.to_string()));
+    }
+    assert_eq!(m.overflow(), 1);
+    m.dismiss_all_except_sending();
+    assert!(m.snapshot().is_empty());
+    assert_eq!(m.overflow(), 0);
+}
+
+#[test]
 fn clear_and_close() {
     let m = Manager::new(None);
     m.add(test_message("a"));

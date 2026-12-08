@@ -777,6 +777,202 @@ fn dismiss_all_visibility_tracks_live_conversation_count() {
 }
 
 #[test]
+fn dismiss_all_keeps_sending_card_visible_and_preserves_its_draft_and_quote() {
+    let mut app = popup();
+    let mut sending = Message::display_only(
+        "acct",
+        "sending-room",
+        "Chat",
+        "Alice",
+        "sending body",
+        "sending",
+        true,
+        0,
+    );
+    sending.msg_id = "sending".into();
+    sending.cli_msg_id = "client-sending".into();
+    sending.owner_uid = "sender".into();
+    sending.quote_content = sending.text.clone();
+    sending.quote_msg_type = Some(1);
+    sending.quote_ts = "1795970058546".into();
+    let sending_id = app.0.popup_mgr.add(sending.clone());
+    let mut quote_target = sending.clone();
+    quote_target.message_id = "quote-target".into();
+    quote_target.msg_id = "quote-target".into();
+    quote_target.cli_msg_id = "client-quote-target".into();
+    quote_target.text = "quoted body".into();
+    quote_target.quote_content = quote_target.text.clone();
+    assert_eq!(app.0.popup_mgr.add(quote_target.clone()), sending_id);
+    let draft = "  preserve this draft  ";
+    app.0.popup_mgr.set_draft(sending_id, draft);
+    app.0.popup_mgr.set_quote_message(sending_id, &quote_target);
+    assert!(app.0.popup_mgr.begin_send(sending_id).is_some());
+
+    for (conversation, text, message_id) in [
+        ("idle-room-a", "idle one", "idle-a"),
+        ("idle-room-b", "idle two", "idle-b"),
+    ] {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            conversation,
+            "Chat",
+            "Bob",
+            text,
+            message_id,
+            false,
+            0,
+        ));
+    }
+    assert_eq!(app.0.popup_mgr.snapshot().len(), 3);
+
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Tắt hết")));
+    click_label(&mut app, &mut context, &mut target, "Tắt hết");
+    let _ = settle(&mut app, &mut context);
+
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, sending_id);
+    assert_eq!(cards[0].status, CardStatus::Sending);
+    assert_eq!(cards[0].draft, draft);
+    assert!(cards[0].quoted);
+    assert_eq!(cards[0].quote_message(), &quote_target);
+    assert_eq!(app.0.toasts.items.len(), 1);
+    assert_eq!(app.0.toasts.items[0].card.id, sending_id);
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Tắt hết")));
+    drop(target);
+}
+
+#[test]
+fn dismiss_all_keeps_sending_card_through_send_success_and_119_failure() {
+    for fail_send in [false, true] {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let reply: zrust_notify_cpui::cards::QuoteSendFunc = Arc::new(move |_, _, _, quoted| {
+            assert!(quoted);
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            if fail_send {
+                Err(failure(
+                    "API_ERROR",
+                    "API_ERROR: 119 nguyên văn\nDòng hai  ",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        let mgr = Arc::new(Manager::with_actions(Some(reply), None));
+        mgr.set_defer_completion(true);
+        let mut app = popup();
+        app.0.popup_mgr = mgr.clone();
+
+        let mut sending = Message::display_only(
+            "acct",
+            "sending-room",
+            "Chat",
+            "Alice",
+            "sending body",
+            "sending",
+            false,
+            0,
+        );
+        sending.msg_id = "sending".into();
+        sending.cli_msg_id = "client-sending".into();
+        sending.owner_uid = "sender".into();
+        sending.quote_content = sending.text.clone();
+        sending.quote_msg_type = Some(1);
+        sending.quote_ts = "1795970058546".into();
+        let sending_id = mgr.add(sending.clone());
+        let mut quote_target = sending.clone();
+        quote_target.message_id = "quote-target".into();
+        quote_target.msg_id = "quote-target".into();
+        quote_target.cli_msg_id = "client-quote-target".into();
+        quote_target.text = "quoted body".into();
+        quote_target.quote_content = quote_target.text.clone();
+        assert_eq!(mgr.add(quote_target.clone()), sending_id);
+        let draft = "  preserve this draft  ";
+        mgr.set_draft(sending_id, draft);
+        mgr.set_quote_message(sending_id, &quote_target);
+        for (conversation, text, message_id) in [
+            ("idle-room-a", "idle one", "idle-a"),
+            ("idle-room-b", "idle two", "idle-b"),
+        ] {
+            mgr.add(Message::display_only(
+                "acct",
+                conversation,
+                "Chat",
+                "Bob",
+                text,
+                message_id,
+                false,
+                0,
+            ));
+        }
+        app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+        app.0.toasts.items[0].expanded = true;
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        click_label(&mut app, &mut context, &mut target, "Gửi");
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        target = settle(&mut app, &mut context);
+        click_label(&mut app, &mut context, &mut target, "Tắt hết");
+        let _ = settle(&mut app, &mut context);
+
+        let cards = mgr.snapshot();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, sending_id);
+        assert_eq!(cards[0].status, CardStatus::Sending);
+        assert_eq!(cards[0].draft, draft);
+        assert!(cards[0].quoted);
+        assert_eq!(cards[0].quote_message(), &quote_target);
+        assert_eq!(app.0.toasts.items.len(), 1);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        if fail_send {
+            while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(mgr.snapshot()[0].status, CardStatus::Failed);
+            target = settle(&mut app, &mut context);
+            let card = &mgr.snapshot()[0];
+            assert_eq!(card.draft, draft);
+            assert!(card.quoted);
+            assert_eq!(card.quote_message(), &quote_target);
+            assert_eq!(card.err, "API_ERROR: 119 nguyên văn\nDòng hai  ");
+            assert!(app.0.toasts.items[0].expanded);
+            assert_static_text(&context.accessibility(), &card.err);
+        } else {
+            while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+                let _ = settle(&mut app, &mut context);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            target = settle(&mut app, &mut context);
+            let card = &mgr.snapshot()[0];
+            assert_eq!(card.status, CardStatus::Succeeded);
+            assert!(card.draft.is_empty());
+            assert!(card.quoted);
+            assert_eq!(card.quote_message(), &quote_target);
+        }
+        drop(target);
+    }
+}
+
+#[test]
 fn single_toast_keeps_the_same_desktop_anchor_when_dismiss_all_is_hidden() {
     for button_height in [32.0, 48.0] {
         let mut app = popup();
@@ -1731,7 +1927,7 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
 }
 
 #[test]
-fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
+fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
     let mut context = static_context();
@@ -1768,7 +1964,7 @@ fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
     assert_eq!(card.message_count, before.message_count);
     assert_eq!(card.message.text, before.message.text);
     assert_eq!(app.0.editors.get(&id).map(String::as_str), Some(""));
-    assert!(app.0.toasts.items[0].expanded);
+    assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(app.0.popup_open, popup_open);
 }
 
@@ -1791,11 +1987,204 @@ fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
     }
     assert_eq!(app.0.popup_mgr.snapshot()[0].status, CardStatus::Failed);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft");
+    target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
     assert_eq!(app.0.editors[&id], "draft");
-    target = settle(&mut app, &mut context);
     click_label(&mut app, &mut context, &mut target, "✕");
     assert!(app.0.popup_mgr.snapshot().is_empty());
+}
+
+#[test]
+fn loading_icon_motion_uses_presentation_frames_and_is_static_without_motion() {
+    for (millis, glyph) in [(0, "◴"), (100, "◷"), (200, "◶"), (300, "◵"), (400, "◴")] {
+        assert_eq!(loading_glyph(Duration::from_millis(millis), true), glyph);
+        assert_eq!(loading_glyph(Duration::from_millis(millis), false), "◴");
+    }
+}
+
+#[test]
+fn loading_send_sync_catches_failure_even_when_sending_frame_was_skipped() {
+    let mgr = Manager::new(None);
+    let id = mgr.add(message("body"));
+    mgr.set_draft(id, "  exact draft  ");
+    let now = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), now, false);
+    stack.items[0].expanded = true;
+    assert!(mgr.begin_send(id).is_some());
+    // A callback may finish before presentation can observe Sending.
+    stack.items[0].expanded = false;
+    mgr.send_failed(id, &failure("NETWORK", "raw network error  "));
+    stack.sync(&mgr.snapshot(), now, false);
+    assert!(stack.items[0].expanded && stack.items[0].focus_editor);
+    assert_eq!(stack.items[0].card.draft, "  exact draft  ");
+    assert_eq!(stack.items[0].card.err, "raw network error  ");
+    // A dismissed error's expansion is not repeatedly forced open.
+    stack.items[0].expanded = false;
+    stack.sync(&mgr.snapshot(), now, false);
+    assert!(!stack.items[0].expanded);
+}
+
+fn assert_loading_icon_without_sending_text(tree: &cpui::accesskit::TreeUpdate) {
+    assert_static_text(tree, "◴");
+    for (_, node) in &tree.nodes {
+        for text in [node.value(), node.label()].into_iter().flatten() {
+            assert!(
+                !text.contains("Đang gửi"),
+                "loading must be icon-only: {text}"
+            );
+        }
+    }
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.value() == Some("◴"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_error() {
+    for (code, error) in [
+        ("API_ERROR", "API_ERROR: 119 nguyên văn\nDòng hai  "),
+        (
+            "NOT_DELIVERED",
+            "NOT_DELIVERED: chưa giao tin\nGiữ nguyên  ",
+        ),
+    ] {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let reply: zrust_notify_cpui::cards::QuoteSendFunc = Arc::new(move |_, _, _, quoted| {
+            assert!(quoted);
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Err(failure(code, error))
+        });
+        let mgr = Arc::new(Manager::with_actions(Some(reply), None));
+        let mut app = popup();
+        app.0.popup_mgr = mgr.clone();
+        let mut original =
+            Message::display_only("acct", "conv", "Chat", "Alice", "quote body", "1", false, 0);
+        original.cli_msg_id = "cli-original".into();
+        original.owner_uid = "sender".into();
+        original.quote_msg_type = Some(1);
+        original.quote_ts = "1795970058546".into();
+        let id = mgr.add(original.clone());
+        let draft = "  bản nháp\n  nguyên văn  ";
+        mgr.set_draft(id, draft);
+        mgr.set_quote_message(id, &original);
+        app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+        app.0.toasts.items[0].expanded = true;
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        let expanded_height = app.0.popup_size.1;
+        click_label(&mut app, &mut context, &mut target, "Gửi");
+        assert!(
+            !app.0.toasts.items[0].expanded,
+            "dispatch frame must collapse"
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        target = settle(&mut app, &mut context);
+        assert!(app.0.popup_size.1 < expanded_height);
+        assert_loading_icon_without_sending_text(&context.accessibility());
+        assert!(!context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+        // Revisiting/hovering and attempting to open/dismiss cannot expose a
+        // second send or discard the manager/editor buffers while in flight.
+        click_label(&mut app, &mut context, &mut target, "quote body");
+        assert!(!app.0.toasts.items[0].expanded);
+        click_label(&mut app, &mut context, &mut target, "✕");
+        assert_eq!(mgr.snapshot()[0].status, CardStatus::Sending);
+        assert_eq!(mgr.snapshot()[0].draft, draft);
+        assert_eq!(app.0.editors[&id], draft);
+        assert!(mgr.begin_send(id).is_none());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        settle(&mut app, &mut context);
+        let card = mgr.snapshot().remove(0);
+        assert_eq!(card.status, CardStatus::Failed);
+        assert!(app.0.toasts.items[0].expanded);
+        assert_eq!(card.draft, draft);
+        assert_eq!(app.0.editors[&id], draft);
+        assert!(card.quoted);
+        assert_eq!(card.quote_message(), &original);
+        assert_eq!(card.err, error);
+        let tree = context.accessibility();
+        assert_static_text(&tree, error);
+        assert_static_text(&tree, "Trích dẫn Alice: quote body");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Gửi lại")));
+        assert!(!tree.nodes.iter().any(|(_, n)| n.value() == Some("◴")));
+    }
+}
+
+#[test]
+fn loading_reaction_stays_on_its_row_without_collapsing_or_sending_text() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let react: zrust_notify_cpui::cards::ReactFunc = Arc::new(move |_, _, _| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(())
+    });
+    let mgr = Arc::new(Manager::with_actions(None, Some(react)));
+    let mut app = popup();
+    app.0.popup_mgr = mgr.clone();
+    let first = Message::display_only("acct", "conv", "Chat", "Alice", "first", "1", false, 0);
+    let mut second = first.clone();
+    second.text = "second".into();
+    second.message_id = "2".into();
+    let id = mgr.add(first.clone());
+    mgr.add(second);
+    mgr.set_draft(id, "retained draft");
+    app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+    app.0.toasts.items[0].expanded = true;
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    mgr.react_message(id, &first, "heart");
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    let tree = context.accessibility();
+    assert_loading_icon_without_sending_text(&tree);
+    let spinner = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some("◴"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let &(_, y, _, h) = app.0.message_rows.get(&(id, 0)).unwrap();
+    assert!(spinner.y0 >= y as f64 && spinner.y1 <= (y + h) as f64 + 0.5);
+    assert_eq!(mgr.snapshot()[0].draft, "retained draft");
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.snapshot()[0].react_status == CardStatus::Sending && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settle(&mut app, &mut context);
+    assert_eq!(mgr.snapshot()[0].react_status, CardStatus::Succeeded);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(!context.accessibility().nodes.iter().any(|(_, n)| n
+        .value()
+        .is_some_and(|v| v == "◴" || v.contains("thành công"))));
 }
 
 #[test]

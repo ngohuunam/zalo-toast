@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod toast;
 use toast::ToastStack;
@@ -906,9 +906,8 @@ impl NotifyApp {
             ui.request_repaint_after(at.saturating_duration_since(now));
         }
         if dismiss_all {
-            // Explicit bulk dismissal discards current drafts/overflow, but does
-            // not close the manager or disable notifications arriving later.
-            self.popup_mgr.clear();
+            // Dismiss the rest of the stack, but leave every reply in flight untouched.
+            self.popup_mgr.dismiss_all_except_sending();
             ui.request_repaint();
         }
         if open_main {
@@ -971,6 +970,8 @@ impl NotifyApp {
         let theme = ui.theme();
         let content_height = toast.map_or(0.0, |t| t.content_height);
         let focus_editor = toast.is_some_and(|t| t.focus_editor);
+        let spinner_elapsed = presentation_now
+            .saturating_duration_since(toast.map_or(presentation_now, |t| t.entered));
         let compact_height = toast.map_or(0.0, |t| t.compact_history_height);
         let history_height = if !expanded && compact_height > 0.0 {
             compact_height.min(history_max_height)
@@ -1033,7 +1034,7 @@ impl NotifyApp {
                                     if !time.is_empty() {
                                         ui.text(time).muted();
                                     }
-                                    if ui.button("✕").ghost().clicked() {
+                                    if ui.button("✕").ghost().disabled(busy).clicked() {
                                         dismiss = true;
                                     }
                                 });
@@ -1074,7 +1075,9 @@ impl NotifyApp {
                                                                             actions_theme.control_height_sm = 20.0;
                                                                             actions_theme.spacing = 0.0;
                                                                             ui.with_theme(actions_theme, |ui| ui.row().w(42.0).h(20.0).gap(2.0).disabled(busy).children(|ui| {
-                                                                                if row_hovered {
+                                                                                if card.reaction_for(message).is_some_and(|state| state.status == CardStatus::Sending) {
+                                                                                    loading_icon(ui, spinner_elapsed, motion);
+                                                                                } else if row_hovered {
                                                                                     if ui.button("☺").ghost().small().w(20.0).clicked() {
                                                                                         if picker_target.as_ref() == Some(message) {
                                                                                             picker_target = None;
@@ -1107,8 +1110,7 @@ impl NotifyApp {
                                                                         }
                                                                         if let Some(state) = card.reaction_for(message) {
                                                                             match state.status {
-                                                                                CardStatus::Sending => { ui.text(format!("Đang gửi cảm xúc {}…", state.icon)).muted(); }
-                                                                                CardStatus::Succeeded => { ui.text(format!("Cảm xúc {} thành công: node đã nhận.", state.icon)).muted(); }
+                                                                                CardStatus::Sending | CardStatus::Succeeded => {}
                                                                                 CardStatus::Failed => { ui.text(format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err)).muted(); }
                                                                                 CardStatus::Idle => {}
                                                                             }
@@ -1123,6 +1125,9 @@ impl NotifyApp {
                                                                             ),
                                                                         );
                                                                         preview.render(ui, false);
+                                                                        if card.reaction_for(message).is_some_and(|state| state.status == CardStatus::Sending) {
+                                                                            loading_icon(ui, spinner_elapsed, motion);
+                                                                        }
                                                                     }
                                                                 });
                                                             expand |= response.clicked();
@@ -1204,9 +1209,12 @@ impl NotifyApp {
                                         if !card.err.is_empty() {
                                             ui.text(card.err.clone());
                                             ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
-                                        } else if card.status == CardStatus::Sending {
-                                            ui.text("Đang gửi…").muted();
                                         }
+                                    });
+                                }
+                                if card.status == CardStatus::Sending {
+                                    ui.row().h(20.0).children(|ui| {
+                                        loading_icon(ui, spinner_elapsed, motion);
                                     });
                                 }
                             });
@@ -1237,7 +1245,7 @@ impl NotifyApp {
             if !exiting && !dismiss {
                 if collapse {
                     toast.expanded = false;
-                } else if expand {
+                } else if expand && card.status != CardStatus::Sending {
                     toast.expanded = true;
                     toast.focus_editor = true;
                 }
@@ -1281,11 +1289,23 @@ impl NotifyApp {
             // reached the manager; a draft typed in this same frame survives.
             mgr.resolve_completion(card.id);
         }
-        if dismiss {
+        if dismiss && !busy {
             mgr.dismiss(card.id);
         }
-        if send {
+        if send && !busy && !exiting && !dismiss {
             mgr.send(card.id);
+            // Collapse in the dispatch frame, not only on the next sync. The
+            // callback may already have failed (or a demo completed) by now.
+            if let Some(current) = mgr.snapshot().iter().find(|c| c.id == card.id) {
+                if current.status != CardStatus::Idle {
+                    if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id)
+                    {
+                        toast.expanded = current.status == CardStatus::Failed;
+                        toast.focus_editor = toast.expanded;
+                    }
+                    ui.request_repaint();
+                }
+            }
         }
         if !exiting {
             // Read the reconciled state, not this frame's pre-edit snapshot.
@@ -1328,6 +1348,26 @@ impl NotifyApp {
             self.popup_pos = (x, y);
             ui.request_repaint();
         }
+    }
+}
+
+// A small rotating glyph needs no independent animation clock. Use the toast's
+// presentation clock, so bulk-hover freezes it alongside the other transitions.
+fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
+    const FRAMES: [&str; 4] = ["◴", "◷", "◶", "◵"];
+    FRAMES[if motion {
+        (elapsed.as_millis() / 100 % 4) as usize
+    } else {
+        0
+    }]
+}
+
+fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
+    ui.column().w(20.0).h(20.0).children(|ui| {
+        ui.text(loading_glyph(elapsed, motion)).muted();
+    });
+    if motion {
+        ui.request_repaint_after(Duration::from_millis(100));
     }
 }
 

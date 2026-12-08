@@ -620,6 +620,18 @@ impl ToastStack {
                         toast.pending_bright = Some((ARRIVAL_BRIGHT, counting));
                     }
                 }
+                // Reply submission owns compact mode until it completes. Reacts
+                // have their own per-message status and never change expansion.
+                if card.status == super::CardStatus::Sending {
+                    toast.expanded = false;
+                    toast.focus_editor = false;
+                } else if card.status == super::CardStatus::Failed
+                    && toast.card.status != super::CardStatus::Failed
+                {
+                    // Also catches a fast failure between two presentation frames.
+                    toast.expanded = true;
+                    toast.focus_editor = true;
+                }
                 toast.card = card.clone();
                 toast.exit = None;
             } else if toast.exit.is_none() {
