@@ -227,12 +227,7 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_NEXT_MONITOR,
         wide("Chuyển màn hình thông báo").as_ptr(),
     );
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        ID_OPEN,
-        wide("Mở Zrust Notify CPUI").as_ptr(),
-    );
+    AppendMenuW(menu, MF_STRING, ID_OPEN, wide("Mở Zalo Toast").as_ptr());
     AppendMenuW(
         menu,
         MF_STRING,

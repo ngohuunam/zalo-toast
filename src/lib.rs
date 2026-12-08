@@ -1,4 +1,4 @@
-//! Zrust Notify CPUI — the third variant of the Zrust Notify tray app.
+//! Zalo Toast — the third variant of the Zrust Notify tray app.
 //!
 //! The library half is platform-independent: [`engine`] is the zbus/1
 //! client (a port of the Go variants' Core package) and [`cards`] is

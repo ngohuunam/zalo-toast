@@ -1424,7 +1424,7 @@ pub fn run() {
 /// drive on the owner's machine) cannot register with the shell.
 fn tray_hint() -> String {
     match winutil::integrity_rid() {
-        Some(rid) if rid < 8192 => "Tiến trình đang chạy dưới mức Medium integrity — hãy chạy bản đã triển khai ở %LOCALAPPDATA%\\ZrustNotifyCpui\\Zrust.NotifyCpui.exe (ổ C:) thay vì chạy từ ổ D:.".to_string(),
+        Some(rid) if rid < 8192 => "Tiến trình đang chạy dưới mức Medium integrity — hãy chạy bản đã triển khai ở %LOCALAPPDATA%\\ZaloToast\\ZaloToast.exe (ổ C:) thay vì chạy từ ổ D:.".to_string(),
         _ => "Kiểm tra lại Explorer/session đăng nhập hiện tại.".to_string(),
     }
 }
