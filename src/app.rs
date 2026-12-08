@@ -4,9 +4,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 mod toast;
 use toast::ToastStack;
@@ -42,12 +41,6 @@ pub enum AppMsg {
     /// The popup card set changed.
     PopupChanged,
     Update(UpdateEvent),
-    ReplyFinished {
-        idem: String,
-        draft: String,
-        revision: u64,
-        result: Result<(), Error>,
-    },
 }
 
 pub struct Bus {
@@ -135,40 +128,11 @@ fn display_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn reply_label(m: &Message) -> String {
-    if m.is_group {
-        format!(
-            "Trả lời nhóm {} — {}",
-            display_text(&m.conversation_name, 120),
-            display_text(&m.sender, 120)
-        )
-    } else if !m.conversation_name.is_empty() {
-        format!(
-            "Trả lời {} ({})",
-            display_text(&m.sender, 120),
-            display_text(&m.conversation_name, 120)
-        )
-    } else {
-        format!("Trả lời {}", display_text(&m.sender, 120))
-    }
-}
-
 fn state_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("ZrustNotifyCpui").join("state")
-}
-
-static IDEM_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn mint_idem(prefix: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = IDEM_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    format!("{}-{}-{}", prefix, nanos, seq)
 }
 
 type ConnSlot = Arc<Mutex<Option<Arc<Session>>>>;
@@ -270,18 +234,7 @@ pub struct NotifyApp {
     account: String,
     thread: String,
     trust_http: bool,
-    reply_text: String,
-    pending_text: String,
-    pending_idem: String,
-    pending_target: Option<Message>,
-    pending_quoted: bool,
-    reply_quoted: bool,
-    quote_target: Option<Message>,
-    reply_sending: bool,
-    reply_error: Option<String>,
-    reply_revision: u64,
     reaction_pickers: HashSet<u64>,
-    last_msg: Option<Message>,
     monitor: String,
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
@@ -382,136 +335,6 @@ impl NotifyApp {
             };
             let result = session.run(&mut on_msg, Some(&on_status));
             bus.push(AppMsg::RunEnded(epoch, result.err()));
-        });
-    }
-
-    fn set_window_quote(&mut self, quoted: bool) {
-        if self.reply_sending {
-            return;
-        }
-        if quoted {
-            let target = if self.reply_quoted {
-                &self.quote_target
-            } else {
-                &self.last_msg
-            };
-            let Some(msg) = target.clone() else {
-                return;
-            };
-            if !msg.can_reply() {
-                self.status = "Tin này không cho phép trả lời.".to_string();
-                return;
-            }
-            if let Err(e) = msg.quote() {
-                self.status = e.to_string();
-                return;
-            }
-            self.quote_target = Some(msg);
-        } else {
-            self.quote_target = None;
-        }
-        self.reply_quoted = quoted;
-    }
-
-    fn finish_window_reply(
-        &mut self,
-        idem: String,
-        draft: String,
-        revision: u64,
-        result: Result<(), Error>,
-    ) {
-        if self.pending_idem != idem || !self.reply_sending {
-            return;
-        }
-        self.reply_sending = false;
-        match result {
-            Ok(()) => {
-                self.reply_error = None;
-                if self.reply_revision == revision && self.reply_text == draft {
-                    self.reply_text.clear();
-                    self.reply_quoted = false;
-                    self.quote_target = None;
-                }
-                self.pending_idem.clear();
-                self.pending_text.clear();
-                self.pending_target = None;
-                self.status =
-                    "Trả lời thành công: node đã nhận yêu cầu; chưa xác nhận giao tin.".to_string();
-            }
-            Err(e) => {
-                self.status = e.to_string();
-                self.reply_error = Some(e.to_string());
-            }
-        }
-    }
-
-    fn window_reply_idem(&mut self, msg: &Message, text: &str) -> String {
-        if self.pending_idem.is_empty()
-            || self.pending_text != text
-            || self.pending_target.as_ref() != Some(msg)
-            || self.pending_quoted != self.reply_quoted
-        {
-            self.pending_idem = mint_idem("window");
-            self.pending_text = text.to_string();
-            self.pending_target = Some(msg.clone());
-            self.pending_quoted = self.reply_quoted;
-        }
-        self.pending_idem.clone()
-    }
-
-    fn send_window_reply(&mut self) {
-        if self.reply_sending {
-            return;
-        }
-        let target = if self.reply_quoted {
-            &self.quote_target
-        } else {
-            &self.last_msg
-        };
-        let Some(msg) = target.clone() else {
-            self.status = "Chưa có tin nào để trả lời.".to_string();
-            return;
-        };
-        if !msg.can_reply() {
-            self.status = "Tin này không cho phép trả lời.".to_string();
-            return;
-        }
-        let text = self.reply_text.trim().to_string();
-        if text.is_empty() {
-            self.status = "Nhập nội dung trả lời trước khi gửi.".to_string();
-            return;
-        }
-        if self.reply_quoted {
-            if let Err(e) = msg.quote() {
-                self.status = e.to_string();
-                return;
-            }
-        }
-        let session = self.conn.lock().unwrap().clone();
-        let Some(session) = session else {
-            self.status = "Chưa kết nối node — hãy bấm Kết nối trước.".to_string();
-            return;
-        };
-        let idem = self.window_reply_idem(&msg, &text);
-        let draft = self.reply_text.clone();
-        let revision = self.reply_revision;
-        let quoted = self.reply_quoted;
-        self.reply_sending = true;
-        self.reply_error = None;
-        self.status = "Đang gửi trả lời…".to_string();
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            let result = if quoted {
-                session.send_reply_quoted(&msg, &text, &idem)
-            } else {
-                session.send_reply(&msg, &text, &idem)
-            };
-            bus.push(AppMsg::ReplyFinished {
-                idem,
-                draft,
-                revision,
-                result,
-            });
         });
     }
 
@@ -662,7 +485,6 @@ impl App for NotifyApp {
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
                 AppMsg::Arrived(m, ack) => {
-                    self.last_msg = Some(m.clone());
                     self.popup_mgr.add(m);
                     let _ = ack.send(Ok(()));
                 }
@@ -705,14 +527,6 @@ impl App for NotifyApp {
                         self.status = format!("Cập nhật lỗi: {error}");
                     }
                 },
-                AppMsg::ReplyFinished {
-                    idem,
-                    draft,
-                    revision,
-                    result,
-                } => {
-                    self.finish_window_reply(idem, draft, revision, result);
-                }
             }
         }
         // Reconcile the popup window with the card stack.
@@ -789,24 +603,6 @@ impl NotifyApp {
         let mut disconnect = false;
         let mut demo = false;
         let mut hide = false;
-        let mut send_reply = false;
-        let mut quote_change = None;
-        let old_reply = self.reply_text.clone();
-        let target = if self.reply_quoted {
-            &self.quote_target
-        } else {
-            &self.last_msg
-        };
-        let can_reply = target.as_ref().map_or(true, Message::can_reply);
-        let retry = self.reply_error.is_some()
-            && !self.pending_idem.is_empty()
-            && self.pending_target.as_ref() == target.as_ref()
-            && self.pending_text == self.reply_text.trim()
-            && self.pending_quoted == self.reply_quoted;
-        let target_label = match target {
-            Some(m) => reply_label(m),
-            None => "Trả lời tin gần nhất — nhận tin mới để chọn người nhận.".to_string(),
-        };
         let mut save = false;
         let mut load = false;
         let mut next_monitor = false;
@@ -883,73 +679,10 @@ impl NotifyApp {
                         hide = true;
                     }
                 });
-                if let Some(error) = &self.reply_error {
-                    if error != &self.status {
-                        ui.text(error.clone());
-                    }
-                    ui.text("Bản nháp vẫn giữ; kiểm tra trước khi gửi lại.")
-                        .muted();
-                }
-                ui.text(target_label).muted();
-                if can_reply && self.reply_quoted {
-                    if let Some(m) = &self.quote_target {
-                        ui.text(format!(
-                            "Trích dẫn {}: {}",
-                            m.sender,
-                            display_text(&m.text, 180)
-                        ))
-                        .muted();
-                    }
-                }
-                ui.row().disabled(self.reply_sending).children(|ui| {
-                    if self.reply_quoted {
-                        if ui.button("Huỷ trích dẫn").clicked() {
-                            quote_change = Some(false);
-                        }
-                    } else if can_reply && ui.button("Trích dẫn tin gốc").clicked() {
-                        quote_change = Some(true);
-                    }
-                });
-                if self.reply_sending {
-                    ui.text("Đang gửi trả lời…").muted();
-                }
-                if can_reply {
-                    ui.row().gap(8.0).children(|ui| {
-                        if ui
-                            .text_input(&mut self.reply_text)
-                            .placeholder("Nhập trả lời và Enter để gửi")
-                            .max_length(900)
-                            .submitted()
-                        {
-                            send_reply = true;
-                        }
-                        if ui
-                            .button(if retry {
-                                "Gửi lại trả lời"
-                            } else {
-                                "Gửi trả lời"
-                            })
-                            .primary()
-                            .disabled(self.reply_sending)
-                            .clicked()
-                        {
-                            send_reply = true;
-                        }
-                    });
-                }
                 ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
                     .muted();
             });
         });
-        if self.reply_text != old_reply {
-            self.reply_revision += 1;
-        }
-        if let Some(quoted) = quote_change {
-            self.set_window_quote(quoted);
-        }
-        if send_reply {
-            self.send_window_reply();
-        }
         if save {
             self.save_settings();
         }
@@ -1579,23 +1312,12 @@ pub fn run() {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reply_text: String::new(),
-        pending_text: String::new(),
-        pending_idem: String::new(),
-        pending_target: None,
-        pending_quoted: false,
-        reply_quoted: false,
-        quote_target: None,
-        reply_sending: false,
-        reply_error: None,
-        reply_revision: 0,
         reaction_pickers: HashSet::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,
         env_path,
         settings_status: String::new(),
-        last_msg: None,
         status,
         editors: HashMap::new(),
         popup_open: false,
