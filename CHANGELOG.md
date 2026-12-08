@@ -6,6 +6,7 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ### Added / Changed — hợp nhất UI line và main
 
+- CI1 follow-up: chuyển picker `.env` sang CPUI `file_dialog_outcome` tại pin ba175f0 để xử lý Cancelled và Unavailable rõ ràng, giữ form/status khi chưa có event và không nạp nhiều đường dẫn. Giữ assertion hủy; thêm unavailable/no-event/multiple-selection regression. Sửa test reply demo theo ACT contract giữ card/history, clear editor và không mở/focus/đóng cửa sổ; không đổi production reply lifecycle. Windows GNU `cargo check --offline --target x86_64-pc-windows-gnu --tests` pass; Windows runtime tests còn chờ CI.
 - Hợp nhất settings `.env`: load/save cạnh executable, import bằng file picker, sáu key gồm lựa chọn màn hình, token plaintext chỉ ghi khi bấm Lưu; giữ biến ngoài app và báo lỗi không lộ credential.
 - Grouped toasts theo account/conversation/user-group/provenance, giữ đủ lịch sử trong RAM, compact preview ba dòng và viewport cuộn khoảng năm tin; bảo toàn nháp/tin mới qua completion cùng frame, chặn replay cùng message ID trong thẻ đang mở.
 - Bổ sung highlight sender/@mention, animation/fade/height theo reduced motion, hover Tắt hết pause/resume, sửa work-area/readiness và slot footer giữ vị trí toast đơn. Chọn màn hình từ form/khay; tự kết nối ẩn từ `.env` và thông báo khay một lần khi SSE mở.

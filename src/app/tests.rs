@@ -1518,7 +1518,12 @@ fn ui_keeps_last_card_window_open_during_exit_and_closes_afterwards() {
     assert!(context.frame(&mut target, &mut app).close_window);
 }
 
-fn click_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, label: &str) {
+fn click_label(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    label: &str,
+) -> [cpui::FrameOutput; 2] {
     let tree = context.accessibility();
     let bounds = tree
         .nodes
@@ -1544,6 +1549,7 @@ fn click_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
         released.open_windows.is_empty(),
         "card controls cannot open another window"
     );
+    [pressed, released]
 }
 
 #[test]
@@ -1767,12 +1773,30 @@ fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
     context.input.text.push_str("demo reply");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "demo reply");
-    click_label(&mut app, &mut context, &mut target, "Gửi");
-    assert!(app.0.popup_mgr.snapshot().is_empty());
+    let before = app.0.popup_mgr.snapshot().remove(0);
+    assert!(app.0.toasts.items[0].expanded);
+    let popup_open = app.0.popup_open;
+    for output in click_label(&mut app, &mut context, &mut target, "Gửi") {
+        assert!(output.open_windows.is_empty());
+        assert!(!output.focus_window);
+        assert!(!output.close_window && !output.request_close && !output.hide_window);
+        assert!(!output.quit);
+    }
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1, "ACT success retains the conversation");
+    let card = &cards[0];
+    assert_eq!(card.id, id);
+    assert_eq!(card.status, CardStatus::Succeeded);
+    assert!(card.draft.is_empty() && card.idem.is_empty() && card.err.is_empty());
     assert!(
-        !app.0.editors.contains_key(&id),
-        "successful dismissal cleans the editor"
+        Arc::ptr_eq(&card.messages, &before.messages),
+        "history is retained unchanged"
     );
+    assert_eq!(card.message_count, before.message_count);
+    assert_eq!(card.message.text, before.message.text);
+    assert_eq!(app.0.editors.get(&id).map(String::as_str), Some(""));
+    assert!(app.0.toasts.items[0].expanded);
+    assert_eq!(app.0.popup_open, popup_open);
 }
 
 #[test]
@@ -3421,12 +3445,29 @@ fn form_picker_loads_selected_file_and_preserves_form_on_cancel_or_errors() {
     assert!(app.0.form_settings() == before);
 
     // No result while waiting, then an empty selection (CPUI cancellation).
+    app.0.settings_status = "prior picker status".to_string();
     context.frame(&mut target, &mut app);
+    assert_eq!(app.0.settings_status, "prior picker status");
     assert!(app.0.form_settings() == before);
     context.input.file_dialog = Some((id.clone(), Vec::new()));
     context.frame(&mut target, &mut app);
     assert!(app.0.form_settings() == before);
     assert!(app.0.settings_status.contains("Chưa chọn"));
+
+    context.input.file_dialog_unavailable = Some(id.clone());
+    context.frame(&mut target, &mut app);
+    assert!(app.0.settings_status.contains("Không thể mở hộp thoại"));
+    assert!(!app.0.settings_status.contains("synthetic-current-token"));
+    assert!(app.0.form_settings() == before);
+    assert_eq!(app.0.env_path.as_ref(), Some(&default_path));
+    assert!(app.0.session.is_none());
+    assert!(app.0.conn.lock().unwrap().is_none());
+    assert_eq!(app.0.epoch, 0);
+
+    context.input.file_dialog = Some((id.clone(), vec![selected.clone(), default_path.clone()]));
+    context.frame(&mut target, &mut app);
+    assert!(app.0.settings_status.contains("Chưa chọn"));
+    assert!(app.0.form_settings() == before);
 
     // A selected file may disappear, be unreadable, or fail parsing.
     for path in [&selected, &dir] {

@@ -696,12 +696,19 @@ impl App for NotifyApp {
 
 impl NotifyApp {
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
-        if let Some(paths) = ui.file_dialog_result("load-env") {
-            if let [path] = paths {
+        match ui.file_dialog_outcome("load-env") {
+            Some(cpui::FileDialogOutcome::Chosen([path])) => {
                 self.load_settings_from(path);
-            } else {
+            }
+            Some(cpui::FileDialogOutcome::Cancelled | cpui::FileDialogOutcome::Chosen(_)) => {
                 self.settings_status = "Chưa chọn file .env; form được giữ nguyên.".to_string();
             }
+            Some(cpui::FileDialogOutcome::Unavailable) => {
+                self.settings_status =
+                    "Không thể mở hộp thoại chọn file .env; form được giữ nguyên.".to_string();
+            }
+            // No event (or a future CPUI outcome) must not mutate the form/status.
+            _ => {}
         }
         let mut connect = false;
         let mut disconnect = false;
