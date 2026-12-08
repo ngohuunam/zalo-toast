@@ -34,6 +34,17 @@ Số liệu đo trên bản phát hành **v0.1.1** (build bằng GitHub Actions,
 | Kết nối | SSE thời gian thực; tự nối lại với backoff 1s → 30s, dừng sau 8 lần rớt liên tiếp |
 | Gửi trả lời | tối đa 4 lần thử với cùng khóa idempotency khi nội dung không đổi |
 
+## Yêu cầu backend
+
+Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Backend bắt buộc:
+
+- **Một node [zrust](https://github.com/ngohuunam) đang chạy, phiên bản ≥ 0.22.4** (bản đầu tiên có đủ endpoint react/quote và cơ chế `provide`/`extra.interaction` cho trạng thái `can_reply`; node cũ hơn app vẫn chạy nhưng thẻ không tự ẩn ô trả lời khi hội thoại bị khóa/chặn).
+- Node phục vụ **HTTP + SSE theo giao thức zbus/1**, có manifest `zrust-bus-manifest/1` để app tiền kiểm tra trước khi mở luồng sự kiện.
+- **Ít nhất một tài khoản Zalo đã đăng nhập trên node** — app nghe tin của tài khoản đó.
+- **Operator token** cấp cho app với đúng 3 capability: `data.read`, `data.events`, `zalo.act`.
+- **Đường mạng** từ máy chạy app tới địa chỉ node (LAN, Tailscale, hoặc HTTPS; HTTP chỉ nên dùng trong mạng nội bộ tin cậy).
+- Riêng tính năng tự cập nhật cần máy có internet tới `github.com` (API kiểm tra bản mới + tải asset phát hành).
+
 ## Cài đặt
 
 1. Tải bản mới nhất tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén.
@@ -66,6 +77,14 @@ Trên Windows, tại thư mục này:
 CI chạy `cargo test --release` trên `windows-latest` cho mọi push; release được tạo tự động khi đẩy tag `v*` (kèm kiểm tra tag khớp version trong `Cargo.toml`).
 
 Phụ thuộc CPUI là git dependency ghim theo rev trên nhánh chính của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui) (repo này bám HEAD upstream, không fork).
+
+## Changelog
+
+- **0.1.2** *(sắp phát hành)* — tự cập nhật từ GitHub Releases: kiểm tra lúc khởi động và mỗi 6 giờ, tải `ZaloToast.exe`, kiểm SHA-256 trước khi thay thế và khởi động lại.
+- **0.1.1** — 2026-12-08 — react bằng bộ chọn icon và trả lời trích dẫn (quote); thẻ tôn trọng `can_reply` từ node (nhóm khóa / bị chặn), lỗi 119 hiển thị nguyên văn kèm thử lại; CI/CD bằng GitHub Actions và GitHub Release đầu tiên.
+- **0.1.0** — 2026-12-06 — bản CPUI đầu tiên: toast tự vẽ không cướp focus, trả lời ngay trên thẻ, khay hệ thống, engine zbus/1 với kỷ luật cursor + chống trùng.
+
+Chi tiết đầy đủ từng thay đổi: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
