@@ -7,4 +7,5 @@
 
 pub mod cards;
 pub mod engine;
+pub mod update;
 pub mod settings;

@@ -41,6 +41,7 @@ const MSG_CONNECTED: u32 = WM_APP + 5;
 const ID_DEMO: usize = 102;
 const ID_OPEN: usize = 103;
 const ID_EXIT: usize = 104;
+const ID_UPDATE: usize = 107;
 const ID_VERSION: usize = 105;
 const ID_NEXT_MONITOR: usize = 106;
 
@@ -157,6 +158,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match wparam & 0xffff {
                 ID_OPEN => push(AppMsg::TrayOpen),
                 ID_DEMO => push(AppMsg::TrayDemo),
+                ID_UPDATE => push(AppMsg::TrayCheckUpdate),
                 ID_NEXT_MONITOR => push(AppMsg::TrayNextMonitor),
                 ID_EXIT => push(AppMsg::TrayQuit),
                 _ => {}
@@ -230,6 +232,12 @@ unsafe fn show_menu(hwnd: HWND) {
         MF_STRING,
         ID_OPEN,
         wide("Mở Zrust Notify CPUI").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_UPDATE,
+        wide("Kiểm tra cập nhật").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
     AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Thoát").as_ptr());

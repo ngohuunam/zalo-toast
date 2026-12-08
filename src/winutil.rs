@@ -45,6 +45,15 @@ pub fn create_mutex(name: &str) -> (HANDLE, bool) {
     }
 }
 
+/// Release a mutex handle obtained while probing for another instance.
+pub fn close_mutex(handle: HANDLE) {
+    if !handle.is_null() {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
 /// Post a message to the (hidden) window of the given class, if it
 /// exists. Used by a second instance to activate the first.
 pub fn post_to_window(class: &str, msg: u32) -> bool {

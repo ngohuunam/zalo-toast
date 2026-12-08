@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod toast;
@@ -15,6 +15,7 @@ use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, W
 
 use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus, REACTION_ICONS};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
+use zrust_notify_cpui::update::{self, UpdateEvent};
 use zrust_notify_cpui::settings::{self, Settings};
 
 use crate::tray;
@@ -26,6 +27,7 @@ use crate::winutil;
 pub enum AppMsg {
     TrayOpen,
     TrayDemo,
+    TrayCheckUpdate,
     TrayNextMonitor,
     TrayQuit,
     /// A message arrived; the engine thread blocks on the ack so the
@@ -39,6 +41,7 @@ pub enum AppMsg {
     RunEnded(u64, Option<Error>),
     /// The popup card set changed.
     PopupChanged,
+    Update(UpdateEvent),
     ReplyFinished {
         idem: String,
         draft: String,
@@ -169,6 +172,46 @@ fn mint_idem(prefix: &str) -> String {
 }
 
 type ConnSlot = Arc<Mutex<Option<Arc<Session>>>>;
+
+static UPDATE_RUNNING: OnceLock<Arc<std::sync::atomic::AtomicBool>> = OnceLock::new();
+
+fn update_running() -> Arc<std::sync::atomic::AtomicBool> {
+    UPDATE_RUNNING
+        .get_or_init(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .clone()
+}
+
+fn start_update_check(bus: Arc<Bus>, manual: bool) {
+    let running = update_running();
+    if running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        if manual {
+            bus.push(AppMsg::StatusLine("Đang kiểm tra cập nhật…".to_string()));
+        }
+        return;
+    }
+    std::thread::spawn(move || {
+        let emit_bus = bus.clone();
+        let _ = update::check_and_install(manual, move |event| {
+            emit_bus.push(AppMsg::Update(event));
+        });
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+fn start_periodic_updates(bus: Arc<Bus>) {
+    std::thread::spawn(move || loop {
+        start_update_check(bus.clone(), false);
+        std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+    });
+}
 
 fn build_manager(bus: &Arc<Bus>, conn: &ConnSlot) -> Arc<Manager> {
     let send_conn = conn.clone();
@@ -599,8 +642,12 @@ impl NotifyApp {
 impl App for NotifyApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.bus.set_waker(app.waker());
+        let first_update = !self.started;
         if !self.started && self.start() {
             app.open_window(Window::MAIN, main_options());
+        }
+        if first_update {
+            start_periodic_updates(self.bus.clone());
         }
         for msg in self.bus.drain() {
             match msg {
@@ -608,6 +655,10 @@ impl App for NotifyApp {
                     app.open_window(Window::MAIN, main_options());
                 }
                 AppMsg::TrayDemo => self.show_demo(),
+                AppMsg::TrayCheckUpdate => {
+                    app.open_window(Window::MAIN, main_options());
+                    start_update_check(self.bus.clone(), true);
+                }
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
                 AppMsg::Arrived(m, ack) => {
@@ -630,6 +681,30 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::PopupChanged => {}
+                AppMsg::Update(event) => match event {
+                    UpdateEvent::Checking => {
+                        self.status = "Đang kiểm tra cập nhật…".to_string();
+                    }
+                    UpdateEvent::Available(tag) => {
+                        self.status = format!("Có bản cập nhật {tag}; đang tải…");
+                    }
+                    UpdateEvent::Downloading => {
+                        self.status = "Đang tải bản cập nhật…".to_string();
+                    }
+                    UpdateEvent::Installing => {
+                        self.status = "Đang cài cập nhật và chuẩn bị khởi động lại…".to_string();
+                    }
+                    UpdateEvent::RestartRequired => {
+                        self.status = "Đã cài cập nhật; đang khởi động lại…".to_string();
+                        self.want_quit = true;
+                    }
+                    UpdateEvent::NoUpdate => {
+                        self.status = "Đã kiểm tra: app đang ở bản mới nhất.".to_string();
+                    }
+                    UpdateEvent::Error(error) => {
+                        self.status = format!("Cập nhật lỗi: {error}");
+                    }
+                },
                 AppMsg::ReplyFinished {
                     idem,
                     draft,
@@ -1433,17 +1508,43 @@ pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray");
+    if args.iter().any(|a| a == "--update-restart") {
+        // The updater launches the replacement before this process releases
+        // the single-instance mutex. Give the old UI/event loop time to exit.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 
-    // Single instance: forward to the running instance and exit.
-    let (_mutex, exists) = winutil::create_mutex("Local\\ZrustNotifyCpui.SingleInstance.v1");
+    // Single instance: a replacement process waits for the old process to
+    // release the mutex. A normal second launch still activates the owner and
+    // exits immediately.
+    let (mut mutex, mut exists) = winutil::create_mutex("Local\\ZrustNotifyCpui.SingleInstance.v1");
+    if exists && args.iter().any(|a| a == "--update-restart") {
+        winutil::close_mutex(mutex);
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let (next_mutex, next_exists) =
+                winutil::create_mutex("Local\\ZrustNotifyCpui.SingleInstance.v1");
+            if next_exists {
+                winutil::close_mutex(next_mutex);
+            } else {
+                mutex = next_mutex;
+                exists = false;
+                break;
+            }
+        }
+    }
     if exists {
         winutil::post_to_window(tray::TRAY_CLASS, tray::MSG_OPEN);
         return;
     }
+    let _mutex = mutex;
 
     let bus = Arc::new(Bus::new());
     let conn: ConnSlot = Arc::new(Mutex::new(None));
     let popup_mgr = build_manager(&bus, &conn);
+    let cleanup_error = update::cleanup_previous_install()
+        .err()
+        .map(|e| e.to_string());
 
     let tray_result = tray::start(bus.clone());
     let (tray_ready, tray_error) = match &tray_result {
@@ -1451,7 +1552,11 @@ pub fn run() {
         Err(e) => (false, Some(e.clone())),
     };
 
-    let mut status = "Chưa kết nối. Token cần data.read + data.events + zalo.act.".to_string();
+    let mut status = cleanup_error
+        .map(|e| format!("Không thể dọn bản cập nhật cũ: {e}"))
+        .unwrap_or_else(|| {
+            "Chưa kết nối. Token cần data.read + data.events + zalo.act.".to_string()
+        });
     if let Some(e) = &tray_error {
         status = format!(
             "App vẫn chạy nhưng không có biểu tượng khay ({}). {}",

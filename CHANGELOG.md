@@ -1,6 +1,16 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.2** (hợp nhất UI line; chưa tag/release trong job này). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.3** (hợp nhất UI line; chưa tag/release trong job này). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+
+## [0.1.3] — 2026-12-08
+
+### Added
+
+- **Tự cập nhật từ GitHub Releases:** app kiểm tra bản mới lúc khởi động và mỗi 6 giờ tại repo `ngohuunam/zalo-toast`, tải `ZaloToast.exe`, kiểm tra SHA-256 rồi mới thay thế executable và khởi động lại; sai hash hoặc tải lỗi thì giữ nguyên bản đang chạy. (Module cập nhật thuộc cùng đợt 0.1.3; luồng phát hành và checksum chưa được kiểm thử trên Windows thật.)
+
+### CI/CD
+
+- Bump package version to 0.1.3; extend the Windows release workflow: gói ZIP đổi tên thành `ZaloToast-v0.1.3-windows-x86_64.zip` chứa `ZaloToast.exe`, đồng thời đính kèm asset exe trần `ZaloToast.exe` và sidecar `ZaloToast.exe.sha256` (định dạng `<hex><hai dấu cách><tên file>`) — các asset mà luồng tự cập nhật tải về.
 
 ## [0.1.2] — 2026-12-08
 
