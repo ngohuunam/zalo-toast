@@ -2335,3 +2335,87 @@ fn login_frames_dispatch_to_login_callback_not_message() {
     assert_eq!(got.borrow().len(), 1);
     s.close();
 }
+
+#[test]
+fn silent_stream_propagates_as_silent() {
+    struct SilentSource;
+    impl FrameSource for SilentSource {
+        fn next_chunk(&mut self, _out: &mut [u8]) -> Result<usize, RecvErr> {
+            Err(RecvErr::Silent)
+        }
+    }
+    let mut source = SilentSource;
+    let mut dispatch = |_: &str, _: &[u8]| -> Result<(), Error> { Ok(()) };
+    assert!(matches!(read_sse(&mut source, &mut dispatch), RecvErr::Silent));
+}
+
+#[test]
+fn probe_divergence_forces_resync_until_snapshot_converges() {
+    let events_calls = Arc::new(AtomicUsize::new(0));
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let ec = events_calls.clone();
+    let sc = status_calls.clone();
+    let server = start_server(Arc::new(move |rec, stream| {
+        match rec.path() {
+            "/v1/bus/status" => {
+                sc.fetch_add(1, Ordering::SeqCst);
+                respond_json(stream, 200, "{\"ok\":true,\"data\":{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{\"envelope\":1,\"cursor\":\"packaged/1\"},\"verdict\":\"fit\",\"accounts\":[{\"id\":\"a/b\",\"connection\":{\"state\":\"down\",\"since\":5000,\"attempt\":3,\"last_error\":\"boom\"}}]}}");
+            }
+            "/v1/events" => {
+                let n = ec.fetch_add(1, Ordering::SeqCst);
+                sse_headers(stream, "text/event-stream");
+                if n >= 2 {
+                    let health = serde_json::json!({
+                        "v": 1, "type": "health", "tier": "B", "origin": "live",
+                        "account": "a/b", "thread": null, "ts": 6000i64,
+                        "payload": {"event": "health", "account": "a/b", "state": "down",
+                                    "since": 5000i64, "attempt": 3, "last_error": "boom"}
+                    });
+                    write_chunk(stream, frame("h1", &health.to_string()).as_bytes());
+                } else {
+                    write_chunk(stream, b": ping\n\n");
+                }
+                end_chunks(stream);
+            }
+            other => panic!("unexpected path {other}"),
+        }
+    }));
+    let mut s = test_session_opts(
+        Options {
+            node_url: server.url.clone(),
+            token: TOKEN.to_string(),
+            account: "a/b".into(),
+            thread: String::new(),
+            trust_private_http: false,
+        },
+        &temp_dir("probe-resync"),
+    );
+    s.probe_interval = std::time::Duration::ZERO;
+    let statuses = std::cell::RefCell::new(Vec::new());
+    let healths = std::cell::RefCell::new(Vec::new());
+    let status = |t: &str| statuses.borrow_mut().push(t.to_string());
+    let on_health = |h: HealthUpdate| healths.borrow_mut().push(h);
+    // Two receive passes die on the probe's resync order (the
+    // anti-churn cap is 2); the third pass is allowed to flow,
+    // the snapshot health frame lands, and the record converges.
+    for _ in 0..3 {
+        let outcome = s.receive(
+            &s.client,
+            &mut |_| Ok(()),
+            &status,
+            &on_health,
+            &no_login,
+            &mut || {},
+        );
+        assert!(matches!(outcome, super::ReceiveOutcome::Retryable));
+    }
+    assert_eq!(healths.borrow().len(), 1);
+    assert_eq!(healths.borrow()[0].state, "down");
+    assert_eq!(healths.borrow()[0].since, 5000);
+    assert!(statuses
+        .borrow()
+        .iter()
+        .any(|t| t.contains("disagrees with the event stream")));
+    assert!(status_calls.load(Ordering::SeqCst) >= 3);
+    s.close();
+}

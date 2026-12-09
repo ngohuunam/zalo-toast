@@ -4,6 +4,17 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — client tự kiểm, không chỉ đợi tín hiệu từ bus (lệnh của chủ sở hữu 2026-12-10)
+
+- **Công tắc người chết trên luồng SSE:** node gửi keepalive mỗi ~15s, nên engine nay đặt hạn im lặng 45 giây cho luồng sự kiện — 45s không có bất cứ dữ kiện nào là kết luận kết nối đã chết lặng (socket nửa mở, peer treo), tự xé và nối lại ngay thay vì chờ TCP phát hiện (trước đây hạn đọc là 24 giờ). Trạng thái status có dòng riêng "stream went silent".
+- **Thăm dò đối chiếu sự thật gốc:** mỗi 60 giây khi đang stream, engine đọc lại khối `connection` trong manifest trạng thái của node và đối chiếu với health cuối cùng bus đã giao: lệch nhau (node báo down/needs_login mới hơn, hoặc app chưa nhận được health nào mà node đang down) thì ép resubscribe để snapshot phát lại đồng bộ app — tối đa 2 lần ép liên tiếp nếu vẫn không hội tụ, tránh churn. Thăm dò hỏng chỉ ghi status, không dựng alert: luồng sự kiện mới là thẩm quyền về trạng thái link, HTTP chết thì luồng cũng chết theo.
+
+### Fixed — ba rủi ro đã dự đoán trong thiết kế alert (làm hết theo lệnh 2026-12-10)
+
+- **Alert bị chồng thẻ đẩy khuất:** alert nay ghim phía TRÊN vùng cuộn của chồng thẻ thay vì nằm trong cột cuộn — chồng thẻ đầy 5 thẻ không còn đẩy alert ra khỏi tầm nhìn; chiều cao alert đo riêng và cộng vào kích thước cửa sổ như trước.
+- **Snooze hết hạn khi app chỉ nằm ở tray:** thêm luồng ticker theo lịch thức của Manager — snooze vừa hết hạn là chọc bus ngay, cửa sổ popup tự mở lại nếu điều kiện lỗi còn đó (trước đây chỉ có đồng hồ repaint khi popup đang mở mới bắt được mốc này).
+- **Reconnect lặp lại phá snooze + đặt lại mốc bắt đầu:** `STATUS_RECONNECTING` về theo từng vòng thử lại của CÙNG một đợt mất link từng chế `since` mới mỗi lần, khiến Manager coi là đợt mới (mất snooze, đồng hồ tính lại từ đầu). Nay app tái dùng `since` đã ghi trong ô alert link cho cùng tài khoản; Manager có thêm `slot_alert` để đọc ô thô. Test hồi quy ở cả hai lớp.
+
 ## [0.1.12] — 2026-12-10
 
 ### Added — quét lại QR đăng nhập ngay từ client (lệnh của chủ sở hữu 2026-12-10)

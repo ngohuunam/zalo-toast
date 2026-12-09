@@ -492,6 +492,19 @@ impl Manager {
         g.visible_alert(now_ms)
     }
 
+    /// The raw content of one alert slot (link or health),
+    /// regardless of snooze or priority — for callers that
+    /// refresh an alert and must keep the identity (start time)
+    /// of the outage already recorded there.
+    pub fn slot_alert(&self, link: bool) -> Option<Alert> {
+        let g = self.inner.lock().unwrap();
+        if link {
+            g.link_alert.clone()
+        } else {
+            g.health_alert.clone()
+        }
+    }
+
     /// The next wall-clock instant at which `alert`'s answer can
     /// change on its own (a snooze lapsing or a recovery notice
     /// expiring) — the renderer arms a repaint for it.

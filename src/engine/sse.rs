@@ -17,7 +17,22 @@ pub enum RecvErr {
     Network,
     Cancelled,
     Fatal(Error),
+    /// The stream delivered NOTHING for the whole silence window
+    /// (the node's keepalive comments arrive at least every ~15s,
+    /// so total silence means the connection died without closing:
+    /// a half-open socket, a hung peer). Reconnectable — the
+    /// client-side dead-man's switch of the self-check design.
+    Silent,
+    /// The status probe found the node's ground-truth health
+    /// diverging from what this stream delivered and ordered a
+    /// resubscribe, whose snapshot replay re-syncs the app.
+    Resync,
 }
+
+/// Total stream silence tolerated before the stream is declared
+/// dead. The node sends an SSE keepalive comment after ~15s idle
+/// (zrust serve), so 45s is three missed heartbeats.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(45);
 
 /// A source of body bytes for the SSE reader: the HTTP body in
 /// production, a scripted byte slice in tests.
@@ -27,14 +42,19 @@ pub trait FrameSource {
 
 impl FrameSource for BodySource {
     fn next_chunk(&mut self, out: &mut [u8]) -> Result<usize, RecvErr> {
-        // The events stream has no read deadline: it lives until the
-        // peer ends it or the session closes (which the pump reports
-        // as Cancelled).
-        let deadline = Instant::now() + Duration::from_secs(86_400);
+        // The events stream lives until the peer ends it or the
+        // session closes (which the pump reports as Cancelled) —
+        // but NOT forever in silence: the pump deadline is the
+        // dead-man's switch. A healthy stream delivers a keepalive
+        // at least every ~15s; SILENCE_LIMIT of nothing at all
+        // means the connection is dead without having closed, and
+        // waiting for TCP to notice could take hours.
+        let deadline = Instant::now() + SILENCE_LIMIT;
         match self.pump(deadline, out) {
             Ok(n) => Ok(n),
             Err(FlowErr::Eof) => Err(RecvErr::Eof),
             Err(FlowErr::Cancelled) => Err(RecvErr::Cancelled),
+            Err(FlowErr::Deadline) => Err(RecvErr::Silent),
             Err(_) => Err(RecvErr::Network),
         }
     }
@@ -321,14 +341,19 @@ impl Session {
                 status("Skipped a malformed health event.");
                 return self.acknowledge(cursor, "");
             }
-            on_health(HealthUpdate {
+            let update = HealthUpdate {
                 account: account.clone(),
                 state,
                 since: payload.get("since").and_then(|v| v.as_i64()).unwrap_or(0),
                 attempt: payload.get("attempt").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                 last_error: string_field(&payload, "last_error"),
                 downtime_ms: payload.get("downtime_ms").and_then(|v| v.as_i64()),
-            });
+            };
+            // Record every delivered health state: the status
+            // probe cross-checks the node's ground truth against
+            // exactly this record.
+            *self.last_health.lock().unwrap() = Some(update.clone());
+            on_health(update);
             return self.acknowledge(cursor, "");
         }
         if kind == "login_progress" {

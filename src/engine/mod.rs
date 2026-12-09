@@ -407,6 +407,15 @@ pub struct Session {
     preflight_lock: Mutex<()>,
     running: AtomicBool,
     interaction_granted: AtomicBool,
+    /// Self-check (client-side, owner 2026-12-10): the last health
+    /// state this stream delivered, the probe's resync order, and
+    /// the probe cadence. The client must not only wait for bus
+    /// signals — it cross-checks them against the node's status.
+    last_health: Mutex<Option<HealthUpdate>>,
+    force_resync: AtomicBool,
+    probe_interval: Duration,
+    probe_resyncs: Mutex<u32>,
+    probe_failures: Mutex<u32>,
     closed: AtomicBool,
     wait_fn: Mutex<WaitFn>,
     now_fn: Mutex<NowFn>,
@@ -486,6 +495,11 @@ impl Session {
             preflight_lock: Mutex::new(()),
             running: AtomicBool::new(false),
             interaction_granted: AtomicBool::new(false),
+            last_health: Mutex::new(None),
+            force_resync: AtomicBool::new(false),
+            probe_interval: Duration::from_secs(60),
+            probe_resyncs: Mutex::new(0),
+            probe_failures: Mutex::new(0),
             closed: AtomicBool::new(false),
             wait_fn: Mutex::new(Box::new(default_wait)),
             now_fn: Mutex::new(Box::new(Instant::now)),
@@ -817,11 +831,113 @@ impl Session {
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
             self.handle_frame(id, data, on_message, status, on_health, on_login)
         };
-        match sse::read_sse(&mut exchange.body, &mut dispatch) {
+        // The watchdog wraps the raw body: it enforces the
+        // probe cadence and the probe's resync order on chunk
+        // boundaries (a healthy stream crosses one at least
+        // every keepalive, ~15s).
+        let mut source = WatchdogSource {
+            body: &mut exchange.body,
+            session: self,
+            client,
+            status,
+            next_probe: self.now() + self.probe_interval,
+        };
+        match sse::read_sse(&mut source, &mut dispatch) {
             RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
             RecvErr::Cancelled => ReceiveOutcome::Cancelled,
+            RecvErr::Silent => {
+                status("The event stream went silent — reconnecting.");
+                ReceiveOutcome::Retryable
+            }
+            RecvErr::Resync => ReceiveOutcome::Retryable,
             RecvErr::Eof | RecvErr::Network => ReceiveOutcome::Retryable,
         }
+    }
+
+    /// One self-check probe: read the node's ground-truth
+    /// connection health from its status manifest and compare it
+    /// with the last health this stream delivered. Divergence
+    /// means the bus dropped a transition (or the snapshot lied):
+    /// order a resubscribe — the fresh snapshot replay re-syncs
+    /// the app through the normal path. Two forced resyncs that
+    /// fail to converge stop the forcing (the probe keeps
+    /// reporting on the status line instead of churning the
+    /// stream). Probe failures never raise the link alert: the
+    /// stream itself is the authority on link state, and a dead
+    /// HTTP side takes the stream down with it.
+    fn run_probe(&self, client: &Client, status: &dyn Fn(&str)) {
+        match self.probe_connection(client) {
+            Ok(probed) => {
+                *self.probe_failures.lock().unwrap() = 0;
+                let diverged = match (self.last_health.lock().unwrap().as_ref(), &probed) {
+                    // No health delivered at all, yet the node
+                    // reports an outage: the snapshot never landed.
+                    (None, Some(p)) => p.state != "up",
+                    (None, None) => false,
+                    (Some(last), Some(p)) => {
+                        p.state != last.state || p.since > last.since
+                    }
+                    (Some(_), None) => false,
+                };
+                if diverged {
+                    let mut resyncs = self.probe_resyncs.lock().unwrap();
+                    if *resyncs < 2 {
+                        *resyncs += 1;
+                        status("Node status disagrees with the event stream — resyncing.");
+                        self.force_resync.store(true, Ordering::SeqCst);
+                    } else {
+                        status("Node status still disagrees with the event stream.");
+                    }
+                } else {
+                    *self.probe_resyncs.lock().unwrap() = 0;
+                }
+            }
+            Err(_) => {
+                let mut failures = self.probe_failures.lock().unwrap();
+                *failures += 1;
+                if *failures == 2 {
+                    status("Node status check is failing.");
+                }
+            }
+        }
+    }
+
+    /// The node's reported connection health for this session's
+    /// account, from the same manifest preflight validates.
+    /// `Ok(None)` = the node reports no usable health block.
+    fn probe_connection(&self, client: &Client) -> Result<Option<HealthUpdate>, Error> {
+        let data = self.request_json(client, "GET", "v1/bus/status", None, &[])?;
+        let Some(accounts) = data.get("accounts").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let block = accounts.iter().find(|a| {
+            self.opts.account.is_empty()
+                || a.get("id").and_then(Value::as_str) == Some(self.opts.account.as_str())
+        });
+        let Some(block) = block else {
+            return Ok(None);
+        };
+        let conn = block.get("connection").cloned().unwrap_or(Value::Null);
+        let state = conn.get("state").and_then(Value::as_str).unwrap_or("");
+        if state != "down" && state != "up" && state != "needs_login" {
+            return Ok(None);
+        }
+        Ok(Some(HealthUpdate {
+            account: block
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            state: state.to_string(),
+            since: conn.get("since").and_then(Value::as_i64).unwrap_or(0),
+            attempt: conn.get("attempt").and_then(Value::as_u64).unwrap_or(0) as u32,
+            last_error: conn
+                .get("last_error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            downtime_ms: conn.get("downtime_ms").and_then(Value::as_i64),
+        }))
     }
 
     /// Send a reply to the exact account and conversation the message
@@ -1058,6 +1174,37 @@ enum ReceiveOutcome {
     Retryable,
     Cancelled,
     Fatal(Error),
+}
+
+/// The receive stream's body wrapped with the self-check duties:
+/// on every chunk request it first honours a pending resync
+/// order, then runs the status probe when its cadence comes due
+/// (the probe itself may raise the resync order). Chunk requests
+/// happen at least every keepalive (~15s) on a live stream, so
+/// neither duty can starve.
+struct WatchdogSource<'a> {
+    body: &'a mut http::BodySource,
+    session: &'a Session,
+    client: &'a Client,
+    status: &'a dyn Fn(&str),
+    next_probe: Instant,
+}
+
+impl sse::FrameSource for WatchdogSource<'_> {
+    fn next_chunk(&mut self, out: &mut [u8]) -> Result<usize, sse::RecvErr> {
+        if self.session.force_resync.swap(false, Ordering::SeqCst) {
+            return Err(sse::RecvErr::Resync);
+        }
+        let now = self.session.now();
+        if now >= self.next_probe {
+            self.next_probe = now + self.session.probe_interval;
+            self.session.run_probe(self.client, self.status);
+            if self.session.force_resync.swap(false, Ordering::SeqCst) {
+                return Err(sse::RecvErr::Resync);
+            }
+        }
+        <http::BodySource as sse::FrameSource>::next_chunk(self.body, out)
+    }
 }
 
 /// Interpret only the verified upstream send-result indicator, not arbitrary

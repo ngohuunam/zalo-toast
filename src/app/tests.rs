@@ -4513,6 +4513,32 @@ fn session_end_and_reconnect_drive_link_alerts() {
 }
 
 #[test]
+fn repeated_reconnecting_keeps_the_first_start_and_the_snooze() {
+    let mut app = popup();
+    let reconnecting = zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string();
+    app.0.session_status(0, reconnecting.clone());
+    let first = app
+        .0
+        .popup_mgr
+        .alert(wall_now_ms())
+        .expect("first reconnect raises the link alert");
+    assert_eq!(first.kind, AlertKind::LinkDown);
+    // The user puts the alert away; the engine keeps cycling.
+    app.0.popup_mgr.snooze_alert(first.since);
+    app.0.session_status(0, reconnecting);
+    // Still hidden (the refresh kept the snooze) and, once the
+    // snooze lapses, the alert still carries the FIRST outage
+    // start, not the latest retry's.
+    assert!(app.0.popup_mgr.alert(first.since + 1).is_none());
+    let after = app
+        .0
+        .popup_mgr
+        .alert(first.since + zrust_notify_cpui::cards::ALERT_SNOOZE_MS + 1)
+        .expect("alert returns after the snooze");
+    assert_eq!(after.since, first.since);
+}
+
+#[test]
 fn login_updates_drive_the_panel() {
     let mut app = popup();
     let upd = |phase: &str| zrust_notify_cpui::engine::LoginUpdate {

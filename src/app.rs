@@ -685,10 +685,22 @@ impl NotifyApp {
         if status == zrust_notify_cpui::engine::STATUS_CONNECTED {
             self.popup_mgr.clear_alerts(true);
         } else if status == zrust_notify_cpui::engine::STATUS_RECONNECTING {
+            // The engine reports RECONNECTING once per retry
+            // cycle of the SAME outage. Reuse the recorded start
+            // when a LinkDown for this account already sits in
+            // the slot: a fresh `since` every cycle would make
+            // the outage look brand-new to the Manager, resetting
+            // its clock and silently cancelling the user's snooze.
+            let since = self
+                .popup_mgr
+                .slot_alert(true)
+                .filter(|a| a.kind == AlertKind::LinkDown && a.account == self.account)
+                .map(|a| a.since)
+                .unwrap_or_else(wall_now_ms);
             self.popup_mgr.set_alert(Alert {
                 account: self.account.clone(),
                 kind: AlertKind::LinkDown,
-                since: wall_now_ms(),
+                since,
                 attempt: 0,
                 last_error: String::new(),
                 downtime_ms: None,
@@ -1363,6 +1375,7 @@ impl NotifyApp {
             }
         }
         let mut stack_height = 0.0;
+        let mut alert_height = 0.0;
         let mut footer_height = 0.0;
         let footer_slot_height = ui.theme().control_height;
         let stack_lift = footer_slot_height * 1.5 + 42.0;
@@ -1370,17 +1383,29 @@ impl NotifyApp {
             .w_fill()
             .h_fill()
             .p(6.0)
-            .gap(6.0 + stack_lift)
+            .gap(6.0)
             .opacity(if ready { 1.0 } else { 0.0 })
             .children(|ui| {
+                // The alert is pinned ABOVE the scroll viewport, no
+                // longer inside it: with a tall card stack the old
+                // in-scroll placement let stick_to_end scroll the
+                // alert out of view exactly when the stack was full.
+                if let Some(alert) = &alert {
+                    let (_, alert_block) = ui.column().w_fill().children_with_response(|ui| {
+                        self.alert_ui(ui, alert, now_ms, &mut alert_snooze, &mut alert_dismiss);
+                    });
+                    alert_height = alert_block.rect().h;
+                }
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .gap(6.0 + stack_lift)
+                    .children(|ui| {
                 // The viewport is bounded by the actual window; its CONTENT is
                 // intrinsic/unbounded vertically, so CPUI measures wrapped text,
                 // newlines, editor and error controls instead of guessing lines.
                 ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
-                        if let Some(alert) = &alert {
-                            self.alert_ui(ui, alert, now_ms, &mut alert_snooze, &mut alert_dismiss);
-                        }
                         for toast in &toasts {
                             let progress = if highlighted {
                                 1.0
@@ -1431,6 +1456,7 @@ impl NotifyApp {
                         }
                     });
                 footer_height = footer.rect().h;
+                    });
             });
         self.hover_row = self.frame_hover_row;
         if let Some(cid) = self.pending_body_expand.take() {
@@ -1488,9 +1514,16 @@ impl NotifyApp {
         if open_main {
             ui.open_window(Window::MAIN, main_options());
         }
-        if stack_height > 0.0 {
+        if stack_height > 0.0 || alert_height > 0.0 {
             let footer_extra = footer_height + 18.0 + stack_lift;
-            self.layout_popup_window(ui, stack_height + footer_extra);
+            // The pinned alert adds its measured height plus the
+            // outer column's gap to the window's content total.
+            let alert_extra = if alert_height > 0.0 {
+                alert_height + 6.0
+            } else {
+                0.0
+            };
+            self.layout_popup_window(ui, alert_extra + stack_height + footer_extra);
         } else {
             // Response rectangles come from the preceding laid-out frame.
             ui.request_repaint();
@@ -2494,6 +2527,32 @@ pub fn run() {
     let bus = Arc::new(Bus::new());
     let conn: ConnSlot = Arc::new(Mutex::new(None));
     let popup_mgr = build_manager(&bus, &conn);
+    // Snooze-wake ticker: while the popup is open, its own
+    // repaint clock catches a snooze lapsing — but tray-only
+    // (every window closed) nothing repaints, so a lapsed snooze
+    // would stay hidden until unrelated traffic happened to wake
+    // the UI. This thread watches the manager's wake schedule
+    // and pokes the bus the moment a lapse comes due; the normal
+    // update pass then reopens the popup if the alert is back.
+    {
+        let tick_bus = bus.clone();
+        let tick_mgr = popup_mgr.clone();
+        std::thread::spawn(move || {
+            let mut pushed_wake: Option<i64> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = wall_now_ms();
+                match tick_mgr.alert_wake_ms(now) {
+                    Some(wake) if wake <= now && pushed_wake != Some(wake) => {
+                        pushed_wake = Some(wake);
+                        tick_bus.push(AppMsg::PopupChanged);
+                    }
+                    Some(_) => {}
+                    None => pushed_wake = None,
+                }
+            }
+        });
+    }
     let cleanup_error = update::cleanup_previous_install()
         .err()
         .map(|e| e.to_string());
