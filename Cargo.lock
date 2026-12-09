@@ -564,8 +564,8 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=6df69cef725b62fc2472669ce9668e5b6017892b#6df69cef725b62fc2472669ce9668e5b6017892b"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -594,13 +594,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=6df69cef725b62fc2472669ce9668e5b6017892b#6df69cef725b62fc2472669ce9668e5b6017892b"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
 
 [[package]]
 name = "cpui-render"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=6df69cef725b62fc2472669ce9668e5b6017892b#6df69cef725b62fc2472669ce9668e5b6017892b"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -616,6 +616,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "skrifa",
  "softbuffer",
+ "sys-locale",
  "unicode-bidi",
  "unicode-properties",
  "unicode-segmentation",

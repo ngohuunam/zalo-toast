@@ -25,7 +25,7 @@ webpki-roots = "0.26"
 # AppControl, which the tray-resident design requires and which the reviewed
 # upstream source (dev branch, post-v0.1.3) provides. Pinned to the dev HEAD
 # whose tree is a superset of the reviewed copy in ~/workspace/cpui-review.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "6df69cef725b62fc2472669ce9668e5b6017892b" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "197900dbde8f5e3500f767746db69e9c72aa7d43" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
