@@ -568,6 +568,7 @@ fn popup() -> Popup {
         picker_left_at: HashMap::new(),
         hover_row: None,
         press_frozen_row: None,
+        press_held: false,
         press_active: false,
         frame_hover_row: None,
         control_hover: HashMap::new(),
@@ -2588,6 +2589,9 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         bounds.y1 - bounds.y0 < 70.0,
         "compact earlier text must fit three rendered lines: {bounds:?}"
     );
+    // Restore the pointer over the history: wheel scrolls route to the
+    // area under the pointer, so the scroll back down needs it there.
+    context.input.pointer = Some((100.0, 100.0));
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
@@ -3084,12 +3088,11 @@ fn compact_unread_history_starts_with_five_newest_and_scrolls_without_growing() 
         context.frame(&mut target, &mut app);
     }
     // The pointer is still parked on the newest row from the scrollbar
-    // check above, which hover-opens it; move it away so the geometry
-    // comparison below measures the closed preview again.
+    // check above, which hover-opens it; move it away and let the card
+    // height animation finish so the geometry comparison below measures
+    // the settled closed preview again.
     context.input.pointer = None;
-    for _ in 0..2 {
-        context.frame(&mut target, &mut app);
-    }
+    settle(&mut app, &mut context);
     assert_eq!(bounds_of(&context, "unread 22"), newest);
     add(&mut app, 23);
     settle(&mut app, &mut context);

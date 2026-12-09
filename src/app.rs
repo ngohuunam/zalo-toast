@@ -284,6 +284,10 @@ pub struct NotifyApp {
     /// widget tree cannot change between press and release (CPUI only
     /// completes a click when both land on the same widget).
     press_frozen_row: Option<(u64, usize)>,
+    /// A press has begun and its release has not been rendered yet. The
+    /// edge flags (`pressed`/`released`) are only visible in a frame's
+    /// first pass, so the held state is latched here across passes.
+    press_held: bool,
     press_active: bool,
     frame_hover_row: Option<(u64, usize)>,
     control_hover: HashMap<(u64, usize, u8), bool>,
@@ -858,12 +862,20 @@ impl NotifyApp {
         // on the same widget, and a row that opens or zooms between the
         // two frames swaps the widget under the pointer, silently eating
         // body clicks. The snapshot is the pre-press frame's hover row.
+        // The latch is state, not the raw flags: a frame renders in
+        // several passes and the edge flags are cleared after the first,
+        // and a bare press/release pair (the offscreen driver, some
+        // platform paths) never raises `down` at all.
         let input = ui.input();
         if input.pressed {
             self.press_frozen_row = self.hover_row;
+            self.press_held = true;
         }
-        self.press_active = input.down;
-        self.frame_hover_row = if input.down {
+        if input.released || input.cancel {
+            self.press_held = false;
+        }
+        self.press_active = self.press_held || input.down;
+        self.frame_hover_row = if self.press_active {
             self.press_frozen_row
         } else {
             None
@@ -1729,6 +1741,7 @@ pub fn run() {
         picker_left_at: HashMap::new(),
         hover_row: None,
         press_frozen_row: None,
+        press_held: false,
         press_active: false,
         frame_hover_row: None,
         control_hover: HashMap::new(),
