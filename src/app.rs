@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 mod toast;
 use toast::ToastStack;
 
-use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Place, Theme, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, Waker, Window};
 
-use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus, REACTION_ICONS};
+use zrust_notify_cpui::cards::{
+    reaction_glyph, Card, Manager, Status as CardStatus, REACTION_PICKER_ICONS,
+};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
 use zrust_notify_cpui::settings::{self, Settings};
 use zrust_notify_cpui::update::{self, UpdateEvent};
@@ -249,6 +251,15 @@ fn build_manager(bus: &Arc<Bus>, conn: &ConnSlot) -> Arc<Manager> {
 // ---------------------------------------------------------------------------
 // The application.
 
+/// Resting the pointer on the react button this long opens its
+/// reaction picker; a plain click on the button sends the default
+/// 👍 instead. Once open, the picker closes after the pointer has
+/// left the button + picker zone for PICKER_CLOSE_GRACE.
+const REACTION_HOVER_DWELL: Duration = Duration::from_millis(500);
+const PICKER_CLOSE_GRACE: Duration = Duration::from_millis(300);
+/// The reaction a plain click on the react button sends.
+const DEFAULT_REACTION: &str = "like";
+
 pub struct NotifyApp {
     bus: Arc<Bus>,
     popup_mgr: Arc<Manager>,
@@ -263,6 +274,10 @@ pub struct NotifyApp {
     trust_http: bool,
     reaction_pickers: HashMap<u64, Message>,
     message_rows: HashMap<(u64, usize), (f32, f32, f32, f32)>,
+    react_hover_since: HashMap<(u64, usize), Instant>,
+    picker_hover: HashMap<(u64, usize), bool>,
+    picker_left_at: HashMap<(u64, usize), Instant>,
+    control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
@@ -955,7 +970,16 @@ impl NotifyApp {
         let mut quote_target = None;
         let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
         let message_rows = &mut self.message_rows;
+        let react_hover_since = &mut self.react_hover_since;
+        let picker_hover = &mut self.picker_hover;
+        let picker_left_at = &mut self.picker_left_at;
+        let control_hover = &mut self.control_hover;
         let mut reaction = None;
+        // Set when a react control (picker toggle or a picker icon) is
+        // clicked this frame: such clicks must not leak into the row /
+        // content click paths that expand the card and focus the
+        // composer — reacting never opens the text input.
+        let mut react_used = false;
         let title = if !card.message.conversation_name.is_empty() {
             card.message.conversation_name.clone()
         } else {
@@ -1034,6 +1058,18 @@ impl NotifyApp {
                                     if !time.is_empty() {
                                         ui.text(time).muted();
                                     }
+                                    if expanded
+                                        && grow_text_button(
+                                            ui,
+                                            control_hover,
+                                            (card.id, usize::MAX, 3),
+                                            "Thu nhỏ",
+                                            false,
+                                            false,
+                                        )
+                                    {
+                                        collapse = true;
+                                    }
                                     if ui.button("✕").ghost().disabled(busy).clicked() {
                                         dismiss = true;
                                     }
@@ -1064,44 +1100,126 @@ impl NotifyApp {
                                                                 .w_fill()
                                                                 .children_with_response(|ui| {
                                                                     // Retain row geometry: parent responses arrive after
-                                                                    // their children. Compact actions float over the text
-                                                                    // so they never change its wrapping or row height.
+                                                                    // their children. Hover opens the row in place —
+                                                                    // full text plus the small action column, in
+                                                                    // flow — so no overlay can spill onto neighbours.
                                                                     let row_hovered = message_rows.get(&(card.id, index))
                                                                         .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
                                                                             px >= x && px < x + w && py >= y && py < y + h));
                                                                     let sending_reaction = card.reaction_for(message)
                                                                         .is_some_and(|state| state.status == CardStatus::Sending);
+                                                                    let react_key = (card.id, index, 0u8);
+                                                                    let reply_key = (card.id, index, 1u8);
+                                                                    if !row_hovered {
+                                                                        // The buttons live inside the row:
+                                                                        // an unhovered row means unhovered
+                                                                        // buttons, whatever last frame said.
+                                                                        control_hover.insert(react_key, false);
+                                                                        control_hover.insert(reply_key, false);
+                                                                    }
+                                                                    // Hover dwell on the react button
+                                                                    // itself: resting on it for
+                                                                    // REACTION_HOVER_DWELL opens the
+                                                                    // picker (a plain click sends the
+                                                                    // default reaction instead). The
+                                                                    // button's hover state is last
+                                                                    // frame's — it refreshes when the
+                                                                    // button renders below, which only
+                                                                    // happens while the row is hovered.
+                                                                    if !busy
+                                                                        && !sending_reaction
+                                                                        && control_hover.get(&react_key).copied().unwrap_or(false)
+                                                                    {
+                                                                        let since = react_hover_since
+                                                                            .entry((card.id, index))
+                                                                            .or_insert(presentation_now);
+                                                                        if picker_target.as_ref() != Some(message) {
+                                                                            let waited = presentation_now.duration_since(*since);
+                                                                            if waited >= REACTION_HOVER_DWELL {
+                                                                                picker_target = Some(message.clone());
+                                                                            } else {
+                                                                                ui.request_repaint_after(REACTION_HOVER_DWELL - waited);
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        react_hover_since.remove(&(card.id, index));
+                                                                    }
+                                                                    // Picker close: the react button and
+                                                                    // the picker form one hover zone.
+                                                                    // Leaving both for PICKER_CLOSE_GRACE
+                                                                    // closes the picker; re-entering the
+                                                                    // zone resets the grace timer.
+                                                                    if picker_target.as_ref() == Some(message) {
+                                                                        let zone_hovered = ui.pointer().is_some()
+                                                                            && (control_hover.get(&react_key).copied().unwrap_or(false)
+                                                                                || picker_hover.get(&(card.id, index)).copied().unwrap_or(false));
+                                                                        if zone_hovered {
+                                                                            picker_left_at.remove(&(card.id, index));
+                                                                        } else {
+                                                                            let left = picker_left_at
+                                                                                .entry((card.id, index))
+                                                                                .or_insert(presentation_now);
+                                                                            let waited = presentation_now.duration_since(*left);
+                                                                            if waited >= PICKER_CLOSE_GRACE {
+                                                                                picker_target = None;
+                                                                                picker_left_at.remove(&(card.id, index));
+                                                                            } else {
+                                                                                ui.request_repaint_after(PICKER_CLOSE_GRACE - waited);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    let row_open = expanded
+                                                                        || row_hovered
+                                                                        || sending_reaction
+                                                                        || picker_target.as_ref() == Some(message);
+                                                                    // The open row zooms its text by 30%
+                                                                    // while it is being interacted with;
+                                                                    // the action buttons keep their own
+                                                                    // fixed sizes and never scale with it.
+                                                                    let zoomed = row_hovered
+                                                                        || sending_reaction
+                                                                        || picker_target.as_ref() == Some(message);
+                                                                    let react_size = control_size(control_hover, react_key);
+                                                                    let reply_size = control_size(control_hover, reply_key);
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
                                                                         if sending_reaction {
                                                                             loading_icon(ui, spinner_elapsed, motion);
                                                                         } else if row_hovered {
-                                                                            if ui.button("☺").ghost().small().w(40.0).clicked() {
-                                                                                if expanded {
-                                                                                    if picker_target.as_ref() == Some(message) {
-                                                                                        picker_target = None;
-                                                                                    } else {
-                                                                                        picker_target = Some(message.clone());
-                                                                                    }
-                                                                                } else {
-                                                                                    reaction = Some((message.clone(), "like"));
-                                                                                }
+                                                                            if grow_icon_button(ui, control_hover, react_key, "☺", false, false) {
+                                                                                // A plain click sends the
+                                                                                // default reaction at once:
+                                                                                // no picker, no composer.
+                                                                                react_used = true;
+                                                                                reaction = Some((message.clone(), DEFAULT_REACTION));
+                                                                                picker_target = None;
+                                                                                picker_left_at.remove(&(card.id, index));
                                                                             }
-                                                                            if message.can_reply() && ui.button("↶").ghost().small().w(40.0).clicked() {
+                                                                            if message.can_reply() && grow_icon_button(ui, control_hover, reply_key, "↶", false, false) {
                                                                                 quote_target = Some(message.clone());
                                                                                 expand = true;
                                                                             }
                                                                         }
                                                                     };
-                                                                    let mut actions_theme = ui.theme();
-                                                                    actions_theme.control_height_sm = 40.0;
-                                                                    actions_theme.font_size_sm = 24.0;
-                                                                    actions_theme.spacing = 0.0;
-                                                                    if expanded {
+                                                                    if row_open {
+                                                                        let actions_w = react_size
+                                                                            + if message.can_reply() { 2.0 + reply_size } else { 0.0 };
+                                                                        let actions_h = if message.can_reply() {
+                                                                            react_size.max(reply_size)
+                                                                        } else {
+                                                                            react_size
+                                                                        };
                                                                         let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
-                                                                            ui.column().w_fill().children(|ui| body.render(ui, true));
-                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(82.0).h(40.0).gap(2.0).disabled(busy).children(&mut render_actions));
+                                                                            if zoomed {
+                                                                                let mut zoom_theme = ui.theme();
+                                                                                zoom_theme.font_size *= 1.3;
+                                                                                zoom_theme.font_size_sm *= 1.3;
+                                                                                ui.with_theme(zoom_theme, |ui| ui.column().w_fill().children(|ui| body.render(ui, true)));
+                                                                            } else {
+                                                                                ui.column().w_fill().children(|ui| body.render(ui, true));
+                                                                            }
+                                                                            ui.row().w(actions_w).h(actions_h).gap(2.0).disabled(busy).children(&mut render_actions);
                                                                         });
-                                                                        expand |= row.clicked();
+                                                                        expand |= row.clicked() && !react_used;
                                                                         let rect = row.rect();
                                                                         message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
                                                                         let hovered_now = ui.pointer().is_some_and(|(px, py)|
@@ -1114,28 +1232,24 @@ impl NotifyApp {
                                                                             cpui::Font::ui(ui.theme().font_size),
                                                                         );
                                                                         preview.render(ui, false);
-                                                                        if row_hovered || sending_reaction {
-                                                                            if let Some(&(x, y, w, h)) = message_rows.get(&(card.id, index)) {
-                                                                                ui.with_theme(actions_theme, |ui| {
-                                                                                    ui.overlay(Place::At(x + w - 82.0, y + (h - 40.0) / 2.0))
-                                                                                        .w(82.0).h(40.0).flex_row().gap(2.0).disabled(busy)
-                                                                                        .children(&mut render_actions);
-                                                                                });
-                                                                            }
-                                                                        }
                                                                     }
-                                                                    if expanded && picker_target.as_ref() == Some(message) {
-                                                                        for icons in REACTION_ICONS.chunks(4) {
-                                                                            ui.row().gap(4.0).disabled(busy).children(|ui| {
-                                                                                for icon in icons {
-                                                                                    if ui.button(*icon).clicked() {
-                                                                                        reaction = Some((message.clone(), *icon));
+                                                                    if row_open && picker_target.as_ref() == Some(message) {
+                                                                        let mut picker_theme = ui.theme();
+                                                                        picker_theme.control_height = 30.0;
+                                                                        picker_theme.font_size = 17.0;
+                                                                        let (_, picker_row) = ui.with_theme(picker_theme, |ui| {
+                                                                            ui.row().gap(4.0).disabled(busy).children_with_response(|ui| {
+                                                                                for icon in REACTION_PICKER_ICONS {
+                                                                                    if ui.button(reaction_glyph(icon)).clicked() {
+                                                                                        react_used = true;
+                                                                                        reaction = Some((message.clone(), icon));
                                                                                     }
                                                                                 }
-                                                                            });
-                                                                        }
+                                                                            })
+                                                                        });
+                                                                        picker_hover.insert((card.id, index), picker_row.hovered());
                                                                     }
-                                                                    if expanded {
+                                                                    if row_open {
                                                                         if let Some(state) = card.reaction_for(message) {
                                                                             match state.status {
                                                                                 CardStatus::Sending | CardStatus::Succeeded => {}
@@ -1145,7 +1259,7 @@ impl NotifyApp {
                                                                         }
                                                                     }
                                                                 });
-                                                            expand |= response.clicked();
+                                                            expand |= response.clicked() && !react_used;
                                                             if !expanded {
                                                                 let rect = response.rect();
                                                                 let hovered_now = ui.pointer().is_some_and(|(px, py)|
@@ -1168,7 +1282,7 @@ impl NotifyApp {
                                                         });
                                                     }
                                                 });
-                                            expand |= content.clicked();
+                                            expand |= content.clicked() && !react_used;
                                             content.rect().h
                                         });
                                     // Keep an idle cue: CPUI's native scrollbar appears on
@@ -1180,20 +1294,25 @@ impl NotifyApp {
                                         ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
                                     }
                                 });
-                                if expanded {
-                                    if can_reply && card.quoted {
-                                        ui.text(format!(
-                                            "Trích dẫn {}: {}",
-                                            card.quote_message().sender,
-                                            display_text(&card.quote_message().text, 160)
-                                        ))
-                                        .muted();
-                                    }
-                                    ui.row().gap(6.0).disabled(busy).children(|ui| {
-                                        if can_reply && card.quoted {
-                                            if ui.button("Huỷ trích dẫn").clicked() {
-                                                quote_change = Some(false);
-                                            }
+                                if expanded && can_reply && card.quoted {
+                                    ui.row().gap(6.0).children(|ui| {
+                                        ui.column().w_fill().children(|ui| {
+                                            ui.text(format!(
+                                                "Trích dẫn {}: {}",
+                                                card.quote_message().sender,
+                                                display_text(&card.quote_message().text, 160)
+                                            ))
+                                            .muted();
+                                        });
+                                        if grow_icon_button(
+                                            ui,
+                                            control_hover,
+                                            (card.id, usize::MAX, 4),
+                                            "−",
+                                            false,
+                                            busy,
+                                        ) {
+                                            quote_change = Some(false);
                                         }
                                     });
                                 }
@@ -1202,34 +1321,33 @@ impl NotifyApp {
                                 if expanded {
                                     ui.key("reply", |ui| {
                                         if can_reply {
-                                            let resp = ui
-                                                .text_input(editor)
-                                                .placeholder("Trả lời…")
-                                                .max_length(900)
-                                                .response();
-                                            if resp.submitted() {
-                                                send = true;
-                                            }
-                                            editor_resp = Some(resp);
+                                            // The send control is an icon button at the
+                                            // end of the input's own row; collapse
+                                            // lives in the card header ("Thu nhỏ").
+                                            ui.row().gap(6.0).children(|ui| {
+                                                ui.column().w_fill().children(|ui| {
+                                                    let resp = ui
+                                                        .text_input(editor)
+                                                        .placeholder("Trả lời…")
+                                                        .max_length(900)
+                                                        .response();
+                                                    if resp.submitted() {
+                                                        send = true;
+                                                    }
+                                                    editor_resp = Some(resp);
+                                                });
+                                                if grow_icon_button(
+                                                    ui,
+                                                    control_hover,
+                                                    (card.id, usize::MAX, 2),
+                                                    ">",
+                                                    true,
+                                                    busy,
+                                                ) {
+                                                    send = true;
+                                                }
+                                            });
                                         }
-                                        ui.row().gap(6.0).children(|ui| {
-                                            if can_reply
-                                                && ui
-                                                    .button(if card.is_reply_retry() {
-                                                        "Gửi lại"
-                                                    } else {
-                                                        "Gửi"
-                                                    })
-                                                    .primary()
-                                                    .disabled(busy)
-                                                    .clicked()
-                                            {
-                                                send = true;
-                                            }
-                                            if ui.button("Thu gọn").ghost().clicked() {
-                                                collapse = true;
-                                            }
-                                        });
                                         if !card.err.is_empty() {
                                             ui.text(card.err.clone());
                                             ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
@@ -1237,7 +1355,7 @@ impl NotifyApp {
                                     });
                                 }
                                 if card.status == CardStatus::Sending {
-                                    ui.row().h(40.0).children(|ui| {
+                                    ui.row().h(30.0).children(|ui| {
                                         loading_icon(ui, spinner_elapsed, motion);
                                     });
                                 }
@@ -1377,6 +1495,80 @@ impl NotifyApp {
 
 // A small rotating glyph needs no independent animation clock. Use the toast's
 // presentation clock, so bulk-hover freezes it alongside the other transitions.
+/// The toast's small controls rest at 30px so they stay out of the
+/// way, and grow to 40px while hovered so they stay easy to hit.
+/// The size comes from last frame's hover state, so it is stable
+/// within a frame; a hover change requests a repaint so the resize
+/// lands on the next one.
+const CONTROL_REST_SIZE: f32 = 30.0;
+const CONTROL_HOVER_SIZE: f32 = 40.0;
+
+fn control_size(hover: &HashMap<(u64, usize, u8), bool>, key: (u64, usize, u8)) -> f32 {
+    if hover.get(&key).copied().unwrap_or(false) {
+        CONTROL_HOVER_SIZE
+    } else {
+        CONTROL_REST_SIZE
+    }
+}
+
+fn grow_icon_button(
+    ui: &mut Ui<'_>,
+    hover: &mut HashMap<(u64, usize, u8), bool>,
+    key: (u64, usize, u8),
+    label: &str,
+    primary: bool,
+    disabled: bool,
+) -> bool {
+    let size = control_size(hover, key);
+    let mut theme = ui.theme();
+    theme.control_height_sm = size;
+    theme.font_size_sm = if size > CONTROL_REST_SIZE { 24.0 } else { 17.0 };
+    theme.spacing = 0.0;
+    let resp = ui.with_theme(theme, |ui| {
+        let button = ui.button(label).small().w(size).disabled(disabled);
+        if primary {
+            button.primary().response()
+        } else {
+            button.ghost().response()
+        }
+    });
+    let hovered = resp.hovered();
+    if hover.insert(key, hovered).unwrap_or(false) != hovered {
+        ui.request_repaint();
+    }
+    resp.clicked()
+}
+
+fn grow_text_button(
+    ui: &mut Ui<'_>,
+    hover: &mut HashMap<(u64, usize, u8), bool>,
+    key: (u64, usize, u8),
+    label: &str,
+    primary: bool,
+    disabled: bool,
+) -> bool {
+    let size = control_size(hover, key);
+    let mut theme = ui.theme();
+    theme.control_height_sm = size;
+    if size > CONTROL_REST_SIZE {
+        theme.font_size_sm = 18.0;
+    }
+    theme.spacing = 0.0;
+    let resp = ui.with_theme(theme, |ui| {
+        let button = ui.button(label).small().disabled(disabled);
+        if primary {
+            button.primary().response()
+        } else {
+            button.ghost().response()
+        }
+    });
+    let hovered = resp.hovered();
+    if hover.insert(key, hovered).unwrap_or(false) != hovered {
+        ui.request_repaint();
+    }
+    resp.clicked()
+}
+
 fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
     const FRAMES: [&str; 4] = ["◴", "◷", "◶", "◵"];
     FRAMES[if motion {
@@ -1387,12 +1579,8 @@ fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
 }
 
 fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
-    let mut theme = ui.theme();
-    theme.font_size *= 2.0;
-    ui.with_theme(theme, |ui| {
-        ui.column().w(40.0).h(40.0).children(|ui| {
-            ui.text(loading_glyph(elapsed, motion)).muted();
-        });
+    ui.column().w(30.0).h(30.0).children(|ui| {
+        ui.text(loading_glyph(elapsed, motion)).muted();
     });
     if motion {
         ui.request_repaint_after(Duration::from_millis(100));
@@ -1492,6 +1680,10 @@ pub fn run() {
         trust_http: false,
         reaction_pickers: HashMap::new(),
         message_rows: HashMap::new(),
+        react_hover_since: HashMap::new(),
+        picker_hover: HashMap::new(),
+        picker_left_at: HashMap::new(),
+        control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,

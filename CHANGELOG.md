@@ -4,6 +4,19 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+> Agent: **Muse** · 2026-12-09 — thiết kế chủ sở hữu chốt qua 4 bản render mockup trong ngày (dòng hover phóng 1.3x; nút nghỉ 30×30, hover 40×40; bấm ☺ = 👍 mặc định; composer dùng icon). Mục này thay thế hành vi của hai mục Codex bên dưới (nút 40×40 tĩnh, overlay compact).
+
+### Changed — luật hover mới cho toast: dòng phóng 1.3x, nút nghỉ 30 / hover 40, bấm react = 👍
+
+- `src/app.rs`: bỏ hẳn overlay compact. Hover một tin trong toast compact (hoặc tin đang gửi reaction / đang mở picker) sẽ bung riêng tin đó ngay trong flow — hiện đủ nội dung, cột action riêng và picker khi mở — nên không còn phần tử nào vẽ chồng lên hàng kề. Tin đang được tương tác **phóng chữ lên 1.3x**; các nút action giữ cỡ cố định của chúng, không scale theo dòng. Reply giữ nguyên (chỉ hiện khi `can_reply`, đúng quote target, mở composer, giữ draft).
+- `src/app.rs`: mọi control nhỏ của toast dùng chung một luật cỡ: **nghỉ 30×30 logical px, hover phóng 40×40** (trạng thái hover của frame trước quyết định cỡ frame này; đổi trạng thái thì repaint ngay). Áp cho react/reply trên tin, nút gửi ">", nút huỷ trích dẫn "−" và nút chữ "Thu nhỏ"; hàng action hai nút rộng 62 logical px lúc nghỉ; spinner tại hàng tin và spinner gửi chung dùng khung 30×30.
+- `src/app.rs`: nút react có hai hành vi tách bạch — **bấm luôn thì gửi ngay reaction mặc định 👍 (like)**, không mở picker, không mở ô nhập; **giữ hover trên chính nút react 500 ms** thì picker mới mở cho đúng tin đó (dwell tính trên nút, không còn tính trên cả hàng tin). Picker và nút react là một vùng hover chung: rời khỏi cả hai quá 300 ms thì picker tự đóng, vào lại trong hạn thì timer đóng reset; chọn một icon thì gửi icon đó và đóng; bấm lại nút react khi picker đang mở cũng gửi 👍 và đóng.
+- `src/cards.rs` + `src/app.rs`: picker chỉ còn **6 reaction cơ bản của Zalo** — heart, like, haha, wow, cry, angry, đúng thứ tự thanh react của Zalo (phần còn lại nằm sau nút + và phải trả phí, theo ảnh chủ sở hữu gửi 2026-12-09) — và hiển thị bằng **glyph icon thật** (❤️ 👍 😆 😮 😢 😡, thêm `reaction_glyph` trong `src/cards.rs`) thay cho chữ tên icon. Thêm hằng `REACTION_PICKER_ICONS`; tập 17 tên `REACTION_ICONS` giữ nguyên ở đường gửi/validate.
+- `src/app.rs`: vùng composer bỏ hết nút chữ — nút gửi thành **icon ">" primary nằm cuối hàng của chính ô input** (Enter trong ô vẫn gửi như cũ; trạng thái gửi lại sau lỗi vẫn là nút này, kèm dòng lỗi như cũ), nút thu gọn thành **nút chữ "Thu nhỏ" ở header thẻ, kế bên nút ✕**, và huỷ trích dẫn thành **icon "−"** nằm cuối dòng chip trích dẫn.
+- `src/app.rs`: click vào nút react hoặc icon trong picker không rò sang đường click của hàng/nội dung (đường này bung cả thẻ và focus ô nhập) — react không bao giờ mở ô nhập text; chỉ reply mới mở composer.
+- `src/app/tests.rs`: cập nhật theo thiết kế mới — `row_actions_hover_permissions_and_quote_target_preserve_draft` (dwell mở picker, chọn glyph ❤️ = heart, bấm ☺ gửi like mặc định, bounds nút nghỉ ~30×30, react không focus composer), test dwell đổi thành `hover_dwell_on_react_button_opens_picker_without_click`, `popup_picker_exposes_only_the_six_basic_reactions` khẳng định picker bày đúng 6 glyph và không bày tên icon nào, các test gửi/thu gọn/huỷ trích dẫn dùng nhãn mới (">", "Thu nhỏ", "−").
+- `README.md`, `SPEC.md`, `docs/toast-layout.md`: đồng bộ mô tả mới; các mục Codex bên dưới giữ vai trò lịch sử của đợt 40×40/overlay.
+
 > Agent: **Codex (DeepSeek Harness)** · Session Ref: `codex/20261209-122940`
 
 ### Changed — action trên tin ở toast thu gọn

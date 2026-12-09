@@ -31,6 +31,26 @@ pub const REACTION_ICONS: [&str; 17] = [
     "sad", "cool", "bomb", "thanks", "pray",
 ];
 
+/// The six reactions Zalo's own picker offers for free, in Zalo's
+/// order; everything beyond them sits behind the picker's paid "+".
+/// The toast picker offers exactly these six. The wider
+/// REACTION_ICONS set stays valid on the send path.
+pub const REACTION_PICKER_ICONS: [&str; 6] = ["heart", "like", "haha", "wow", "cry", "angry"];
+
+/// Display glyph for a picker reaction. The picker shows glyphs, not
+/// names; the send path and reaction state keep using the icon names.
+pub fn reaction_glyph(icon: &str) -> &'static str {
+    match icon {
+        "heart" => "❤️",
+        "like" => "👍",
+        "haha" => "😆",
+        "wow" => "😮",
+        "cry" => "😢",
+        "angry" => "😡",
+        _ => "☺",
+    }
+}
+
 #[derive(Default)]
 struct Actions {
     reply: Option<QuoteSendFunc>,

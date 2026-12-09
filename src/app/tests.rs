@@ -1,5 +1,6 @@
 use super::*;
 use cpui::{Context, Offscreen};
+use zrust_notify_cpui::cards::REACTION_ICONS;
 
 fn hover_message_row(
     app: &mut Popup,
@@ -19,6 +20,43 @@ fn hover_message_row(
     for _ in 0..3 {
         context.frame(target, app);
     }
+}
+
+fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, label: &str) {
+    let tree = context.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+        .unwrap_or_else(|| panic!("missing {label}"))
+        .1
+        .bounds()
+        .unwrap();
+    context.input.pointer = Some((
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    ));
+    for _ in 0..3 {
+        context.frame(target, app);
+    }
+}
+
+/// Hover the react button of one row, then backdate its dwell timer so
+/// the next frames open the reaction picker for that row's message.
+fn dwell_open_picker(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    card_id: u64,
+    index: usize,
+) {
+    hover_label(app, context, target, "☺");
+    app.0.react_hover_since.insert(
+        (card_id, index),
+        Instant::now() - REACTION_HOVER_DWELL - Duration::from_millis(100),
+    );
+    context.frame(target, app);
+    context.frame(target, app);
 }
 
 fn assert_no_large_row_actions(tree: &cpui::accesskit::TreeUpdate) {
@@ -77,18 +115,51 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
             .iter()
             .any(|(_, n)| n.label() == Some(label)));
     }
-    click_label(&mut app, &mut context, &mut target, "☺");
+    // Resting on the react button opens the picker for the hovered
+    // message; picking a glyph reacts with that icon.
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 1);
     assert!(
         !app.0.toasts.items[0].expanded,
         "compact reaction must not expand the toast"
     );
+    assert_eq!(
+        app.0.reaction_pickers.get(&id),
+        Some(&first),
+        "dwell on the react button should open the picker for the hovered message"
+    );
+    target = settle(&mut app, &mut context);
+    click_label(&mut app, &mut context, &mut target, "❤️");
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert_eq!(
+        app.0.popup_mgr.snapshot()[0]
+            .reaction_for(&first)
+            .unwrap()
+            .icon,
+        "heart",
+        "compact picker should react to the hovered message"
+    );
+    // A plain click on the react button skips the picker and sends
+    // the default 👍 at once.
+    click_label(&mut app, &mut context, &mut target, "☺");
+    assert!(!app.0.reaction_pickers.contains_key(&id));
     assert_eq!(
         app.0.popup_mgr.snapshot()[0]
             .reaction_for(&first)
             .unwrap()
             .icon,
         "like",
-        "compact reaction should immediately select Like"
+        "a plain click should send the default reaction"
+    );
+    let reacted_tree = context.accessibility();
+    let focused_role = reacted_tree
+        .nodes
+        .iter()
+        .find(|(node_id, _)| *node_id == reacted_tree.focus)
+        .map(|(_, n)| n.role());
+    assert_ne!(
+        focused_role,
+        Some(cpui::accesskit::Role::TextInput),
+        "reacting must not focus the composer"
     );
     app.0.toasts.items[0].expanded = true;
     context.input.pointer = None;
@@ -112,9 +183,10 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
             .collect();
         assert_eq!(actions.len(), 1, "only hovered row exposes {label}");
         let bounds = actions[0].1.bounds().unwrap();
+        let (bw, bh) = (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0);
         assert!(
-            bounds.x1 - bounds.x0 >= 39.5 && bounds.y1 - bounds.y0 >= 39.5,
-            "row action hit area should be about 40x40: {bounds:?}"
+            (29.5..=30.5).contains(&bw) && (29.5..=30.5).contains(&bh),
+            "row action hit area should be about 30x30 at rest: {bounds:?}"
         );
     }
     click_label(&mut app, &mut context, &mut target, "↶");
@@ -140,6 +212,42 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
 }
 
 #[test]
+fn hover_dwell_on_react_button_opens_picker_without_click() {
+    let mut app = popup();
+    let message = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "dwell body",
+        "dwell",
+        true,
+        0,
+    );
+    let id = app.0.popup_mgr.add(message.clone());
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    assert!(
+        !app.0.reaction_pickers.contains_key(&id),
+        "resting on the row alone must not open the picker"
+    );
+    hover_label(&mut app, &mut context, &mut target, "☺");
+    assert!(
+        !app.0.reaction_pickers.contains_key(&id),
+        "a brief hover on the react button must not open the picker yet"
+    );
+    // Pretend the pointer has already rested on the button past the dwell.
+    app.0.react_hover_since.insert(
+        (id, 0),
+        Instant::now() - REACTION_HOVER_DWELL - Duration::from_millis(100),
+    );
+    context.frame(&mut target, &mut app);
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&message));
+}
+
+#[test]
 fn row_actions_picker_keeps_selected_identity_across_new_arrival_and_reacts_to_it() {
     let mut app = popup();
     let selected = Message::display_only(
@@ -162,14 +270,14 @@ fn row_actions_picker_keeps_selected_identity_across_new_arrival_and_reacts_to_i
     app.0.toasts.items[0].expanded = true;
     let mut target = settle(&mut app, &mut context);
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
-    click_label(&mut app, &mut context, &mut target, "☺");
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
     assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
     assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
     context.input.pointer = None;
     target = settle(&mut app, &mut context);
     assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
     assert_no_large_row_actions(&context.accessibility());
-    click_label(&mut app, &mut context, &mut target, "heart");
+    click_label(&mut app, &mut context, &mut target, "❤️");
     assert!(!app.0.reaction_pickers.contains_key(&id));
     let cards = app.0.popup_mgr.snapshot();
     assert_eq!(
@@ -221,14 +329,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
     let mut target = settle(&mut app, &mut context);
     hover_message_row(&mut app, &mut context, &mut target, restricted, 0);
     let tree = context.accessibility();
-    for label in [
-        "Gửi",
-        "Gửi lại",
-        "↶",
-        "Trích dẫn",
-        "Huỷ trích dẫn",
-        "Cảm xúc…",
-    ] {
+    for label in [">", "↶", "Trích dẫn", "−", "Cảm xúc…"] {
         assert!(
             !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "unexpected {label}"
@@ -256,7 +357,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
     hover_message_row(&mut app, &mut context, &mut target, legacy, 0);
     let tree = context.accessibility();
     for (label, count) in [
-        ("Gửi", 1),
+        (">", 1),
         ("↶", 1),
         ("✕", 2),
         ("☺", 1),
@@ -328,16 +429,22 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
             .filter(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
             .count();
         assert_eq!(inputs, usize::from(allowed));
-        for label in ["Gửi", "↶"] {
+        for label in [">", "↶"] {
             assert_eq!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 allowed
             );
         }
-        for label in ["☺", "heart", "pray", "✕"] {
+        for label in ["☺", "❤️", "👍", "😆", "😮", "😢", "😡", "✕"] {
             assert!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 "missing {label}"
+            );
+        }
+        for label in ["heart", "pray"] {
+            assert!(
+                !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+                "picker must show glyphs, not the name {label}"
             );
         }
         assert_static_text(&tree, "visible body");
@@ -369,7 +476,7 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     assert_static_text(&tree, ERROR);
-    for label in ["Gửi lại", "☺", "↶"] {
+    for label in [">", "☺", "↶"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
@@ -379,7 +486,7 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
 }
 
 #[test]
-fn popup_picker_exposes_all_seventeen_named_reactions() {
+fn popup_picker_exposes_only_the_six_basic_reactions() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
     let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
@@ -393,12 +500,41 @@ fn popup_picker_exposes_all_seventeen_named_reactions() {
     let mut context = static_context();
     settle(&mut app, &mut context);
     let tree = context.accessibility();
-    for icon in REACTION_ICONS {
+    let is_picker_button = |n: &cpui::accesskit::Node, label: &str| {
+        n.role() == cpui::accesskit::Role::Button && n.label() == Some(label)
+    };
+    for icon in REACTION_PICKER_ICONS {
         assert!(
-            tree.nodes.iter().any(|(_, n)| n.label() == Some(icon)),
-            "missing {icon}"
+            tree.nodes
+                .iter()
+                .any(|(_, n)| is_picker_button(n, reaction_glyph(icon))),
+            "missing basic reaction {icon}"
         );
     }
+    // The picker shows glyphs, never icon names — so no reaction
+    // outside the six can be offered under its name either.
+    for icon in REACTION_ICONS {
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| is_picker_button(n, icon)),
+            "reaction {icon} must not be offered by name"
+        );
+    }
+    let glyph_buttons = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.role() == cpui::accesskit::Role::Button
+                && n.label().is_some_and(|label| {
+                    REACTION_PICKER_ICONS
+                        .iter()
+                        .any(|icon| reaction_glyph(icon) == label)
+                })
+        })
+        .count();
+    assert_eq!(
+        glyph_buttons, 6,
+        "picker must offer exactly the six basic reactions"
+    );
 }
 use std::time::Duration;
 
@@ -427,6 +563,10 @@ fn popup() -> Popup {
         trust_http: false,
         reaction_pickers: HashMap::new(),
         message_rows: HashMap::new(),
+        react_hover_since: HashMap::new(),
+        picker_hover: HashMap::new(),
+        picker_left_at: HashMap::new(),
+        control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,
@@ -704,7 +844,7 @@ fn two_demo_popups_paint_content_in_both_halves() {
     assert!(upper > 200, "first card is blank: {upper} bright pixels");
     assert!(lower > 200, "second card is blank: {lower} bright pixels");
     let tree = context.accessibility();
-    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+    for label in [">", "Trả lời", "Thu nhỏ"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
     let demo = "Type a reply to test the popup input. This demo never sends a network request.";
@@ -955,7 +1095,7 @@ fn dismiss_all_keeps_sending_card_through_send_success_and_119_failure() {
         app.0.toasts.items[0].expanded = true;
         let mut context = static_context();
         let mut target = settle(&mut app, &mut context);
-        click_label(&mut app, &mut context, &mut target, "Gửi");
+        click_label(&mut app, &mut context, &mut target, ">");
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
         click_label(&mut app, &mut context, &mut target, "Tắt hết");
@@ -1646,7 +1786,7 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
     context.input.text.push_str("draft stays clear");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft stays clear");
-    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
     target = settle(&mut app, &mut context);
     context.input.pointer = None;
     let output = context.frame(&mut target, &mut app);
@@ -1860,7 +2000,7 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
         .nodes
         .iter()
         .any(|(_, n)| n.value() == Some("Alice: first body")));
-    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+    for label in [">", "Trả lời", "Thu nhỏ"] {
         assert!(!compact.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
     click_label(&mut app, &mut context, &mut target, "Alice: first body");
@@ -1901,7 +2041,7 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
     context.input.text.push('!');
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp tiếng Việt!");
-    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
     target = settle(&mut app, &mut context);
     assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(app.0.editors[&id], "nháp tiếng Việt!");
@@ -1912,7 +2052,7 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
             "collapsed grouped card lost {text}"
         );
     }
-    assert!(!compact.nodes.iter().any(|(_, n)| n.label() == Some("Gửi")));
+    assert!(!compact.nodes.iter().any(|(_, n)| n.label() == Some(">")));
     click_label(&mut app, &mut context, &mut target, "Bob: newest body");
     settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
@@ -1947,7 +2087,7 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
         "a single conversation must not show the bulk-dismiss button"
     );
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
-    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+    for label in [">", "Trả lời", "Thu nhỏ"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
     click_label(&mut app, &mut context, &mut target, "✕");
@@ -1974,7 +2114,7 @@ fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
     let before = app.0.popup_mgr.snapshot().remove(0);
     assert!(app.0.toasts.items[0].expanded);
     let popup_open = app.0.popup_open;
-    for output in click_label(&mut app, &mut context, &mut target, "Gửi") {
+    for output in click_label(&mut app, &mut context, &mut target, ">") {
         assert!(output.open_windows.is_empty());
         assert!(!output.focus_window);
         assert!(!output.close_window && !output.request_close && !output.hide_window);
@@ -2113,7 +2253,7 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         let mut context = static_context();
         let mut target = settle(&mut app, &mut context);
         let expanded_height = app.0.popup_size.1;
-        click_label(&mut app, &mut context, &mut target, "Gửi");
+        click_label(&mut app, &mut context, &mut target, ">");
         assert!(
             !app.0.toasts.items[0].expanded,
             "dispatch frame must collapse"
@@ -2153,7 +2293,7 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         let tree = context.accessibility();
         assert_static_text(&tree, error);
         assert_static_text(&tree, "Trích dẫn Alice: quote body");
-        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Gửi lại")));
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(">")));
         assert!(!tree.nodes.iter().any(|(_, n)| n.value() == Some("◴")));
     }
 }
@@ -2246,7 +2386,7 @@ fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     assert_eq!(app.0.editors[&id], "original draft");
-    click_label(&mut app, &mut context, &mut target, "Gửi");
+    click_label(&mut app, &mut context, &mut target, ">");
     started_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("send callback did not start");
@@ -2310,7 +2450,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
         first_bounds.y1 - first_bounds.y0 > 40.0 && second_bounds.y1 - second_bounds.y0 > 40.0,
         "compact messages must not be line-clamped: {first_bounds:?} {second_bounds:?}"
     );
-    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+    for label in [">", "Trả lời", "Thu nhỏ"] {
         assert!(
             !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "compact card exposed {label}"
@@ -2331,7 +2471,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
             "expanded card lost {text}"
         );
     }
-    for label in ["Gửi", "Thu gọn"] {
+    for label in [">", "Thu nhỏ"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "expanded card lacks {label}"
@@ -2340,7 +2480,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     context.input.text.push_str("nháp giữ lại");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp giữ lại");
-    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
     target = settle(&mut app, &mut context);
     assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(
@@ -2354,7 +2494,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
             "collapsed card lost {text}"
         );
     }
-    for label in ["Gửi", "Trả lời", "Thu gọn"] {
+    for label in [">", "Trả lời", "Thu nhỏ"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages.len(), 2);
@@ -2417,7 +2557,7 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         .nodes
         .iter()
         .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
-    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Gửi")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(">")));
     context.input.pointer = Some((100.0, 100.0));
     context.input.scroll = -100_000.0;
     for _ in 0..3 {
@@ -2450,7 +2590,7 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         .accessibility()
         .nodes
         .iter()
-        .any(|(_, n)| n.label() == Some("Gửi")));
+        .any(|(_, n)| n.label() == Some(">")));
     assert!(visible(&context, "tin 39"));
     context.input.pointer = Some((100.0, 100.0));
     // Expansion introduces the nested history. Begin a new wheel gesture so
@@ -2786,7 +2926,7 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
             .unwrap()
     };
     let next = bounds_of(&context, "toast kế tiếp");
-    let send = bounds_of(&context, "Gửi");
+    let send = bounds_of(&context, ">");
     assert!(next.y0 > send.y1 && next.y1 < f64::from(size.1));
     assert!(send.y0 > 0.0 && send.y1 < f64::from(size.1));
     let bottom = bounds_of(&context, &long);
@@ -2809,7 +2949,7 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
     );
     assert!(top.y0 >= 6.0 && top.y0 < send.y0);
     assert_eq!(bounds_of(&context, "toast kế tiếp"), next);
-    assert_eq!(bounds_of(&context, "Gửi"), send);
+    assert_eq!(bounds_of(&context, ">"), send);
     context.input.scroll_began = true;
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
@@ -2831,7 +2971,7 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
     context.input.text.push_str("nháp sau khi cuộn");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp sau khi cuộn");
-    click_label(&mut app, &mut context, &mut target, "Thu gọn");
+    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
     settle(&mut app, &mut context);
     assert_eq!(app.0.editors[&first_id], "nháp sau khi cuộn");
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
