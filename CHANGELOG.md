@@ -4,6 +4,11 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed/Changed — alert: hover mở chi tiết + hết bị bóp chiều ngang (lệnh của chủ sở hữu 2026-12-10)
+
+- **Chiều ngang:** cửa sổ popup lấy bề rộng từ độ mờ (dim) của chồng thẻ — chồng rỗng (chỉ có alert, không có thẻ tin) cho dim 1.0 nên cửa sổ co còn 190px, bóp alert lại đúng như ảnh chủ sở hữu chụp. Nay hễ có alert hiển thị thì `popup_dim()` ép 0: alert luôn đủ 380px như các toast khác, không bao giờ bị dim.
+- **Hover mở chi tiết:** alert ở trạng thái nghỉ vẫn đúng một câu; rê chuột vào thì nở tại chỗ xuống dưới (nút ✕ không xê dịch) hiện đủ thông tin — tài khoản, mất từ HH:MM, đã bao lâu, lần thử, lỗi cuối (bẻ dòng) cho health; node URL + hướng xử lý cho họ link; tổng thời gian mất cho thông báo hồi phục. Hover theo luật đã chốt của app (rect ±30px dọc) để lần nở không tự làm rớt hover. Có test cho luật ép bề rộng.
+
 ## [0.1.10] — 2026-12-10
 
 ### Added — gói alert đầy đủ theo thiết kế chốt 2026-12-10 (không còn vá từng ca)

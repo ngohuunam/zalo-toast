@@ -664,6 +664,7 @@ fn popup() -> Popup {
         editors: HashMap::new(),
         popup_open: true,
         popup_ready: false,
+        alert_hovered: false,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
@@ -4442,6 +4443,27 @@ fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
         !app.session_ended(9, None),
         "manual/previously announced sessions stay in tray"
     );
+}
+
+#[test]
+fn alert_forces_full_popup_width() {
+    let mut app = popup();
+    // Empty card stack: the stack's own dim fold yields 1.0
+    // (half width) — the squeeze from the owner's screenshot.
+    assert_eq!(app.0.popup_dim(), 1.0);
+    app.0.on_health(
+        0,
+        HealthUpdate {
+            account: "huunam".to_string(),
+            state: "down".to_string(),
+            since: 1796815162000,
+            attempt: 3,
+            last_error: "WS_READ: peer closed".to_string(),
+            downtime_ms: None,
+        },
+    );
+    // A visible alert never dims: full 380px width.
+    assert_eq!(app.0.popup_dim(), 0.0);
 }
 
 #[test]

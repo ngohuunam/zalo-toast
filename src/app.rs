@@ -145,6 +145,27 @@ fn wall_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// A compact Vietnamese duration for the alert's hover detail:
+/// "chưa tới 1 phút", "42 phút", "1 giờ 5 phút", "2 ngày 3 giờ".
+fn duration_text(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        return "chưa tới 1 phút".to_string();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} phút");
+    }
+    let (hours, rem) = (mins / 60, mins % 60);
+    if hours < 24 {
+        if rem == 0 {
+            return format!("{hours} giờ");
+        }
+        return format!("{hours} giờ {rem} phút");
+    }
+    format!("{} ngày {} giờ", hours / 24, hours % 24)
+}
+
 /// Heartbeat envelope for the Down alert (owner's suggestion
 /// 2026-12-10): a 1.2 s cycle with two beats — a strong one, a
 /// softer one — then rest. Returns an alpha in [0.25, 1.0]: the
@@ -343,6 +364,9 @@ pub struct NotifyApp {
     editors: HashMap<u64, String>,
     popup_open: bool,
     popup_ready: bool,
+    /// Pointer is over the alert: it expands to the full detail
+    /// (the resting alert stays one short sentence).
+    alert_hovered: bool,
     toasts: ToastStack,
     popup_size: (f32, f32),
     popup_pos: (f32, f32),
@@ -1246,15 +1270,17 @@ impl NotifyApp {
     }
 
     /// The standalone alert pinned above the card stack: a node
-    /// connection-health error, or its recovery notice. The owner
-    /// wants it dead simple (2026-12-10, rejecting the detailed
-    /// first version as ugly and over-written): ONE short sentence
-    /// and a close button — nothing else. The detail (account,
-    /// since, attempt, last error) lives in the main window's
-    /// Kết nối status line. Close snoozes an error alert for
+    /// connection-health error, or its recovery notice. At rest
+    /// it is dead simple (owner, 2026-12-10, rejecting the
+    /// detailed first version as ugly and over-written): ONE
+    /// short sentence and a close button. HOVERING it expands
+    /// the full detail in place (owner's refinement the same
+    /// night) — account, start time, elapsed, attempt, last
+    /// error — growing downward so the close button never moves
+    /// under the pointer. Close snoozes an error alert for
     /// 15 minutes and dismisses the recovery notice.
     fn alert_ui(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         alert: &Alert,
         now_ms: i64,
@@ -1280,8 +1306,10 @@ impl NotifyApp {
         };
         let glyph_color = color.alpha(pulse);
         let border_color = color.mix(theme.surface, (1.0 - pulse) * 0.35);
+        let expanded = self.alert_hovered;
+        let mut response_hovered = false;
         ui.key("health-alert", |ui| {
-            let (_, _response) = ui
+            let (_, response) = ui
                 .card()
                 .w_fill()
                 .p(0.0)
@@ -1290,7 +1318,7 @@ impl NotifyApp {
                 .border(1, border_color)
                 .shadow(12, 2, theme.shadow)
                 .children_with_response(|ui| {
-                    ui.column().w_fill().p(10.0).children(|ui| {
+                    ui.column().w_fill().p(10.0).gap(6.0).children(|ui| {
                         ui.row().w_fill().gap(6.0).children(|ui| {
                             ui.text(glyph).text_color(glyph_color).font_bold();
                             ui.text(sentence).font_bold().truncate();
@@ -1303,9 +1331,88 @@ impl NotifyApp {
                                 }
                             }
                         });
+                        if expanded {
+                            self.alert_detail_ui(ui, alert, now_ms);
+                        }
                     });
                 });
+            // The app's settled hover law: the widget's own
+            // hover OR the pointer inside its rect with a
+            // ±30px vertical margin, so the expansion's own
+            // layout shift cannot drop the hover mid-gesture.
+            let r = response.rect();
+            response_hovered = response.hovered()
+                || ui.pointer().is_some_and(|(px, py)| {
+                    px >= r.x && px < r.x + r.w && py >= r.y - 30.0 && py < r.y + r.h + 30.0
+                });
         });
+        if response_hovered != self.alert_hovered {
+            self.alert_hovered = response_hovered;
+            ui.request_repaint();
+        }
+    }
+
+    /// The alert's hover detail: everything the one-sentence
+    /// resting form leaves out. Muted lines under the sentence;
+    /// the last error is shown wrapped (capped only against
+    /// pathological lengths).
+    fn alert_detail_ui(&self, ui: &mut Ui<'_>, alert: &Alert, now_ms: i64) {
+        match alert.kind {
+            AlertKind::Down => {
+                ui.text(format!(
+                    "Tài khoản {} · mất từ {} · đã {}",
+                    alert.account,
+                    winutil::local_hhmm(alert.since),
+                    duration_text(now_ms - alert.since)
+                ))
+                .muted();
+                if alert.attempt > 0 {
+                    ui.text(format!("Node đang tự kết nối lại (lần {}).", alert.attempt))
+                        .muted();
+                }
+                if !alert.last_error.is_empty() {
+                    ui.text(format!(
+                        "Lỗi cuối: {}",
+                        display_text(&alert.last_error, 500)
+                    ))
+                    .muted();
+                }
+            }
+            AlertKind::NeedsLogin => {
+                ui.text(format!(
+                    "Tài khoản {} · hết hạn từ {}",
+                    alert.account,
+                    winutil::local_hhmm(alert.since)
+                ))
+                .muted();
+                ui.text("Cần đăng nhập lại trên node.").muted();
+                if !alert.last_error.is_empty() {
+                    ui.text(format!(
+                        "Lỗi cuối: {}",
+                        display_text(&alert.last_error, 500)
+                    ))
+                    .muted();
+                }
+            }
+            AlertKind::LinkDown => {
+                ui.text(format!(
+                    "Node: {} · mất kết nối từ {}",
+                    self.node_url,
+                    winutil::local_hhmm(alert.since)
+                ))
+                .muted();
+                ui.text("App đang tự kết nối lại.").muted();
+            }
+            AlertKind::AuthDenied => {
+                ui.text(format!("Node: {}", self.node_url)).muted();
+                ui.text("Kiểm tra lại token trong cửa sổ chính.").muted();
+            }
+            AlertKind::Recovered => {
+                if let Some(d) = alert.downtime_ms {
+                    ui.text(format!("Tổng thời gian mất: {}.", duration_text(d))).muted();
+                }
+            }
+        }
     }
 
     fn card_ui(
@@ -1878,6 +1985,20 @@ impl NotifyApp {
         }
     }
 
+    /// The card stack's width dim for window geometry — except
+    /// that a visible alert forces FULL width. The stack dims
+    /// to half width when idle and its fold over an EMPTY stack
+    /// yields 1.0, so an alert-only window (no message cards)
+    /// was squeezed into 190px (the owner's screenshot
+    /// 2026-12-10). An error never dims.
+    fn popup_dim(&self) -> f32 {
+        if self.popup_mgr.alert(wall_now_ms()).is_some() {
+            0.0
+        } else {
+            self.toasts.width_dim()
+        }
+    }
+
     /// Fit the measured content, retaining scrolling only when the physical
     /// desktop cannot contain it. Never impose a 70% cap or a minimum blank tail.
     fn layout_popup_window(&mut self, ui: &mut Ui<'_>, content_height: f32) {
@@ -1890,7 +2011,7 @@ impl NotifyApp {
             bounds,
             ui.scale_factor(),
             content_height,
-            self.toasts.width_dim(),
+            self.popup_dim(),
         );
         if (width - self.popup_size.0).abs() > 0.5 || (height - self.popup_size.1).abs() > 0.5 {
             ui.set_window_size(width, height);
@@ -2160,6 +2281,7 @@ pub fn run() {
         editors: HashMap::new(),
         popup_open: false,
         popup_ready: false,
+        alert_hovered: false,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
