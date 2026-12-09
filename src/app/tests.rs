@@ -566,6 +566,10 @@ fn popup() -> Popup {
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),
         picker_left_at: HashMap::new(),
+        hover_row: None,
+        press_frozen_row: None,
+        press_active: false,
+        frame_hover_row: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
@@ -2563,6 +2567,12 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
     }
+    // The parked pointer hover-opens the row under it; move it away so
+    // the assertions below measure the closed compact previews.
+    context.input.pointer = None;
+    for _ in 0..2 {
+        context.frame(&mut target, &mut app);
+    }
     let tree = context.accessibility();
     let first = tree
         .nodes
@@ -3071,6 +3081,13 @@ fn compact_unread_history_starts_with_five_newest_and_scrolls_without_growing() 
     context.input.scroll_began = true;
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    // The pointer is still parked on the newest row from the scrollbar
+    // check above, which hover-opens it; move it away so the geometry
+    // comparison below measures the closed preview again.
+    context.input.pointer = None;
+    for _ in 0..2 {
         context.frame(&mut target, &mut app);
     }
     assert_eq!(bounds_of(&context, "unread 22"), newest);

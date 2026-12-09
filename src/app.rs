@@ -277,6 +277,15 @@ pub struct NotifyApp {
     react_hover_since: HashMap<(u64, usize), Instant>,
     picker_hover: HashMap<(u64, usize), bool>,
     picker_left_at: HashMap<(u64, usize), Instant>,
+    /// The row rendered open by hover as of the last finished frame.
+    hover_row: Option<(u64, usize)>,
+    /// Snapshot of `hover_row` taken when a pointer press began; while
+    /// the press is held, hover-open/zoom follow the snapshot so the
+    /// widget tree cannot change between press and release (CPUI only
+    /// completes a click when both land on the same widget).
+    press_frozen_row: Option<(u64, usize)>,
+    press_active: bool,
+    frame_hover_row: Option<(u64, usize)>,
     control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
     auto_connect: bool,
@@ -844,6 +853,21 @@ impl NotifyApp {
         let mut bulk_hovered = false;
         let highlighted = self.toasts.highlighted();
         let presentation_now = self.toasts.time(now);
+        // Freeze the hover-open row for the duration of a pointer press:
+        // CPUI completes a click only when the press and the release land
+        // on the same widget, and a row that opens or zooms between the
+        // two frames swaps the widget under the pointer, silently eating
+        // body clicks. The snapshot is the pre-press frame's hover row.
+        let input = ui.input();
+        if input.pressed {
+            self.press_frozen_row = self.hover_row;
+        }
+        self.press_active = input.down;
+        self.frame_hover_row = if input.down {
+            self.press_frozen_row
+        } else {
+            None
+        };
         let mut stack_height = 0.0;
         let mut footer_height = 0.0;
         let footer_slot_height = ui.theme().control_height;
@@ -911,6 +935,7 @@ impl NotifyApp {
                     });
                 footer_height = footer.rect().h;
             });
+        self.hover_row = self.frame_hover_row;
         if self
             .toasts
             .bulk_hover(bulk_hovered && !cards.is_empty() && !dismiss_all, now)
@@ -974,6 +999,9 @@ impl NotifyApp {
         let picker_hover = &mut self.picker_hover;
         let picker_left_at = &mut self.picker_left_at;
         let control_hover = &mut self.control_hover;
+        let press_active = self.press_active;
+        let press_frozen_row = self.press_frozen_row;
+        let frame_hover_row = &mut self.frame_hover_row;
         let mut reaction = None;
         // Set when a react control (picker toggle or a picker icon) is
         // clicked this frame: such clicks must not leak into the row /
@@ -1103,9 +1131,20 @@ impl NotifyApp {
                                                                     // their children. Hover opens the row in place —
                                                                     // full text plus the small action column, in
                                                                     // flow — so no overlay can spill onto neighbours.
-                                                                    let row_hovered = message_rows.get(&(card.id, index))
-                                                                        .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
-                                                                            px >= x && px < x + w && py >= y && py < y + h));
+                                                                    // While a press is held, the open row is
+                                                                    // the pre-press snapshot, not the live
+                                                                    // pointer position (see popup_ui_at).
+                                                                    let row_hovered = if press_active {
+                                                                        press_frozen_row == Some((card.id, index))
+                                                                    } else {
+                                                                        let hovered = message_rows.get(&(card.id, index))
+                                                                            .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
+                                                                                px >= x && px < x + w && py >= y && py < y + h));
+                                                                        if hovered {
+                                                                            *frame_hover_row = Some((card.id, index));
+                                                                        }
+                                                                        hovered
+                                                                    };
                                                                     let sending_reaction = card.reaction_for(message)
                                                                         .is_some_and(|state| state.status == CardStatus::Sending);
                                                                     let react_key = (card.id, index, 0u8);
@@ -1126,15 +1165,20 @@ impl NotifyApp {
                                                                     // frame's — it refreshes when the
                                                                     // button renders below, which only
                                                                     // happens while the row is hovered.
+                                                                    // The dwell runs on real time, not
+                                                                    // the presentation clock: that
+                                                                    // clock pauses while the stack is
+                                                                    // highlighted, which is exactly
+                                                                    // while the user is dwelling.
                                                                     if !busy
                                                                         && !sending_reaction
                                                                         && control_hover.get(&react_key).copied().unwrap_or(false)
                                                                     {
                                                                         let since = react_hover_since
                                                                             .entry((card.id, index))
-                                                                            .or_insert(presentation_now);
+                                                                            .or_insert(now);
                                                                         if picker_target.as_ref() != Some(message) {
-                                                                            let waited = presentation_now.duration_since(*since);
+                                                                            let waited = now.duration_since(*since);
                                                                             if waited >= REACTION_HOVER_DWELL {
                                                                                 picker_target = Some(message.clone());
                                                                             } else {
@@ -1158,8 +1202,8 @@ impl NotifyApp {
                                                                         } else {
                                                                             let left = picker_left_at
                                                                                 .entry((card.id, index))
-                                                                                .or_insert(presentation_now);
-                                                                            let waited = presentation_now.duration_since(*left);
+                                                                                .or_insert(now);
+                                                                            let waited = now.duration_since(*left);
                                                                             if waited >= PICKER_CLOSE_GRACE {
                                                                                 picker_target = None;
                                                                                 picker_left_at.remove(&(card.id, index));
@@ -1683,6 +1727,10 @@ pub fn run() {
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),
         picker_left_at: HashMap::new(),
+        hover_row: None,
+        press_frozen_row: None,
+        press_active: false,
+        frame_hover_row: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
