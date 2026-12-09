@@ -572,6 +572,8 @@ fn popup() -> Popup {
         press_active: false,
         frame_hover_row: None,
         body_press: None,
+        pending_body_expand: None,
+        react_hover_lost: HashMap::new(),
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,

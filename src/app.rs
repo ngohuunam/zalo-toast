@@ -293,6 +293,15 @@ pub struct NotifyApp {
     /// A pointer press that began on a message row, with its position:
     /// the app-level body-click recogniser (see popup_ui_at).
     body_press: Option<((u64, usize), (f32, f32))>,
+    /// A card the body-click recogniser expanded on release; applied at
+    /// the end of the frame so the release frame still renders the
+    /// pre-click layout (a same-frame layout swap would break the
+    /// header buttons' own click delivery, e.g. ✕ would stop closing).
+    pending_body_expand: Option<u64>,
+    /// When the react button's hover was first lost while a dwell was
+    /// in progress; a loss shorter than the flicker tolerance does not
+    /// reset the dwell.
+    react_hover_lost: HashMap<(u64, usize), Instant>,
     control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
     auto_connect: bool,
@@ -908,7 +917,7 @@ impl NotifyApp {
             };
             self.body_press = ui.pointer().and_then(|p| {
                 row_at(p, 0.0)
-                    .or_else(|| row_at(p, 28.0))
+                    .or_else(|| row_at(p, 12.0))
                     .map(|key| (key, p))
             });
         }
@@ -923,23 +932,13 @@ impl NotifyApp {
                                 .is_some_and(|&(x, y, w, h)| {
                                     p.0 >= x
                                         && p.0 < x + w
-                                        && p.1 >= y - 28.0
-                                        && p.1 < y + h + 28.0
+                                        && p.1 >= y - 12.0
+                                        && p.1 < y + h + 12.0
                                         && !(self.hover_row == Some((cid, idx))
                                             && p.0 >= x + w - 92.0)
                                 });
                         if moved <= 6.0 && on_row {
-                            if let Some(toast) = self
-                                .toasts
-                                .items
-                                .iter_mut()
-                                .find(|t| t.card.id == cid && t.exit.is_none())
-                            {
-                                if toast.card.status != CardStatus::Sending {
-                                    toast.expanded = true;
-                                    toast.focus_editor = true;
-                                }
-                            }
+                            self.pending_body_expand = Some(cid);
                         }
                     }
                 }
@@ -1013,6 +1012,24 @@ impl NotifyApp {
                 footer_height = footer.rect().h;
             });
         self.hover_row = self.frame_hover_row;
+        if let Some(cid) = self.pending_body_expand.take() {
+            // The card may have been dismissed by its own ✕ in the same
+            // release frame; only expand a card that is still live.
+            let alive = self.popup_mgr.snapshot().iter().any(|c| c.id == cid);
+            if alive {
+                if let Some(toast) = self
+                    .toasts
+                    .items
+                    .iter_mut()
+                    .find(|t| t.card.id == cid && t.exit.is_none())
+                {
+                    if toast.card.status != CardStatus::Sending {
+                        toast.expanded = true;
+                        toast.focus_editor = true;
+                    }
+                }
+            }
+        }
         if self
             .toasts
             .bulk_hover(bulk_hovered && !cards.is_empty() && !dismiss_all, now)
@@ -1073,6 +1090,7 @@ impl NotifyApp {
         let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
         let message_rows = &mut self.message_rows;
         let react_hover_since = &mut self.react_hover_since;
+        let react_hover_lost = &mut self.react_hover_lost;
         let picker_hover = &mut self.picker_hover;
         let picker_left_at = &mut self.picker_left_at;
         let control_hover = &mut self.control_hover;
@@ -1247,23 +1265,42 @@ impl NotifyApp {
                                                                     // clock pauses while the stack is
                                                                     // highlighted, which is exactly
                                                                     // while the user is dwelling.
-                                                                    if !busy
-                                                                        && !sending_reaction
-                                                                        && control_hover.get(&react_key).copied().unwrap_or(false)
-                                                                    {
-                                                                        let since = react_hover_since
-                                                                            .entry((card.id, index))
-                                                                            .or_insert(now);
-                                                                        if picker_target.as_ref() != Some(message) {
-                                                                            let waited = now.duration_since(*since);
-                                                                            if waited >= REACTION_HOVER_DWELL {
-                                                                                picker_target = Some(message.clone());
-                                                                            } else {
-                                                                                ui.request_repaint_after(REACTION_HOVER_DWELL - waited);
+                                                                    if !busy && !sending_reaction {
+                                                                        let dwell_key = (card.id, index);
+                                                                        if control_hover.get(&react_key).copied().unwrap_or(false) {
+                                                                            react_hover_lost.remove(&dwell_key);
+                                                                            let since = react_hover_since
+                                                                                .entry(dwell_key)
+                                                                                .or_insert(now);
+                                                                            if picker_target.as_ref() != Some(message) {
+                                                                                let waited = now.duration_since(*since);
+                                                                                if waited >= REACTION_HOVER_DWELL {
+                                                                                    picker_target = Some(message.clone());
+                                                                                } else {
+                                                                                    ui.request_repaint_after(REACTION_HOVER_DWELL - waited);
+                                                                                }
                                                                             }
+                                                                        } else if react_hover_since.contains_key(&dwell_key) {
+                                                                            // The grown button and the stack's
+                                                                            // re-pinning can move the button out
+                                                                            // from under the resting pointer for a
+                                                                            // frame or two; only a sustained loss
+                                                                            // (or leaving the row) resets the dwell.
+                                                                            let lost = react_hover_lost
+                                                                                .entry(dwell_key)
+                                                                                .or_insert(now);
+                                                                            if !row_hovered
+                                                                                || now.duration_since(*lost) >= Duration::from_millis(150)
+                                                                            {
+                                                                                react_hover_since.remove(&dwell_key);
+                                                                                react_hover_lost.remove(&dwell_key);
+                                                                            }
+                                                                        } else {
+                                                                            react_hover_lost.remove(&dwell_key);
                                                                         }
                                                                     } else {
                                                                         react_hover_since.remove(&(card.id, index));
+                                                                        react_hover_lost.remove(&(card.id, index));
                                                                     }
                                                                     // Picker close: the react button and
                                                                     // the picker form one hover zone.
@@ -1836,6 +1873,8 @@ pub fn run() {
         press_active: false,
         frame_hover_row: None,
         body_press: None,
+        pending_body_expand: None,
+        react_hover_lost: HashMap::new(),
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
