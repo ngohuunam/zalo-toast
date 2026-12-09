@@ -1126,6 +1126,7 @@ impl NotifyApp {
         let control_hover = &mut self.control_hover;
         let press_active = self.press_active;
         let press_frozen_row = self.press_frozen_row;
+        let committed_hover_row = self.hover_row;
         let frame_hover_row = &mut self.frame_hover_row;
         let mut reaction = None;
         // Set when a react control (picker toggle or a picker icon) is
@@ -1268,7 +1269,17 @@ impl NotifyApp {
                                                                         if hovered {
                                                                             *frame_hover_row = Some((card.id, index));
                                                                         }
-                                                                        hovered
+                                                                        // The committed hover (held by the
+                                                                        // frame-end hysteresis in popup_ui_at)
+                                                                        // also counts: the live test flickers
+                                                                        // while the stack re-pins, and keying
+                                                                        // the open row, its buttons and their
+                                                                        // hover cleanup on the flickering
+                                                                        // signal alone made the whole row
+                                                                        // oscillate — the buttons vanished in
+                                                                        // most passes and the react dwell
+                                                                        // never saw a stable hover.
+                                                                        hovered || committed_hover_row == Some((card.id, index))
                                                                     };
                                                                     let sending_reaction = card.reaction_for(message)
                                                                         .is_some_and(|state| state.status == CardStatus::Sending);
