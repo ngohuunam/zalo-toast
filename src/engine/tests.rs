@@ -43,6 +43,7 @@ fn act_message(session: &Session, event: Value) -> Message {
                 Ok(())
             },
             &no_status,
+            &no_health,
         )
         .unwrap();
     received.expect("incoming action target")
@@ -313,6 +314,7 @@ fn provide(session: &Session, granted: Value) {
             &serde_json::to_vec(&control).unwrap(),
             &mut |_| panic!("control delivered as message"),
             &|_| panic!("control warning"),
+            &no_health,
         )
         .unwrap();
 }
@@ -329,6 +331,7 @@ fn fields_control_preserves_cursor_seen_and_replay_bytes() {
             br#"{"type":"bus.provide","granted":["interaction"],"unknown":["future"]}"#,
             &mut |_| panic!("control callback"),
             &|_| panic!("unsupported control"),
+            &no_health,
         )
         .unwrap();
         assert_eq!(s.cursor(), "saved-cursor");
@@ -369,6 +372,7 @@ fn fields_grant_required_and_malformed_negotiation_fails_open() {
         br#"{"type":"bus.provide","unknown":["interaction"]}"#,
         &mut |_| panic!("control callback"),
         &no_status,
+        &no_health,
     )
     .unwrap();
     assert!(!s.interaction_granted.load(Ordering::SeqCst));
@@ -461,6 +465,7 @@ fn fields_non_message_cannot_update_advisory_or_thread_policy() {
         &serde_json::to_vec(&control).unwrap(),
         &mut |_| panic!("non-message callback"),
         &no_status,
+        &no_health,
     )
     .unwrap();
     assert!(act_message(&s, act_event("group")).can_reply());
@@ -514,7 +519,7 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
         TOKEN,
         "account/a",
         "peer-42",
-        "types=message",
+        "types=message,health",
     ]);
     assert_eq!(s.namespace(), expected);
     s.acknowledge("saved", &hash_fields(&["saved-message"]))
@@ -529,6 +534,7 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
                     Ok(())
                 },
                 &no_status,
+                &no_health,
                 &mut || {}
             ),
             ReceiveOutcome::Retryable
@@ -1099,6 +1105,8 @@ fn error_code(err: &Error, want: &str) {
 
 fn no_status(_: &str) {}
 
+fn no_health(_: HealthUpdate) {}
+
 // ---------- tests ----------
 
 #[test]
@@ -1197,7 +1205,7 @@ fn preflight_mandatory_and_contract_failures() {
         let dir = temp_dir("pre");
         let s = test_session(&format!("{}/prefix", server.url), &dir);
         let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let err = s.run(&mut on_msg, None).expect_err("run must fail");
+        let err = s.run(&mut on_msg, None, None).expect_err("run must fail");
         error_code(&err, code);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "case {}", name);
         s.close();
@@ -1259,7 +1267,7 @@ fn degraded_preflight_cached_and_prefix_preserved() {
         sc.cancel_run();
         Ok(())
     };
-    s.run(&mut on_msg, Some(&on_status)).expect("run");
+    s.run(&mut on_msg, Some(&on_status), None).expect("run");
     assert_eq!(preflights.load(Ordering::SeqCst), 1);
     assert!(
         statuses.lock().unwrap().join(" ").contains("degraded"),
@@ -1299,7 +1307,7 @@ fn auth_permanent_and_redirect_do_not_retry() {
         let dir = temp_dir("auth");
         let s = test_session(&format!("{}/prefix", server.url), &dir);
         let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let err = s.run(&mut on_msg, None).expect_err("run must fail");
+        let err = s.run(&mut on_msg, None, None).expect_err("run must fail");
         assert!(
             !err.to_string().contains(TOKEN),
             "raw error exposed for status {}",
@@ -1382,7 +1390,7 @@ fn streaming_invalid_unknown_self_backlog_and_restart() {
         }
         Ok(())
     };
-    s.run(&mut on_msg, Some(&no_status)).expect("run");
+    s.run(&mut on_msg, Some(&no_status), None).expect("run");
     {
         let g = messages.lock().unwrap();
         assert_eq!(g.len(), 2, "messages: {:?}", *g);
@@ -1403,7 +1411,7 @@ fn streaming_invalid_unknown_self_backlog_and_restart() {
         s2c.cancel_run();
         Ok(())
     };
-    s2.run(&mut on_msg2, Some(&no_status)).expect("run2");
+    s2.run(&mut on_msg2, Some(&no_status), None).expect("run2");
     assert_eq!(resumed.lock().unwrap().as_str(), "opaque-7");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     s2.close();
@@ -1450,7 +1458,7 @@ fn callback_failure_leaves_frame_replayable() {
     }));
     let s = test_session(&format!("{}/prefix", server.url), &dir);
     let mut failing = |_m: Message| -> Result<(), Error> { Err(failure("TEST", TOKEN)) };
-    let err = s.run(&mut failing, None).expect_err("run must fail");
+    let err = s.run(&mut failing, None, None).expect_err("run must fail");
     error_code(&err, "DELIVERY");
     assert_eq!(s.cursor(), "initial");
     assert_eq!(s.seen_len(), 0);
@@ -1461,7 +1469,7 @@ fn callback_failure_leaves_frame_replayable() {
         s2c.cancel_run();
         Ok(())
     };
-    s2.run(&mut ok, None).expect("run2");
+    s2.run(&mut ok, None, None).expect("run2");
     assert_eq!(resumed.lock().unwrap().as_str(), "initial");
     assert_eq!(s2.cursor(), "unacked");
     assert_eq!(s2.seen_len(), 1);
@@ -1523,7 +1531,7 @@ fn resync_stops_without_advancing() {
     let dir = temp_dir("resync");
     let s = test_session(&format!("{}/prefix", server.url), &dir);
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None).expect_err("run must fail");
+    let err = s.run(&mut on_msg, None, None).expect_err("run must fail");
     error_code(&err, "RESYNC_REQUIRED");
     assert_eq!(s.cursor(), "before");
     s.close();
@@ -1587,7 +1595,7 @@ fn exact_reply_routing_idempotency_and_provenance() {
         }
         Ok(())
     };
-    s.run(&mut on_msg, None).expect("run");
+    s.run(&mut on_msg, None, None).expect("run");
     let msgs = messages.lock().unwrap().clone();
     assert_eq!(msgs.len(), 2);
     s.send_reply(&msgs[0], "reply", "same-operation")
@@ -1743,7 +1751,7 @@ fn backoff_bound_stability_and_cancel() {
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
     let err = s
-        .run(&mut on_msg, None)
+        .run(&mut on_msg, None, None)
         .expect_err("run must hit the limit");
     error_code(&err, "RECONNECT_LIMIT");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1767,7 +1775,7 @@ fn backoff_bound_stability_and_cancel() {
     // Cancelled before start: a clean Ok.
     s.cancel_run();
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    s.run(&mut on_msg, None).expect("cancelled run is Ok");
+    s.run(&mut on_msg, None, None).expect("cancelled run is Ok");
     s.close();
 
     // Part 2: a 60 s-stable connection resets the backoff.
@@ -1811,7 +1819,7 @@ fn backoff_bound_stability_and_cancel() {
         Ok(())
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    s2.run(&mut on_msg, None).expect("stability run");
+    s2.run(&mut on_msg, None, None).expect("stability run");
     assert_eq!(
         *delays2.lock().unwrap(),
         vec![
@@ -1853,7 +1861,7 @@ fn cancel_active_stream_and_close() {
     let sc = s.clone();
     std::thread::spawn(move || {
         let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let _ = done_tx.send(sc.run(&mut on_msg, None));
+        let _ = done_tx.send(sc.run(&mut on_msg, None, None));
     });
     ready_rx
         .recv_timeout(Duration::from_secs(3))
@@ -1984,7 +1992,13 @@ fn unsafe_cursor_no_persist_and_oversized_frame() {
     let s = test_session("https://example.test", &dir);
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
     let err = s
-        .handle_frame(&format!("echo-{}", TOKEN), b"{}", &mut on_msg, &no_status)
+        .handle_frame(
+            &format!("echo-{}", TOKEN),
+            b"{}",
+            &mut on_msg,
+            &no_status,
+            &no_health,
+        )
         .expect_err("unsafe cursor");
     error_code(&err, "CURSOR");
     assert!(!s.state_path().exists(), "unsafe cursor created state");
@@ -2063,6 +2077,7 @@ fn incoming_mentions_preserve_multiword_names_and_validate_utf16_boundaries() {
         event.to_string().as_bytes(),
         &mut on_msg,
         &no_status,
+        &no_health,
     )
     .unwrap();
     {
@@ -2085,6 +2100,7 @@ fn incoming_mentions_preserve_multiword_names_and_validate_utf16_boundaries() {
         event.to_string().as_bytes(),
         &mut on_msg,
         &no_status,
+        &no_health,
     )
     .unwrap();
     assert!(got.lock().unwrap()[1].mentions.is_empty());
@@ -2163,11 +2179,98 @@ fn media_message_labels() {
             Ok(())
         };
         let data = media_event(msg_type, content);
-        s.handle_frame("cursor-1", data.as_bytes(), &mut on_msg, &no_status)
-            .unwrap_or_else(|e| panic!("case {}: {:?}", name, e));
+        s.handle_frame(
+            "cursor-1",
+            data.as_bytes(),
+            &mut on_msg,
+            &no_status,
+            &no_health,
+        )
+        .unwrap_or_else(|e| panic!("case {}: {:?}", name, e));
         let g = got.lock().unwrap();
         assert_eq!(g.len(), 1, "case {}", name);
         assert_eq!(g[0].text, want, "case {}", name);
         s.close();
     }
+}
+
+#[test]
+fn health_frames_dispatch_to_health_callback_not_message() {
+    let s = test_session("https://example.test", &temp_dir("health-dispatch"));
+    let got = std::cell::RefCell::new(Vec::new());
+    let down = serde_json::json!({
+        "v": 1, "type": "health", "tier": "B", "origin": "live",
+        "account": "huunam", "thread": null, "ts": 1796815162000i64,
+        "payload": {"event": "health", "account": "huunam", "state": "down",
+                    "since": 1796815162000i64, "attempt": 3,
+                    "last_error": "WS_READ: peer closed"}
+    });
+    s.handle_frame(
+        "h1",
+        &serde_json::to_vec(&down).unwrap(),
+        &mut |_| panic!("health delivered as message"),
+        &no_status,
+        &|h| got.borrow_mut().push(h),
+    )
+    .unwrap();
+    assert_eq!(got.borrow().len(), 1);
+    assert_eq!(got.borrow()[0].account, "huunam");
+    assert_eq!(got.borrow()[0].state, "down");
+    assert_eq!(got.borrow()[0].attempt, 3);
+    assert_eq!(got.borrow()[0].last_error, "WS_READ: peer closed");
+    assert_eq!(got.borrow()[0].since, 1796815162000i64);
+
+    let up = serde_json::json!({
+        "v": 1, "type": "health", "tier": "B", "origin": "live",
+        "account": "huunam", "thread": null, "ts": 1796819982000i64,
+        "payload": {"event": "health", "account": "huunam", "state": "up",
+                    "since": 1796819982000i64, "downtime_ms": 4820000i64}
+    });
+    s.handle_frame(
+        "h2",
+        &serde_json::to_vec(&up).unwrap(),
+        &mut |_| panic!("health delivered as message"),
+        &no_status,
+        &|h| got.borrow_mut().push(h),
+    )
+    .unwrap();
+    assert_eq!(got.borrow().len(), 2);
+    assert_eq!(got.borrow()[1].state, "up");
+    assert_eq!(got.borrow()[1].downtime_ms, Some(4820000));
+
+    // needs_login (session dead for good) dispatches too.
+    let nl = serde_json::json!({
+        "v": 1, "type": "health", "tier": "B", "origin": "live",
+        "account": "huunam", "thread": null, "ts": 1796819990000i64,
+        "payload": {"event": "health", "account": "huunam", "state": "needs_login",
+                    "since": 1796819990000i64, "attempt": 3,
+                    "last_error": "decode_error: Engine"}
+    });
+    s.handle_frame(
+        "h2b",
+        &serde_json::to_vec(&nl).unwrap(),
+        &mut |_| panic!("health delivered as message"),
+        &no_status,
+        &|h| got.borrow_mut().push(h),
+    )
+    .unwrap();
+    assert_eq!(got.borrow().len(), 3);
+    assert_eq!(got.borrow()[2].state, "needs_login");
+
+    // Malformed health payload: skipped (no callback) but acknowledged.
+    let bad = serde_json::json!({
+        "v": 1, "type": "health", "tier": "B", "origin": "live",
+        "account": "huunam", "thread": null, "ts": 1796819983000i64,
+        "payload": {"event": "health", "state": "sideways"}
+    });
+    s.handle_frame(
+        "h3",
+        &serde_json::to_vec(&bad).unwrap(),
+        &mut |_| panic!("health delivered as message"),
+        &no_status,
+        &|h| got.borrow_mut().push(h),
+    )
+    .unwrap();
+    assert_eq!(got.borrow().len(), 3);
+    s.close();
 }

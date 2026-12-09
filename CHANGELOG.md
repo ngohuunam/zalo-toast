@@ -4,6 +4,15 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — app tiêu thụ tín hiệu sức khỏe kết nối của node (CONNECTION-HEALTH)
+
+- Bối cảnh: 2026-12-09 node huunam mất kết nối Zalo ~80 phút (listener rơi vào vòng lặp reconnect/decode_error) mà app vẫn báo "đã kết nối" — vì đường app↔node không đứt, còn sức khỏe kết nối Zalo của tài khoản thì không hệ thống nào phát. Chủ sở hữu chốt nguyên tắc: thằng giữ kết nối tự phát tín hiệu, không watchdog. Phía node (zrust) đã phát event bus `health` khi chuyển trạng thái; đợt này là phía app tiêu thụ.
+- `src/engine`: subscription đổi `types=message` → `types=message,health` (namespace state đổi theo, phiên bản state cũ tự bị bỏ); `handle_frame` dispatch event `health` sang callback mới `HealthUpdate {account, state, since, attempt, last_error, downtime_ms}` thay vì bỏ qua như mọi event không phải `message` trước đây; payload health hỏng thì bỏ qua nhưng vẫn acknowledge như các lớp frame khác. `Session::run` nhận thêm `on_health: Option<…>` theo đúng khuôn `on_status`.
+- `src/cards.rs`: thêm loại thẻ hệ thống (`Card.system`) — `Manager::show_system` (một thẻ duy nhất, gọi lại thì làm mới nội dung), `clear_system`; thẻ hệ thống không gộp hội thoại, và lệnh tắt hết giữ lại thẻ hệ thống cùng thẻ đang gửi (nó thuộc trạng thái node, không thuộc luồng tin người dùng đang dọn).
+- `src/app.rs`: `AppMsg::Health` theo epoch; `down` → hiện thẻ hệ thống "Mất kết nối Zalo từ HH:MM…" bền tới khi hồi phục + dòng trạng thái tài khoản trong nhóm Kết nối ("Zalo (huunam): MẤT KẾT NỐI từ …"); `up` → gỡ thẻ, dòng trạng thái về "đã kết nối". Thẻ hệ thống không có nút react/reply và không có composer. Ngắt kết nối/dừng phiên thì xoá trạng thái health (đường app↔node đã có tín hiệu riêng của nó).
+- Test mới: engine `health_frames_dispatch_to_health_callback_not_message` (down/up parse đúng, payload hỏng bị bỏ qua), cards `system_card_is_single_refreshed_by_reshow_kept_by_bulk_dismiss_and_cleared`, app `health_down_raises_system_card_and_up_clears_it` (kèm epoch cũ bị bỏ qua). Kiểm chứng tại chỗ: `cargo check --all-targets` cho đích windows-gnu sạch; test chạy thật trên CI Windows sau khi push (chưa push — chờ lệnh chủ sở hữu).
+- Bổ sung cùng đợt (H2): trạng thái `needs_login` — node phát khi phiên Zalo chết hẳn (bị server từ chối / bị phiên khác chiếm chỗ), khác `down` (đang tự nối lại). Engine chấp nhận state này trong frame `health`; app hiện cùng thẻ hệ thống nhưng nội dung "Phiên Zalo đã hết hạn — cần đăng nhập lại trên node" và dòng trạng thái trong nhóm Kết nối hiện "PHIÊN ĐÃ HẾT HẠN — cần đăng nhập lại trên node". Hai test health ở trên được mở rộng cho `needs_login` (dispatch ở engine; thẻ + dòng trạng thái ở app).
+
 ## [0.1.6] — 2026-12-09
 
 ### Changed — bỏ phóng chữ khi hover tin (chỉ hiện nút action)

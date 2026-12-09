@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::http::{BodySource, FlowErr};
-use super::{failure, Error, Interaction, Message, Session, MAX_FRAME};
+use super::{failure, Error, HealthUpdate, Interaction, Message, Session, MAX_FRAME};
 
 /// How a receive pass ended, in the Go build's terms: EOF and network
 /// failures are reconnectable, a fatal `Error` is not.
@@ -240,6 +240,7 @@ impl Session {
         data: &[u8],
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         status: &dyn Fn(&str),
+        on_health: &dyn Fn(HealthUpdate),
     ) -> Result<(), Error> {
         if !valid_cursor(cursor) || cursor.contains(self.opts.token.as_str()) {
             return Err(failure(
@@ -305,6 +306,28 @@ impl Session {
             || (origin != "live" && origin != "backlog" && origin != "sync")
         {
             status("Skipped an unsupported event envelope.");
+            return self.acknowledge(cursor, "");
+        }
+        if kind == "health" {
+            // Connection health is published by the node itself
+            // (zrust CONNECTION-HEALTH): a state transition of the
+            // account's Zalo connection, not a chat message. Parse
+            // it leniently like every other frame class: malformed
+            // payloads are skipped but acknowledged.
+            let payload = env.get("payload").cloned().unwrap_or(Value::Null);
+            let state = string_field(&payload, "state");
+            if state != "down" && state != "up" && state != "needs_login" {
+                status("Skipped a malformed health event.");
+                return self.acknowledge(cursor, "");
+            }
+            on_health(HealthUpdate {
+                account: account.clone(),
+                state,
+                since: payload.get("since").and_then(|v| v.as_i64()).unwrap_or(0),
+                attempt: payload.get("attempt").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                last_error: string_field(&payload, "last_error"),
+                downtime_ms: payload.get("downtime_ms").and_then(|v| v.as_i64()),
+            });
             return self.acknowledge(cursor, "");
         }
         if kind != "message" {

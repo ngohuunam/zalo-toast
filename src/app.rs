@@ -15,7 +15,9 @@ use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, W
 use zrust_notify_cpui::cards::{
     reaction_glyph, Card, Manager, Status as CardStatus, REACTION_PICKER_ICONS,
 };
-use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
+use zrust_notify_cpui::engine::{
+    failure, Error, HealthUpdate, Message, Options as EngineOptions, Session,
+};
 use zrust_notify_cpui::settings::{self, Settings};
 use zrust_notify_cpui::update::{self, UpdateEvent};
 
@@ -37,6 +39,9 @@ pub enum AppMsg {
     Arrived(Message, mpsc::Sender<Result<(), Error>>),
     /// Session status line, tagged with the connection epoch.
     Status(u64, String),
+    /// A connection-health transition from the node itself
+    /// (zrust CONNECTION-HEALTH), tagged with the connection epoch.
+    Health(u64, HealthUpdate),
     /// Untagged status line (send outcomes, demo, tray problems).
     StatusLine(String),
     /// The session thread ended; carries its error, if any.
@@ -128,6 +133,51 @@ fn popup_options(bounds: Option<(i32, i32, i32, i32)>, scale: f32) -> Options {
     } else {
         options
     }
+}
+
+/// The synthetic message carried by the connection-health system
+/// card. Display-only: it is not a chat message and can never be
+/// replied to or reacted to.
+fn health_system_message(h: &HealthUpdate) -> Message {
+    if h.state == "needs_login" {
+        let text = format!(
+            "Phiên Zalo đã hết hạn — cần đăng nhập lại trên node. Tin nhắn sẽ không tới cho tới khi đăng nhập lại. (tài khoản {})",
+            h.account
+        );
+        return Message::display_only(
+            &h.account,
+            "system:health",
+            &format!("Zalo · {}", h.account),
+            "Hệ thống",
+            &text,
+            "",
+            false,
+            h.since,
+        );
+    }
+    let err = display_text(&h.last_error, 120);
+    let text = if err.is_empty() {
+        format!(
+            "Mất kết nối Zalo từ {}. Node đang tự kết nối lại — tin nhắn mới sẽ không tới cho tới khi kết nối hồi phục.",
+            winutil::local_hhmm(h.since)
+        )
+    } else {
+        format!(
+            "Mất kết nối Zalo từ {}. Node đang tự kết nối lại — tin nhắn mới sẽ không tới cho tới khi kết nối hồi phục. Lỗi cuối: {}",
+            winutil::local_hhmm(h.since),
+            err
+        )
+    };
+    Message::display_only(
+        &h.account,
+        "system:health",
+        &format!("Zalo · {}", h.account),
+        "Hệ thống",
+        &text,
+        "",
+        false,
+        h.since,
+    )
 }
 
 fn display_text(s: &str, max_chars: usize) -> String {
@@ -309,6 +359,9 @@ pub struct NotifyApp {
     env_path: Option<PathBuf>,
     settings_status: String,
     status: String,
+    /// Latest connection-health state reported by the node for its
+    /// Zalo account (separate from the app<->node session status).
+    health: Option<HealthUpdate>,
     update_status: String,
     pending_update: Option<update::Release>,
     editors: HashMap<u64, String>,
@@ -338,6 +391,7 @@ impl NotifyApp {
             s.close();
         }
         *self.conn.lock().unwrap() = None;
+        self.health = None;
         self.popup_mgr.clear();
         if announce {
             self.status = "Đã ngắt kết nối. Bấm Kết nối để kết nối lại.".to_string();
@@ -403,7 +457,11 @@ impl NotifyApp {
             let on_status = move |s: &str| {
                 bus3.push(AppMsg::Status(epoch, s.to_string()));
             };
-            let result = session.run(&mut on_msg, Some(&on_status));
+            let bus4 = bus.clone();
+            let on_health = move |h: HealthUpdate| {
+                bus4.push(AppMsg::Health(epoch, h));
+            };
+            let result = session.run(&mut on_msg, Some(&on_status), Some(&on_health));
             bus.push(AppMsg::RunEnded(epoch, result.err()));
         });
     }
@@ -515,6 +573,56 @@ impl NotifyApp {
         connected && self.tray_ready
     }
 
+    /// A connection-health transition published by the node itself:
+    /// `down` raises the persistent system card, `up` clears it.
+    /// The app<->node session status is a separate signal and is
+    /// not touched here.
+    fn on_health(&mut self, epoch: u64, h: HealthUpdate) {
+        if epoch != self.epoch {
+            return;
+        }
+        if h.state == "down" || h.state == "needs_login" {
+            let msg = health_system_message(&h);
+            self.health = Some(h);
+            self.popup_mgr.show_system(msg);
+        } else if h.state == "up" {
+            self.health = Some(h);
+            self.popup_mgr.clear_system();
+        }
+    }
+
+    /// The account-health line for the Kết nối group; empty when
+    /// the node has not reported any health state this session.
+    fn health_line(&self) -> String {
+        let Some(h) = &self.health else {
+            return String::new();
+        };
+        if h.state == "needs_login" {
+            format!(
+                "Zalo ({}): PHIÊN ĐÃ HẾT HẠN — cần đăng nhập lại trên node.",
+                h.account
+            )
+        } else if h.state == "down" {
+            let err = display_text(&h.last_error, 80);
+            if err.is_empty() {
+                format!(
+                    "Zalo ({}): MẤT KẾT NỐI từ {} — node đang tự kết nối lại.",
+                    h.account,
+                    winutil::local_hhmm(h.since)
+                )
+            } else {
+                format!(
+                    "Zalo ({}): MẤT KẾT NỐI từ {} — node đang tự kết nối lại. Lỗi cuối: {}",
+                    h.account,
+                    winutil::local_hhmm(h.since),
+                    err
+                )
+            }
+        } else {
+            format!("Zalo ({}): đã kết nối.", h.account)
+        }
+    }
+
     /// Returns whether a failed startup connection needs the configuration window.
     fn session_ended(&mut self, epoch: u64, err: Option<Error>) -> bool {
         if epoch != self.epoch {
@@ -524,6 +632,7 @@ impl NotifyApp {
             session.close();
         }
         *self.conn.lock().unwrap() = None;
+        self.health = None;
         self.popup_mgr.clear();
         if let Some(error) = err {
             self.status = format!("Kết nối dừng: {}", error);
@@ -571,6 +680,9 @@ impl App for NotifyApp {
                 }
                 AppMsg::StatusLine(s) => {
                     self.status = s;
+                }
+                AppMsg::Health(epoch, h) => {
+                    self.on_health(epoch, h);
                 }
                 AppMsg::RunEnded(epoch, err) => {
                     if self.session_ended(epoch, err) {
@@ -697,6 +809,7 @@ impl NotifyApp {
             .map(|monitor| format!("Màn hình thông báo: {}", monitor.device))
             .unwrap_or_else(|| "Màn hình thông báo: mặc định hệ thống".to_string());
         let status = self.status.clone();
+        let health_line = self.health_line();
         let update_status = self.update_status.clone();
         let settings_status = self.settings_status.clone();
         let env_label = self
@@ -751,6 +864,9 @@ impl NotifyApp {
                         }
                     });
                     ui.text(status);
+                    if !health_line.is_empty() {
+                        ui.text(health_line);
+                    }
                 });
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
                     ui.heading("Cập nhật");
@@ -1349,6 +1465,11 @@ impl NotifyApp {
                                                                     let react_size = control_size(control_hover, react_key);
                                                                     let reply_size = control_size(control_hover, reply_key);
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
+                                                                        if card.system {
+                                                                            // System cards have no
+                                                                            // react/reply actions.
+                                                                            return;
+                                                                        }
                                                                         if sending_reaction {
                                                                             loading_icon(ui, spinner_elapsed, motion);
                                                                         } else if row_hovered {
@@ -1368,9 +1489,15 @@ impl NotifyApp {
                                                                         }
                                                                     };
                                                                     if row_open {
-                                                                        let actions_w = react_size
-                                                                            + if message.can_reply() { 2.0 + reply_size } else { 0.0 };
-                                                                        let actions_h = if message.can_reply() {
+                                                                        let actions_w = if card.system {
+                                                                            0.0
+                                                                        } else {
+                                                                            react_size
+                                                                                + if message.can_reply() { 2.0 + reply_size } else { 0.0 }
+                                                                        };
+                                                                        let actions_h = if card.system {
+                                                                            0.0
+                                                                        } else if message.can_reply() {
                                                                             react_size.max(reply_size)
                                                                         } else {
                                                                             react_size
@@ -1478,7 +1605,8 @@ impl NotifyApp {
                                 }
                                 // Stable explicit keys keep the composer focused even when
                                 // counts, timestamps or the latest sender change above it.
-                                if expanded {
+                                // System cards never get a composer.
+                                if expanded && !card.system {
                                     ui.key("reply", |ui| {
                                         if can_reply {
                                             // The send control is an icon button at the
@@ -1902,6 +2030,7 @@ pub fn run() {
         env_path,
         settings_status: String::new(),
         status,
+        health: None,
         update_status,
         pending_update: None,
         editors: HashMap::new(),

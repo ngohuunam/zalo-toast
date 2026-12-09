@@ -1323,3 +1323,51 @@ fn on_change_fires_on_mutations() {
         "OnChange did not fire on dismiss"
     );
 }
+
+#[test]
+fn system_card_is_single_refreshed_by_reshow_kept_by_bulk_dismiss_and_cleared() {
+    let m = Manager::new(None);
+    let first = m.show_system(Message::display_only(
+        "huunam",
+        "system:health",
+        "Zalo · huunam",
+        "Hệ thống",
+        "Mất kết nối Zalo (lần 1)",
+        "",
+        false,
+        100,
+    ));
+    assert_ne!(first, 0);
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].system);
+
+    // Re-showing refreshes the same card instead of stacking a copy.
+    let again = m.show_system(Message::display_only(
+        "huunam",
+        "system:health",
+        "Zalo · huunam",
+        "Hệ thống",
+        "Mất kết nối Zalo (lần 2)",
+        "",
+        false,
+        200,
+    ));
+    assert_eq!(again, first);
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].message.text, "Mất kết nối Zalo (lần 2)");
+
+    // A normal message card does not group into or replace it.
+    m.add(row_message("plain"));
+    assert_eq!(m.snapshot().len(), 2);
+
+    // Bulk dismiss (the owner's "tắt hết" rule) keeps the system card.
+    m.dismiss_all_except_sending();
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].system);
+
+    m.clear_system();
+    assert!(m.snapshot().is_empty());
+}

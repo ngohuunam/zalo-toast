@@ -99,6 +99,10 @@ pub struct Card {
     /// A short, user-safe failure line shown on the card.
     pub err: String,
     pub demo: bool,
+    /// A system card (e.g. node connection-health), not a chat
+    /// conversation: no react/reply/composer, never grouped, and
+    /// bulk dismiss keeps it — only its own lifecycle removes it.
+    pub system: bool,
     pub quoted: bool,
     pub react_status: Status,
     pub react_icon: String,
@@ -278,7 +282,7 @@ impl Manager {
     /// already in flight for it simply completes into a card that no
     /// longer exists).
     pub fn add(&self, msg: Message) -> u64 {
-        self.add_inner(msg, false)
+        self.add_inner(msg, false, false)
     }
 
     /// Append the demo card. A demo card's send never reaches the
@@ -296,14 +300,43 @@ impl Manager {
                 0,
             ),
             true,
+            false,
         )
     }
 
-    fn add_inner(&self, msg: Message, demo: bool) -> u64 {
+    /// Show the (single) system card, or refresh its text if it is
+    /// already up. System cards carry node/account state notices —
+    /// currently the connection-health "down" card — and stay until
+    /// `clear_system`, their own close button, or shutdown.
+    pub fn show_system(&self, msg: Message) -> u64 {
+        self.add_inner(msg, true, true)
+    }
+
+    /// Remove the system card if present (health recovered, or the
+    /// session that owned it ended).
+    pub fn clear_system(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.cards.retain(|c| !c.system);
+        }
+        self.changed();
+    }
+
+    fn add_inner(&self, msg: Message, demo: bool, system: bool) -> u64 {
         let id = {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
                 return 0;
+            }
+            if system {
+                if let Some(card) = g.cards.iter_mut().find(|c| c.system) {
+                    card.messages = Arc::new(vec![msg.clone()]);
+                    card.message = msg;
+                    let id = card.id;
+                    drop(g);
+                    self.changed();
+                    return id;
+                }
             }
             if !demo {
                 if let Some(card) = g
@@ -341,6 +374,7 @@ impl Manager {
                 status: Status::Idle,
                 err: String::new(),
                 demo,
+                system,
                 quoted: false,
                 react_status: Status::Idle,
                 react_icon: String::new(),
@@ -751,12 +785,14 @@ impl Manager {
         self.changed();
     }
 
-    /// Dismiss all cards except replies currently being delivered.
+    /// Dismiss all cards except replies currently being delivered
+    /// and the system card (it belongs to the node's health state,
+    /// not to the message flow the user is clearing).
     /// Their draft, quote target and in-flight state remain owned by the manager.
     pub fn dismiss_all_except_sending(&self) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.cards.retain(|c| c.status == Status::Sending);
+            g.cards.retain(|c| c.status == Status::Sending || c.system);
             g.overflow = 0;
         }
         self.changed();

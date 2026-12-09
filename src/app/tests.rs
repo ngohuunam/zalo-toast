@@ -658,6 +658,7 @@ fn popup() -> Popup {
         env_path: None,
         settings_status: String::new(),
         status: String::new(),
+        health: None,
         update_status: "Chưa kiểm tra cập nhật".to_string(),
         pending_update: None,
         editors: HashMap::new(),
@@ -4441,4 +4442,58 @@ fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
         !app.session_ended(9, None),
         "manual/previously announced sessions stay in tray"
     );
+}
+
+#[test]
+fn health_down_raises_system_card_and_up_clears_it() {
+    let mut app = popup();
+    let down = HealthUpdate {
+        account: "huunam".to_string(),
+        state: "down".to_string(),
+        since: 1796815162000,
+        attempt: 3,
+        last_error: "WS_READ: peer closed".to_string(),
+        downtime_ms: None,
+    };
+    // A stale epoch must not touch the UI.
+    app.0.on_health(99, down.clone());
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+    assert!(app.0.health_line().is_empty());
+
+    app.0.on_health(0, down);
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].system);
+    assert!(cards[0].message.text.contains("Mất kết nối Zalo"));
+    assert!(app.0.health_line().contains("MẤT KẾT NỐI"));
+
+    let up = HealthUpdate {
+        account: "huunam".to_string(),
+        state: "up".to_string(),
+        since: 1796819982000,
+        attempt: 0,
+        last_error: String::new(),
+        downtime_ms: Some(4820000),
+    };
+    app.0.on_health(0, up);
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+    assert!(app.0.health_line().contains("đã kết nối"));
+
+    // needs_login: same persistent card, but the text must say
+    // the session is over (not "reconnecting"), and the status
+    // line must ask for a re-login.
+    let nl = HealthUpdate {
+        account: "huunam".to_string(),
+        state: "needs_login".to_string(),
+        since: 1796820000000,
+        attempt: 3,
+        last_error: "decode_error: Engine".to_string(),
+        downtime_ms: None,
+    };
+    app.0.on_health(0, nl);
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].system);
+    assert!(cards[0].message.text.contains("đăng nhập lại"));
+    assert!(app.0.health_line().contains("HẾT HẠN"));
 }

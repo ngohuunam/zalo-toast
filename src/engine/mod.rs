@@ -131,6 +131,27 @@ pub struct Interaction {
     pub basis: String,
 }
 
+/// A connection-health transition published by the node itself
+/// (zrust CONNECTION-HEALTH): the listener that owns the Zalo
+/// connection reports its own state — `down` after a flap-guarded
+/// reconnect loop, `up` when the session is re-established, and
+/// `needs_login` when the stored session is dead for good. This
+/// is NOT a chat message; the app surfaces it as account status.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthUpdate {
+    pub account: String,
+    /// "down", "up" or "needs_login".
+    pub state: String,
+    /// Epoch milliseconds when the current state began.
+    pub since: i64,
+    /// Reconnect attempt count at publication (down only).
+    pub attempt: u32,
+    /// Last listener error at publication (down only).
+    pub last_error: String,
+    /// Total outage length (up only, when the down was published).
+    pub downtime_ms: Option<i64>,
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.
@@ -423,7 +444,7 @@ impl Session {
             opts.token.as_str(),
             opts.account.as_str(),
             opts.thread.as_str(),
-            "types=message",
+            "types=message,health",
         ]);
         let state_path = state::state_path(state_dir, &namespace);
         let st = state::load_state(&state_path, &opts.token)?;
@@ -584,6 +605,7 @@ impl Session {
         &self,
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         on_status: Option<&dyn Fn(&str)>,
+        on_health: Option<&dyn Fn(HealthUpdate)>,
     ) -> Result<(), Error> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Err(failure(
@@ -591,7 +613,7 @@ impl Session {
                 "This session is already receiving events.",
             ));
         }
-        let result = self.run_inner(on_message, on_status);
+        let result = self.run_inner(on_message, on_status, on_health);
         self.running.store(false, Ordering::SeqCst);
         result
     }
@@ -617,6 +639,7 @@ impl Session {
         &self,
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         on_status: Option<&dyn Fn(&str)>,
+        on_health: Option<&dyn Fn(HealthUpdate)>,
     ) -> Result<(), Error> {
         if self.is_closed() {
             return Err(failure("CLOSED", "The connection has been closed."));
@@ -631,6 +654,11 @@ impl Session {
         let status = |s: &str| {
             if let Some(f) = on_status {
                 f(s);
+            }
+        };
+        let health = |h: HealthUpdate| {
+            if let Some(f) = on_health {
+                f(h);
             }
         };
         let verdict = match self.preflight_with(&client) {
@@ -654,7 +682,7 @@ impl Session {
             let mut connected_since: Option<Instant> = None;
             let outcome = {
                 let mut on_connected = || connected_since = Some(self.now());
-                self.receive(&client, on_message, &status, &mut on_connected)
+                self.receive(&client, on_message, &status, &health, &mut on_connected)
             };
             if self.stopped() {
                 return Ok(());
@@ -698,11 +726,13 @@ impl Session {
         client: &Client,
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         status: &dyn Fn(&str),
+        on_health: &dyn Fn(HealthUpdate),
         on_connected: &mut dyn FnMut(),
     ) -> ReceiveOutcome {
         // Negotiation is connection-local and never part of durable replay state.
         self.interaction_granted.store(false, Ordering::SeqCst);
-        let mut query: Vec<(&str, &str)> = vec![("types", "message"), ("provide", "interaction")];
+        let mut query: Vec<(&str, &str)> =
+            vec![("types", "message,health"), ("provide", "interaction")];
         if !self.opts.account.is_empty() {
             query.push(("account", self.opts.account.as_str()));
         }
@@ -752,7 +782,7 @@ impl Session {
         on_connected();
         status(STATUS_CONNECTED);
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
-            self.handle_frame(id, data, on_message, status)
+            self.handle_frame(id, data, on_message, status, on_health)
         };
         match sse::read_sse(&mut exchange.body, &mut dispatch) {
             RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
