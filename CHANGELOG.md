@@ -1,13 +1,16 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.8** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.9** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Changed — alert health rút gọn thành một câu (lệnh của chủ sở hữu 2026-12-10)
+## [0.1.9] — 2026-12-10
+
+### Changed — alert health rút gọn thành một câu + nhịp heartbeat (lệnh của chủ sở hữu 2026-12-10)
 
 - Chủ sở hữu xem bản 0.1.8 thật trên Windows và chốt: bản alert chi tiết (tài khoản, giờ mất, đồng hồ chạy, số lần thử, lỗi cuối kèm URL tràn, hai nút) là "xấu" và "ghi gì lắm thế" — toast lỗi chỉ cần **một câu ngắn gọn**.
 - `src/app.rs`: `alert_ui` giờ là một hàng duy nhất — biểu tượng mức độ + đúng một câu ("Mất kết nối Zalo" / "Phiên Zalo đã hết hạn" / "Đã kết nối lại Zalo") + nút ✕ (snooze 15 phút với alert lỗi, tắt với thông báo hồi phục). Bỏ toàn bộ khối chi tiết, hàng nút "Mở ứng dụng"/"Để sau", đồng hồ elapsed và nhịp repaint 20 giây của nó. Chi tiết (tài khoản, từ HH:MM, lỗi cuối) vẫn ở dòng trạng thái trong nhóm Kết nối của cửa sổ chính. Logic Manager (alert độc lập, snooze giữ qua refresh, hồi phục tự hết hạn) không đổi.
+- Theo gợi ý của chủ sở hữu, riêng alert **Mất kết nối Zalo** có animation **heartbeat**: biểu tượng ⚠ và viền pulse theo chu kỳ 1,2 giây hai nhịp (mạnh–nhẹ–nghỉ) qua `heartbeat_alpha` — nghĩa "vẫn đang thử lại"; alert phiên hết hạn (trạng thái cuối) và thông báo hồi phục đứng yên. Có test cho envelope nhịp.
 
 ## [0.1.8] — 2026-12-09
 

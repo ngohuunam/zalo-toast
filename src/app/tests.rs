@@ -4445,6 +4445,21 @@ fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
 }
 
 #[test]
+fn heartbeat_alpha_beats_twice_then_rests() {
+    // Strong beat at ~100 ms into the cycle.
+    assert!(heartbeat_alpha(100) > 0.95);
+    // Softer second beat at ~320 ms.
+    let second = heartbeat_alpha(320);
+    assert!(second > 0.7 && second < 0.95, "second beat: {second}");
+    // Rest phase: dim but never invisible.
+    let rest = heartbeat_alpha(700);
+    assert!(rest >= 0.25 && rest < 0.4, "rest: {rest}");
+    // The cycle repeats and negative times are safe.
+    assert!(heartbeat_alpha(1300) > 0.95);
+    assert!(heartbeat_alpha(-1100) > 0.95);
+}
+
+#[test]
 fn health_down_raises_alert_and_up_shows_recovery() {
     let mut app = popup();
     let down = HealthUpdate {

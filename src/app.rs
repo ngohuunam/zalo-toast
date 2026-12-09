@@ -145,6 +145,17 @@ fn wall_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Heartbeat envelope for the Down alert (owner's suggestion
+/// 2026-12-10): a 1.2 s cycle with two beats — a strong one, a
+/// softer one — then rest. Returns an alpha in [0.25, 1.0]: the
+/// glyph never fully disappears, it breathes.
+fn heartbeat_alpha(now_ms: i64) -> f32 {
+    let t = now_ms.rem_euclid(1200) as f32;
+    let bump = |c: f32, w: f32| (-(t - c) * (t - c) / (w * w)).exp();
+    let v = bump(100.0, 65.0).max(0.8 * bump(320.0, 65.0));
+    0.25 + 0.75 * v.clamp(0.0, 1.0)
+}
+
 fn display_text(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1077,7 +1088,7 @@ impl NotifyApp {
                 ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
                         if let Some(alert) = &alert {
-                            self.alert_ui(ui, alert, &mut alert_snooze, &mut alert_dismiss);
+                            self.alert_ui(ui, alert, now_ms, &mut alert_snooze, &mut alert_dismiss);
                         }
                         for toast in &toasts {
                             let progress = if highlighted {
@@ -1165,6 +1176,11 @@ impl NotifyApp {
                 (wake - now_ms).clamp(50, 60_000) as u64,
             ));
         }
+        // The Down alert's heartbeat needs a steady frame cadence
+        // while it is visible.
+        if matches!(&alert, Some(a) if a.kind == AlertKind::Down) {
+            ui.request_repaint_after(Duration::from_millis(50));
+        }
         if alert_snooze {
             self.popup_mgr.snooze_alert(wall_now_ms());
             ui.request_repaint();
@@ -1198,13 +1214,31 @@ impl NotifyApp {
     /// since, attempt, last error) lives in the main window's
     /// Kết nối status line. Close snoozes an error alert for
     /// 15 minutes and dismisses the recovery notice.
-    fn alert_ui(&self, ui: &mut Ui<'_>, alert: &Alert, snooze: &mut bool, dismiss: &mut bool) {
+    fn alert_ui(
+        &self,
+        ui: &mut Ui<'_>,
+        alert: &Alert,
+        now_ms: i64,
+        snooze: &mut bool,
+        dismiss: &mut bool,
+    ) {
         let theme = ui.theme();
         let (glyph, sentence, color) = match alert.kind {
             AlertKind::NeedsLogin => ("⚠", "Phiên Zalo đã hết hạn", theme.danger),
             AlertKind::Down => ("⚠", "Mất kết nối Zalo", theme.warning),
             AlertKind::Recovered => ("✓", "Đã kết nối lại Zalo", theme.success),
         };
+        // The Down alert breathes with a heartbeat (owner's
+        // suggestion 2026-12-10): the glyph and border pulse in a
+        // fast-fast-slow rhythm. Terminal/recovery states stay
+        // still — the heartbeat means "still trying".
+        let pulse = if alert.kind == AlertKind::Down {
+            heartbeat_alpha(now_ms)
+        } else {
+            1.0
+        };
+        let glyph_color = color.alpha(pulse);
+        let border_color = color.mix(theme.surface, (1.0 - pulse) * 0.35);
         ui.key("health-alert", |ui| {
             let (_, _response) = ui
                 .card()
@@ -1212,12 +1246,12 @@ impl NotifyApp {
                 .p(0.0)
                 .gap(0.0)
                 .bg(theme.surface)
-                .border(1, color)
+                .border(1, border_color)
                 .shadow(12, 2, theme.shadow)
                 .children_with_response(|ui| {
                     ui.column().w_fill().p(10.0).children(|ui| {
                         ui.row().w_fill().gap(6.0).children(|ui| {
-                            ui.text(glyph).text_color(color).font_bold();
+                            ui.text(glyph).text_color(glyph_color).font_bold();
                             ui.text(sentence).font_bold().truncate();
                             ui.spacer();
                             if ui.button("✕").ghost().clicked() {
