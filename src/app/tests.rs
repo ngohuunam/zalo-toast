@@ -2548,7 +2548,10 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     click_label(&mut app, &mut context, &mut target, first);
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
-    assert!(app.0.popup_size.1 > compact_height + 40.0);
+    // The growth is the composer row alone now: the +40 margin dated
+    // from the hover-zoom era, when the clicked row also rendered at
+    // 1.3x and inflated the expanded height.
+    assert!(app.0.popup_size.1 > compact_height + 20.0);
     let tree = context.accessibility();
     for text in [first, second] {
         assert!(
