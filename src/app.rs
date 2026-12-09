@@ -1722,14 +1722,23 @@ fn grow_icon_button(
     // geometry test the message rows use), not the framework's hot
     // widget: the hot widget flickers for a frame when the button grows
     // and the surrounding layout shifts, which kept resetting the
-    // react dwell timer that reads this state.
+    // react dwell timer that reads this state. The vertical test
+    // carries a margin: the stack's stick-to-end re-pinning shifts the
+    // grown button by up to ~25px between passes, repeatedly landing
+    // its edge exactly on the resting pointer, so an exact test
+    // flickers even with a stationary pointer. The buttons sit side by
+    // side horizontally, so a vertical-only margin cannot bleed into a
+    // neighbour.
     let rect = resp.rect();
     // Measure passes report a zero rect for the button; they must not
     // clobber the hover state the dwell timer reads, so only a real
     // laid-out rect updates it.
     if rect.w > 0.0 && rect.h > 0.0 {
         let hovered = ui.pointer().is_some_and(|(px, py)| {
-            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+            px >= rect.x
+                && px < rect.x + rect.w
+                && py >= rect.y - 30.0
+                && py < rect.y + rect.h + 30.0
         });
         if hover.insert(key, hovered).unwrap_or(false) != hovered {
             ui.request_repaint();
@@ -1765,14 +1774,23 @@ fn grow_text_button(
     // geometry test the message rows use), not the framework's hot
     // widget: the hot widget flickers for a frame when the button grows
     // and the surrounding layout shifts, which kept resetting the
-    // react dwell timer that reads this state.
+    // react dwell timer that reads this state. The vertical test
+    // carries a margin: the stack's stick-to-end re-pinning shifts the
+    // grown button by up to ~25px between passes, repeatedly landing
+    // its edge exactly on the resting pointer, so an exact test
+    // flickers even with a stationary pointer. The buttons sit side by
+    // side horizontally, so a vertical-only margin cannot bleed into a
+    // neighbour.
     let rect = resp.rect();
     // Measure passes report a zero rect for the button; they must not
     // clobber the hover state the dwell timer reads, so only a real
     // laid-out rect updates it.
     if rect.w > 0.0 && rect.h > 0.0 {
         let hovered = ui.pointer().is_some_and(|(px, py)| {
-            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+            px >= rect.x
+                && px < rect.x + rect.w
+                && py >= rect.y - 30.0
+                && py < rect.y + rect.h + 30.0
         });
         if hover.insert(key, hovered).unwrap_or(false) != hovered {
             ui.request_repaint();
