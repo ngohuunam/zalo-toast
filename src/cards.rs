@@ -148,6 +148,14 @@ pub const ALERT_RECOVERY_MS: i64 = 8_000;
 /// The severity class of the standalone alert — deliberately NOT
 /// a card: an error condition is not a chat message, does not
 /// consume card quota, and is never evicted by message flow.
+///
+/// Two families share the one visible slot (the full design is in
+/// SPEC.md flow 8): node→Zalo HEALTH alerts (Down / NeedsLogin /
+/// Recovered) and app→node LINK alerts (LinkDown / AuthDenied).
+/// When both families have a live alert, the higher priority
+/// shows: AuthDenied > LinkDown > NeedsLogin > Down > Recovered —
+/// a dead link masks stale health news, and an auth refusal masks
+/// everything (retrying is pointless until the token is fixed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertKind {
     /// The node's Zalo connection is down; the node is retrying.
@@ -156,10 +164,35 @@ pub enum AlertKind {
     NeedsLogin,
     /// The connection came back; a transient good-news notice.
     Recovered,
+    /// The app cannot reach the node at all (node off, suspended,
+    /// network down); the engine is retrying.
+    LinkDown,
+    /// The node refused the app's token (401). Retrying cannot
+    /// fix this; the user must correct the configuration.
+    AuthDenied,
 }
 
-/// The popup stack's single alert slot (one per app, keyed to the
-/// account it describes). Raised and cleared by node health
+impl AlertKind {
+    /// Display priority when several alerts are live at once.
+    pub fn priority(self) -> u8 {
+        match self {
+            AlertKind::AuthDenied => 4,
+            AlertKind::LinkDown => 3,
+            AlertKind::NeedsLogin => 2,
+            AlertKind::Down => 1,
+            AlertKind::Recovered => 0,
+        }
+    }
+
+    /// Link-family alerts describe the app↔node path; the rest
+    /// describe the node's own Zalo health.
+    pub fn is_link(self) -> bool {
+        matches!(self, AlertKind::LinkDown | AlertKind::AuthDenied)
+    }
+}
+
+/// One alert slot per family (health / link), keyed to the
+/// account it describes. Raised and cleared by health or session
 /// transitions; refreshed in place by later transitions of the
 /// same outage instead of stacking.
 #[derive(Clone, Debug)]
@@ -182,11 +215,46 @@ pub struct Alert {
 
 struct Inner {
     cards: Vec<Card>,
-    alert: Option<Alert>,
+    health_alert: Option<Alert>,
+    link_alert: Option<Alert>,
     next_id: u64,
     idem_seq: u64,
     overflow: usize,
     closed: bool,
+}
+
+impl Inner {
+    fn slot(&mut self, link: bool) -> &mut Option<Alert> {
+        if link {
+            &mut self.link_alert
+        } else {
+            &mut self.health_alert
+        }
+    }
+
+    /// The alert to show at `now_ms`: reaps a lapsed recovery
+    /// notice, then picks the highest-priority visible alert
+    /// across the two family slots.
+    fn visible_alert(&mut self, now_ms: i64) -> Option<Alert> {
+        if let Some(a) = &self.health_alert {
+            if a.kind == AlertKind::Recovered && a.expires_ms > 0 && now_ms >= a.expires_ms {
+                self.health_alert = None;
+            }
+        }
+        let mut best: Option<Alert> = None;
+        for a in [&self.health_alert, &self.link_alert].into_iter().flatten() {
+            if a.snoozed_until_ms > now_ms {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|b: &Alert| a.kind.priority() > b.kind.priority())
+            {
+                best = Some(a.clone());
+            }
+        }
+        best
+    }
 }
 
 /// Manager owns the ordered card list (oldest first, newest last).
@@ -212,7 +280,8 @@ impl Manager {
             defer_completion: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
-                alert: None,
+                health_alert: None,
+                link_alert: None,
                 next_id: 0,
                 idem_seq: 0,
                 overflow: 0,
@@ -343,17 +412,18 @@ impl Manager {
         )
     }
 
-    /// Raise or refresh the standalone alert. A refresh of the
-    /// SAME outage (same account, kind and start) keeps an active
-    /// snooze — the node's repeated transitions must not un-hide
-    /// an alert the user just put away.
+    /// Raise or refresh the standalone alert in its family slot.
+    /// A refresh of the SAME outage (same account, kind and
+    /// start) keeps an active snooze — repeated transitions must
+    /// not un-hide an alert the user just put away.
     pub fn set_alert(&self, mut alert: Alert) {
         {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
                 return;
             }
-            if let Some(old) = &g.alert {
+            let slot = g.slot(alert.kind.is_link());
+            if let Some(old) = &*slot {
                 if old.account == alert.account
                     && old.kind == alert.kind
                     && old.since == alert.since
@@ -361,51 +431,65 @@ impl Manager {
                     alert.snoozed_until_ms = old.snoozed_until_ms;
                 }
             }
-            g.alert = Some(alert);
+            *slot = Some(alert);
         }
         self.changed();
     }
 
-    /// Hide the current error alert for ALERT_SNOOZE_MS. The
-    /// condition is not resolved — the alert returns when the
-    /// snooze lapses, and the main window keeps the status line.
-    /// A recovery notice is never snoozed (it expires instead).
+    /// Hide the currently VISIBLE error alert for
+    /// ALERT_SNOOZE_MS. The condition is not resolved — the
+    /// alert returns when the snooze lapses, and the main window
+    /// keeps the status line. A recovery notice is never
+    /// snoozed (it expires instead). Snoozing acts on the alert
+    /// the user can see (the priority winner), not a hidden one.
     pub fn snooze_alert(&self, now_ms: i64) {
         {
             let mut g = self.inner.lock().unwrap();
-            if let Some(a) = &mut g.alert {
-                if a.kind != AlertKind::Recovered {
-                    a.snoozed_until_ms = now_ms + ALERT_SNOOZE_MS;
+            let Some(visible) = g.visible_alert(now_ms) else {
+                return;
+            };
+            if visible.kind == AlertKind::Recovered {
+                return;
+            }
+            if let Some(a) = g.slot(visible.kind.is_link()).as_mut() {
+                a.snoozed_until_ms = now_ms + ALERT_SNOOZE_MS;
+            }
+        }
+        self.changed();
+    }
+
+    /// Dismiss the visible recovery notice (its close button).
+    /// Only a Recovered winner is dropped — an error alert is
+    /// snoozed, never dismissed, from that button.
+    pub fn clear_alert(&self, now_ms: i64) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(visible) = g.visible_alert(now_ms) {
+                if visible.kind == AlertKind::Recovered {
+                    g.health_alert = None;
                 }
             }
         }
         self.changed();
     }
 
-    /// Drop the alert entirely (condition resolved, or the
-    /// session that owned it ended).
-    pub fn clear_alert(&self) {
+    /// Drop one family's alert slot entirely (its condition
+    /// resolved, or the session that owned it ended).
+    pub fn clear_alerts(&self, link: bool) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.alert = None;
+            *g.slot(link) = None;
         }
         self.changed();
     }
 
-    /// The alert to show at `now_ms`, if any. A lapsed recovery
-    /// notice is reaped here; a snoozed error stays stored but
-    /// hidden.
+    /// The alert to show at `now_ms`, if any: the
+    /// highest-priority visible alert across both families. A
+    /// lapsed recovery notice is reaped here; a snoozed error
+    /// stays stored but hidden.
     pub fn alert(&self, now_ms: i64) -> Option<Alert> {
         let mut g = self.inner.lock().unwrap();
-        let a = g.alert.as_ref()?;
-        if a.kind == AlertKind::Recovered && a.expires_ms > 0 && now_ms >= a.expires_ms {
-            g.alert = None;
-            return None;
-        }
-        if a.snoozed_until_ms > now_ms {
-            return None;
-        }
-        g.alert.clone()
+        g.visible_alert(now_ms)
     }
 
     /// The next wall-clock instant at which `alert`'s answer can
@@ -413,13 +497,14 @@ impl Manager {
     /// expiring) — the renderer arms a repaint for it.
     pub fn alert_wake_ms(&self, now_ms: i64) -> Option<i64> {
         let g = self.inner.lock().unwrap();
-        let a = g.alert.as_ref()?;
         let mut wakes: Vec<i64> = Vec::new();
-        if a.snoozed_until_ms > now_ms {
-            wakes.push(a.snoozed_until_ms);
-        }
-        if a.kind == AlertKind::Recovered && a.expires_ms > now_ms {
-            wakes.push(a.expires_ms);
+        for a in [&g.health_alert, &g.link_alert].into_iter().flatten() {
+            if a.snoozed_until_ms > now_ms {
+                wakes.push(a.snoozed_until_ms);
+            }
+            if a.kind == AlertKind::Recovered && a.expires_ms > now_ms {
+                wakes.push(a.expires_ms);
+            }
         }
         wakes.into_iter().min()
     }
@@ -866,12 +951,13 @@ impl Manager {
         });
     }
 
-    /// Drop every card and the alert (used on disconnect and shutdown).
+    /// Drop every card and both alerts (used on disconnect and shutdown).
     pub fn clear(&self) {
         {
             let mut g = self.inner.lock().unwrap();
             g.cards.clear();
-            g.alert = None;
+            g.health_alert = None;
+            g.link_alert = None;
             g.overflow = 0;
         }
         self.changed();
@@ -897,7 +983,8 @@ impl Manager {
             let mut g = self.inner.lock().unwrap();
             g.closed = true;
             g.cards.clear();
-            g.alert = None;
+            g.health_alert = None;
+            g.link_alert = None;
             g.overflow = 0;
         }
         self.changed();

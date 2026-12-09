@@ -112,6 +112,10 @@ fn github_target(target: &str) -> Result<(http::Base, String), Error> {
 /// Emitted only after the SSE response status and content type are validated.
 pub const STATUS_CONNECTED: &str = "Connected to the message bus.";
 
+/// Emitted when an established stream drops and the reconnect
+/// loop takes over. The app raises its link alert on this one.
+pub const STATUS_RECONNECTING: &str = "Connection interrupted. Reconnecting…";
+
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
 #[derive(Clone, Debug, Default)]
@@ -711,7 +715,7 @@ impl Session {
                 delay = Duration::from_secs(30);
             }
             failures += 1;
-            status("Connection interrupted. Reconnecting…");
+            status(STATUS_RECONNECTING);
             if self.wait(self.jitter(delay)).is_err() {
                 if self.stopped() {
                     return Ok(());

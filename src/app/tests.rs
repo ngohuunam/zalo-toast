@@ -4445,6 +4445,49 @@ fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
 }
 
 #[test]
+fn session_end_and_reconnect_drive_link_alerts() {
+    let mut app = popup();
+    // The run dies on an auth refusal: red link alert, no card.
+    app.0
+        .session_ended(0, Some(failure("UNAUTHORIZED", "bad token")));
+    let a = app
+        .0
+        .popup_mgr
+        .alert(wall_now_ms())
+        .expect("auth refusal raises the alert");
+    assert_eq!(a.kind, AlertKind::AuthDenied);
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+
+    // A working stream clears the link slot entirely.
+    app.0
+        .session_status(0, zrust_notify_cpui::engine::STATUS_CONNECTED.to_string());
+    assert!(app.0.popup_mgr.alert(wall_now_ms()).is_none());
+
+    // The stream drops into the engine's reconnect loop.
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+
+    // The run then gives up on a plain network failure: the
+    // link alert stands (session_ended re-raises it after its
+    // clear()).
+    app.0.session_ended(0, Some(failure("NO_CONN", "node down")));
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+
+    // A clean end (the user disconnecting) raises nothing.
+    app.0.session_ended(0, None);
+    assert!(app.0.popup_mgr.alert(wall_now_ms()).is_none());
+}
+
+#[test]
 fn heartbeat_alpha_beats_twice_then_rests() {
     // Strong beat at ~100 ms into the cycle.
     assert!(heartbeat_alpha(100) > 0.95);

@@ -4,6 +4,14 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — gói alert đầy đủ theo thiết kế chốt 2026-12-10 (không còn vá từng ca)
+
+- Chủ sở hữu chốt nguyên tắc: tính hết các ca lỗi và thiết kế trước một lượt. Gói này bổ sung họ alert **link (app↔node)** còn thiếu và luật ưu tiên giữa các alert:
+- `src/cards.rs`: Manager giữ hai ô alert — health (Down/NeedsLogin/Recovered) và link (LinkDown/AuthDenied) — hiển thị theo độ ưu tiên AuthDenied > LinkDown > NeedsLogin > Down > Recovered; snooze tác động lên alert đang hiển thị. `AlertKind` thêm `LinkDown`/`AuthDenied` + `priority()`/`is_link()`.
+- `src/app.rs`: engine thêm hằng `STATUS_RECONNECTING`; stream rớt vào vòng reconnect → alert "Không kết nối được tới node" (có heartbeat như Down); stream chạy lại → xoá ô link; phiên kết thúc có lỗi → 401/403 dựng alert đỏ "Node từ chối đăng nhập", lỗi khác dựng LinkDown; kết thúc sạch không dựng gì. Hai câu mới cũng theo luật một-câu-tĩnh, chi tiết ở cửa sổ chính.
+- Phía node (zrust, bản chưa phát hành): listener chết cứng được serve phát thay health `down` tổng hợp (`listener_stale`) — app không cần thay đổi, alert "Mất kết nối Zalo" hiện như thường.
+- Kiểm chứng: lib test 101/101 tại chỗ (thêm test ưu tiên/snooze-đúng-ô và test phiên cho alert link), `cargo check --target x86_64-pc-windows-gnu --all-targets` sạch; hình thức thật trên Windows do chủ sở hữu nghiệm thu.
+
 ## [0.1.9] — 2026-12-10
 
 ### Changed — alert health rút gọn thành một câu + nhịp heartbeat (lệnh của chủ sở hữu 2026-12-10)

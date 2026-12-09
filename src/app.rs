@@ -545,6 +545,24 @@ impl NotifyApp {
             self.auto_connect_epoch = None;
             self.settings_status = "Đã tự kết nối từ .env.".to_string();
         }
+        // Link-family alerts (SPEC flow 8): a working stream
+        // clears the link slot; the engine's reconnect loop
+        // raises it. The health slot is untouched — the node's
+        // health snapshot re-decides it on the new stream.
+        if status == zrust_notify_cpui::engine::STATUS_CONNECTED {
+            self.popup_mgr.clear_alerts(true);
+        } else if status == zrust_notify_cpui::engine::STATUS_RECONNECTING {
+            self.popup_mgr.set_alert(Alert {
+                account: self.account.clone(),
+                kind: AlertKind::LinkDown,
+                since: wall_now_ms(),
+                attempt: 0,
+                last_error: String::new(),
+                downtime_ms: None,
+                snoozed_until_ms: 0,
+                expires_ms: 0,
+            });
+        }
         self.status = status;
         connected && self.tray_ready
     }
@@ -591,7 +609,7 @@ impl NotifyApp {
                     expires_ms: wall_now_ms() + ALERT_RECOVERY_MS,
                 });
             } else {
-                self.popup_mgr.clear_alert();
+                self.popup_mgr.clear_alerts(false);
             }
             self.health = Some(h);
         }
@@ -642,6 +660,27 @@ impl NotifyApp {
         self.popup_mgr.clear();
         if let Some(error) = err {
             self.status = format!("Kết nối dừng: {}", error);
+            // A run that ended in error leaves a link-family
+            // alert behind (clear() above wiped the slots, so
+            // set it after): an auth refusal is terminal until
+            // the user fixes the configuration; anything else is
+            // a plain unreachable node. A clean end (the user
+            // disconnecting) carries no error and no alert.
+            let kind = if error.code == "UNAUTHORIZED" || error.code == "FORBIDDEN" {
+                AlertKind::AuthDenied
+            } else {
+                AlertKind::LinkDown
+            };
+            self.popup_mgr.set_alert(Alert {
+                account: self.account.clone(),
+                kind,
+                since: wall_now_ms(),
+                attempt: 0,
+                last_error: String::new(),
+                downtime_ms: None,
+                snoozed_until_ms: 0,
+                expires_ms: 0,
+            });
         }
         self.auto_connect_epoch.take() == Some(epoch)
     }
@@ -1176,9 +1215,9 @@ impl NotifyApp {
                 (wake - now_ms).clamp(50, 60_000) as u64,
             ));
         }
-        // The Down alert's heartbeat needs a steady frame cadence
-        // while it is visible.
-        if matches!(&alert, Some(a) if a.kind == AlertKind::Down) {
+        // The retrying alerts' heartbeat needs a steady frame
+        // cadence while one is visible.
+        if matches!(&alert, Some(a) if matches!(a.kind, AlertKind::Down | AlertKind::LinkDown)) {
             ui.request_repaint_after(Duration::from_millis(50));
         }
         if alert_snooze {
@@ -1186,7 +1225,7 @@ impl NotifyApp {
             ui.request_repaint();
         }
         if alert_dismiss {
-            self.popup_mgr.clear_alert();
+            self.popup_mgr.clear_alert(wall_now_ms());
             ui.request_repaint();
         }
         if dismiss_all {
@@ -1227,12 +1266,14 @@ impl NotifyApp {
             AlertKind::NeedsLogin => ("⚠", "Phiên Zalo đã hết hạn", theme.danger),
             AlertKind::Down => ("⚠", "Mất kết nối Zalo", theme.warning),
             AlertKind::Recovered => ("✓", "Đã kết nối lại Zalo", theme.success),
+            AlertKind::LinkDown => ("⚠", "Không kết nối được tới node", theme.warning),
+            AlertKind::AuthDenied => ("⚠", "Node từ chối đăng nhập", theme.danger),
         };
-        // The Down alert breathes with a heartbeat (owner's
-        // suggestion 2026-12-10): the glyph and border pulse in a
-        // fast-fast-slow rhythm. Terminal/recovery states stay
+        // The retrying alerts breathe with a heartbeat (owner's
+        // suggestion 2026-12-10): the glyph and border pulse in
+        // a fast-fast-slow rhythm. Terminal/recovery states stay
         // still — the heartbeat means "still trying".
-        let pulse = if alert.kind == AlertKind::Down {
+        let pulse = if matches!(alert.kind, AlertKind::Down | AlertKind::LinkDown) {
             heartbeat_alpha(now_ms)
         } else {
             1.0

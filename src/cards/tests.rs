@@ -1363,7 +1363,7 @@ fn alert_is_not_a_card_and_never_consumes_card_quota() {
     }
     assert!(m.alert(1_000_700).is_some());
 
-    m.clear_alert();
+    m.clear_alerts(false);
     assert!(m.alert(1_000_800).is_none());
 }
 
@@ -1387,6 +1387,32 @@ fn alert_refresh_updates_in_place_and_keeps_an_active_snooze() {
     newer.since = 9_000_000;
     m.set_alert(newer);
     assert!(m.alert(9_000_100).is_some());
+}
+
+#[test]
+fn link_alerts_outrank_health_alerts_and_snooze_hits_the_visible_one() {
+    let m = Manager::new(None);
+    m.set_alert(down_alert(3));
+    let mut link = down_alert(0);
+    link.kind = AlertKind::LinkDown;
+    m.set_alert(link);
+    // Both families live: the link alert wins — a dead link
+    // masks whatever the node last said about its Zalo health.
+    assert_eq!(m.alert(1_000_100).unwrap().kind, AlertKind::LinkDown);
+    // Snooze hides the VISIBLE alert; the health alert
+    // underneath becomes visible.
+    m.snooze_alert(1_000_200);
+    assert_eq!(m.alert(1_000_300).unwrap().kind, AlertKind::Down);
+    // An auth refusal replaces the link slot and outranks both.
+    let mut auth = down_alert(0);
+    auth.kind = AlertKind::AuthDenied;
+    m.set_alert(auth);
+    assert_eq!(m.alert(1_000_400).unwrap().kind, AlertKind::AuthDenied);
+    // Clearing the link family leaves the health alert standing.
+    m.clear_alerts(true);
+    assert_eq!(m.alert(1_000_500).unwrap().kind, AlertKind::Down);
+    m.clear_alerts(false);
+    assert!(m.alert(1_000_600).is_none());
 }
 
 #[test]
