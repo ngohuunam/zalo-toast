@@ -225,6 +225,116 @@ impl MessageBody {
 mod tests {
     use super::*;
 
+    fn width_stack(now: Instant) -> ToastStack {
+        let manager = zrust_notify_cpui::cards::Manager::new(None);
+        manager.show_demo();
+        let mut stack = ToastStack::default();
+        stack.sync(&manager.snapshot(), now, false);
+        stack
+    }
+
+    #[test]
+    fn dim_width_geometry_halves_available_width_and_preserves_right_anchor() {
+        for bounds in [(0, 0, 1920, 1080), (-1920, -100, 0, 980), (0, 0, 240, 480)] {
+            for scale in [1.0, 1.25, 2.0] {
+                let full = geometry(bounds, scale, 240.0).0 .0;
+                for dim in [0.0, 0.25, 0.5, 1.0] {
+                    let ((width, _), (x, _)) = geometry_dimmed(bounds, scale, 240.0, dim);
+                    assert_eq!(width, full * (1.0 - 0.5 * dim));
+                    assert!(((x + width) * scale - bounds.2 as f32).abs() < 0.001);
+                }
+            }
+        }
+        assert_eq!(
+            geometry_dimmed((0, 0, 1920, 1080), 1.0, 240.0, 0.0).0 .0,
+            380.0
+        );
+        assert_eq!(
+            geometry_dimmed((0, 0, 1920, 1080), 1.0, 240.0, 1.0).0 .0,
+            190.0
+        );
+    }
+
+    #[test]
+    fn dim_width_tracks_fade_and_hover_reverse_with_motion() {
+        let now = Instant::now();
+        let mut stack = width_stack(now);
+        stack.items[0].visuals(now, true);
+        let idle = now + ARRIVAL_BRIGHT;
+        assert_eq!(stack.items[0].visuals(idle, true).0, 0.0);
+        let midway = idle + Duration::from_millis(90);
+        let fade = stack.items[0].visuals(midway, true).0;
+        assert!(fade > 0.0 && fade < 1.0);
+        assert_eq!(stack.width_dim(), fade);
+        let end = idle + Duration::from_millis(180);
+        assert_eq!(stack.items[0].visuals(end, true).0, 1.0);
+        assert_eq!(stack.width_dim(), 1.0);
+        stack.items[0].interact(true, end);
+        assert_eq!(stack.items[0].visuals(end, true).0, 1.0);
+        let reverse = stack.items[0]
+            .visuals(end + Duration::from_millis(90), true)
+            .0;
+        assert!(reverse > 0.0 && reverse < 1.0);
+        assert_eq!(stack.width_dim(), reverse);
+        stack.items[0].visuals(end + Duration::from_millis(180), true);
+        assert_eq!(stack.width_dim(), 0.0);
+    }
+
+    #[test]
+    fn dim_width_motion_off_applies_immediately_and_protects_expanded_drafts() {
+        let now = Instant::now();
+        let mut stack = width_stack(now);
+        stack.items[0].visuals(now, false);
+        let idle = now + ARRIVAL_BRIGHT;
+        stack.items[0].visuals(idle, false);
+        assert_eq!(stack.width_dim(), 1.0);
+        stack.items[0].expanded = true;
+        assert_eq!(stack.width_dim(), 0.0);
+        stack.items[0].visuals(idle, false);
+        assert_eq!(stack.width_dim(), 0.0);
+        stack.items[0].expanded = false;
+        stack.items[0].visuals(idle, false);
+        stack.items[0].card.draft = "  saved draft  ".into();
+        assert_eq!(stack.width_dim(), 0.0);
+        assert_eq!(stack.items[0].card.draft, "  saved draft  ");
+        stack.items[0].card.draft.clear();
+        stack.items[0].interact(true, idle);
+        stack.items[0].visuals(idle, false);
+        assert_eq!(stack.width_dim(), 0.0);
+    }
+
+    #[test]
+    fn dim_width_arrivals_restore_the_shared_stack_using_existing_fade() {
+        let now = Instant::now();
+        let manager = zrust_notify_cpui::cards::Manager::new(None);
+        let mut message =
+            Message::display_only("acct", "room", "Chat", "Alice", "body", "1", true, 0);
+        manager.add(message.clone());
+        manager.show_demo();
+        let mut stack = ToastStack::default();
+        stack.sync(&manager.snapshot(), now, false);
+        let idle = now + ARRIVAL_BRIGHT;
+        for toast in &mut stack.items {
+            toast.visuals(idle, false);
+        }
+        assert_eq!(stack.width_dim(), 1.0);
+        message.message_id = "2".into();
+        manager.add(message);
+        stack.sync(&manager.snapshot(), idle, true);
+        for toast in &mut stack.items {
+            toast.visuals(idle, true);
+            toast.visuals(idle + Duration::from_millis(90), true);
+        }
+        let dim = stack.width_dim();
+        assert!(dim > 0.0 && dim < 1.0);
+        for toast in &mut stack.items {
+            toast.visuals(idle + Duration::from_millis(180), true);
+        }
+        assert_eq!(stack.width_dim(), 0.0);
+        stack.bulk_hover(true, idle + Duration::from_millis(180));
+        assert_eq!(stack.width_dim(), 0.0);
+    }
+
     #[test]
     fn mentions_use_whole_metadata_spans_or_bounded_literal_names() {
         let mut message = Message::display_only(
@@ -410,6 +520,23 @@ pub(super) struct ToastStack {
 }
 
 impl ToastStack {
+    /// Use the least-dim card's existing animation clock: a bright arrival or
+    /// restored card keeps the shared window wide. Expanded composers and saved
+    /// drafts must never be squeezed, including the frame they are opened.
+    pub fn width_dim(&self) -> f32 {
+        if self.highlighted() {
+            return 0.0;
+        }
+        self.items.iter().fold(1.0f32, |dim, toast| {
+            let shown = if toast.expanded || !toast.card.draft.is_empty() {
+                0.0
+            } else {
+                toast.dim.as_ref().map_or(0.0, |dim| dim.shown)
+            };
+            dim.min(shown)
+        })
+    }
+
     pub fn highlighted(&self) -> bool {
         self.paused_at.is_some()
     }
@@ -493,6 +620,18 @@ impl ToastStack {
                         toast.pending_bright = Some((ARRIVAL_BRIGHT, counting));
                     }
                 }
+                // Reply submission owns compact mode until it completes. Reacts
+                // have their own per-message status and never change expansion.
+                if card.status == super::CardStatus::Sending {
+                    toast.expanded = false;
+                    toast.focus_editor = false;
+                } else if card.status == super::CardStatus::Failed
+                    && toast.card.status != super::CardStatus::Failed
+                {
+                    // Also catches a fast failure between two presentation frames.
+                    toast.expanded = true;
+                    toast.focus_editor = true;
+                }
                 toast.card = card.clone();
                 toast.exit = None;
             } else if toast.exit.is_none() {
@@ -531,11 +670,22 @@ pub(super) fn geometry(
     scale: f32,
     content_height: f32,
 ) -> ((f32, f32), (f32, f32)) {
+    geometry_dimmed(bounds, scale, content_height, 0.0)
+}
+
+/// Shrink the actual viewport, so MessageBody's existing width-aware compact
+/// layout reflows at every animation step rather than clipping a full-width card.
+pub(super) fn geometry_dimmed(
+    bounds: (i32, i32, i32, i32),
+    scale: f32,
+    content_height: f32,
+    dim: f32,
+) -> ((f32, f32), (f32, f32)) {
     let (left, top, right, bottom) = bounds;
     let scale = scale.max(f32::EPSILON);
     let available_w = ((right - left) as f32 / scale).max(1.0);
     let available_h = ((bottom - top) as f32 / scale).max(1.0);
-    let width = 380.0f32.min(available_w);
+    let width = (380.0f32.min(available_w) * (1.0 - 0.5 * dim.clamp(0.0, 1.0))).max(1.0);
     let height = content_height.ceil().clamp(1.0, available_h);
     let x = right as f32 / scale - width;
     let y = bottom as f32 / scale - height;

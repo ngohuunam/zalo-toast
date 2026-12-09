@@ -2,6 +2,20 @@
 
 Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.3** (hợp nhất UI line; chưa tag/release trong job này). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
+## [0.1.4] — 2026-12-09
+
+### Changed — dọn dẹp cửa sổ chính và toast (đợt REORG)
+
+- **Cửa sổ chính gọn lại:** bỏ form reply cũ trong cửa sổ chính (reply chỉ còn trên toast); chia ba nhóm Kết nối / Cập nhật / Hiển thị; đổi tên app thành "Zalo Toast v…" (tray: "Mở Zalo Toast"); icon tray dùng logo app thay icon stock Windows; sửa chuỗi lỗi integrity về đường dẫn `%LOCALAPPDATA%\ZaloToast\ZaloToast.exe`.
+- **Luồng cập nhật thủ công:** kiểm tra chỉ báo cáo, không tải/cài nền; cài đặt chỉ khi người dùng bấm "Cập nhật"; bỏ kiểm tra định kỳ 6 giờ; lúc khởi động chỉ kiểm tra báo cáo.
+- **Toast:** chiều rộng chuẩn 380px, khi mờ chờ thu còn 190px, hover/tin mới khôi phục; nút "Tắt hết" làm sáng toàn bộ toast khi hover.
+- **React/reply theo từng tin:** trong toast gộp đã mở, mỗi tin có nút react và reply riêng; reply đặt đúng tin làm quote target; gửi dùng đủ 7 trường quote của tin đó.
+- **Trạng thái gửi bằng icon loading:** thay chữ trạng thái bằng icon loading tại chỗ thao tác; khi gửi, toast thu nhỏ và hiện spinner; gửi lỗi mở lại toast giữ nguyên draft, quote target và lỗi nguyên văn (119 / NOT_DELIVERED); bulk "Tắt hết" bỏ qua thẻ đang gửi.
+
+### CI/CD
+
+- Bump package version to 0.1.4.
+
 ## [0.1.3] — 2026-12-08
 
 ### Added

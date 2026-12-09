@@ -1,4 +1,4 @@
-//! Zrust Notify CPUI binary. The Windows application lives in the
+//! Zalo Toast binary. The Windows application lives in the
 //! `app` module; other platforms get a stub (the engine and cards in
 //! the library are platform-independent and fully tested there).
 
@@ -7,12 +7,16 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod app_icon;
+#[cfg(windows)]
+mod pe_icon;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod winutil;
 
 #[cfg(windows)]
-const APP_TITLE: &str = concat!("Zrust Notify CPUI v", env!("CARGO_PKG_VERSION"));
+const APP_TITLE: &str = concat!("Zalo Toast v", env!("CARGO_PKG_VERSION"));
 
 #[cfg(windows)]
 fn main() {

@@ -1,6 +1,159 @@
 use super::*;
 use cpui::{Context, Offscreen};
 
+fn hover_message_row(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    card_id: u64,
+    index: usize,
+) {
+    let &(x, y, w, h) = app
+        .0
+        .message_rows
+        .get(&(card_id, index))
+        .expect("missing row geometry");
+    assert!(w > 0.0 && h > 0.0);
+    context.input.pointer = Some((x + 2.0, y + h / 2.0));
+    // Hover visibility uses retained geometry and may need a repaint.
+    for _ in 0..3 {
+        context.frame(target, app);
+    }
+}
+
+fn assert_no_large_row_actions(tree: &cpui::accesskit::TreeUpdate) {
+    for label in ["Cảm xúc…", "Trích dẫn"] {
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "obsolete large action {label}"
+        );
+    }
+}
+
+#[test]
+fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
+    let mut app = popup();
+    let first = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "first body",
+        "first",
+        true,
+        0,
+    );
+    let mut locked = first.clone();
+    locked.sender = "Bob".into();
+    locked.text = "locked body".into();
+    locked.message_id = "locked".into();
+    locked.interaction = Some(advisory(Some(false)));
+    let mut latest = first.clone();
+    latest.sender = "Carol".into();
+    latest.text = "latest body".into();
+    latest.message_id = "latest".into();
+    let id = app.0.popup_mgr.add(locked);
+    assert_eq!(app.0.popup_mgr.add(first.clone()), id);
+    assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
+    app.0.popup_mgr.set_draft(id, "retained draft");
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    // Compact cards never expose row actions, even over message text.
+    context.input.pointer = Some((30.0, 70.0));
+    context.frame(&mut target, &mut app);
+    for label in ["☺", "↶"] {
+        assert!(!context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(label)));
+    }
+    app.0.toasts.items[0].expanded = true;
+    context.input.pointer = None;
+    target = settle(&mut app, &mut context);
+    let tree = context.accessibility();
+    assert_no_large_row_actions(&tree);
+    for label in ["☺", "↶"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
+    }
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    let tree = context.accessibility();
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
+    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        let actions: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label))
+            .collect();
+        assert_eq!(actions.len(), 1, "only hovered row exposes {label}");
+        let bounds = actions[0].1.bounds().unwrap();
+        assert!(
+            bounds.x1 - bounds.x0 <= 20.5 && bounds.y1 - bounds.y0 <= 20.5,
+            "row action too large: {bounds:?}"
+        );
+    }
+    click_label(&mut app, &mut context, &mut target, "↶");
+    target = settle(&mut app, &mut context);
+    let cards = app.0.popup_mgr.snapshot();
+    assert!(cards[0].quoted);
+    assert_eq!(cards[0].quote_message(), &first);
+    assert_eq!(cards[0].message, latest);
+    assert_eq!(cards[0].draft, "retained draft");
+    assert_eq!(app.0.editors[&id], "retained draft");
+    assert_static_text(&context.accessibility(), "Trích dẫn Alice: first body");
+    context.input.text.push('!');
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "retained draft!");
+    assert_no_large_row_actions(&context.accessibility());
+}
+
+#[test]
+fn row_actions_picker_keeps_selected_identity_across_new_arrival_and_reacts_to_it() {
+    let mut app = popup();
+    let selected = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "selected body",
+        "selected",
+        true,
+        0,
+    );
+    let mut latest = selected.clone();
+    latest.sender = "Bob".into();
+    latest.text = "latest body".into();
+    latest.message_id = "latest".into();
+    let id = app.0.popup_mgr.add(selected.clone());
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    app.0.toasts.items[0].expanded = true;
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    click_label(&mut app, &mut context, &mut target, "☺");
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
+    assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
+    context.input.pointer = None;
+    target = settle(&mut app, &mut context);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&selected));
+    assert_no_large_row_actions(&context.accessibility());
+    click_label(&mut app, &mut context, &mut target, "heart");
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(
+        cards[0]
+            .reaction_for(&selected)
+            .expect("selected row reaction missing")
+            .icon,
+        "heart"
+    );
+    assert!(cards[0].reaction_for(&latest).is_none());
+    assert_eq!(cards[0].message, latest);
+}
+
 // CPUI exports ordinary ui.text as Role::Label/value, not a control label.
 // Compare the complete value so newlines and trailing spaces remain significant.
 fn assert_static_text(tree: &cpui::accesskit::TreeUpdate, expected: &str) {
@@ -36,9 +189,17 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         toast.expanded = true;
     }
     let mut context = static_context();
-    settle(&mut app, &mut context);
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, restricted, 0);
     let tree = context.accessibility();
-    for label in ["Gửi", "Gửi lại", "Trích dẫn", "Huỷ trích dẫn"] {
+    for label in [
+        "Gửi",
+        "Gửi lại",
+        "↶",
+        "Trích dẫn",
+        "Huỷ trích dẫn",
+        "Cảm xúc…",
+    ] {
         assert!(
             !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "unexpected {label}"
@@ -48,23 +209,31 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         n.role(),
         cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
     )));
-    for label in ["✕", "Cảm xúc…"] {
+    for label in ["✕", "☺"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
         );
     }
     assert_static_text(&tree, "restricted body");
-    app.0.popup_mgr.add(message("legacy body"));
+    let legacy = app.0.popup_mgr.add(message("legacy body"));
     app.0
         .toasts
         .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
     for toast in &mut app.0.toasts.items {
         toast.expanded = true;
     }
-    settle(&mut app, &mut context);
+    target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, legacy, 0);
     let tree = context.accessibility();
-    for (label, count) in [("Gửi", 1), ("Trích dẫn", 1), ("✕", 2), ("Cảm xúc…", 2)] {
+    for (label, count) in [
+        ("Gửi", 1),
+        ("↶", 1),
+        ("✕", 2),
+        ("☺", 1),
+        ("Trích dẫn", 0),
+        ("Cảm xúc…", 0),
+    ] {
         assert_eq!(
             tree.nodes
                 .iter()
@@ -87,212 +256,12 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "keep draft");
 }
 
-struct MainSurface(NotifyApp);
-impl App for MainSurface {
-    fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.0.main_ui(ui);
-    }
-}
-
-#[test]
-fn fields_main_surface_uses_exact_quote_or_last_target_and_preserves_hidden_draft() {
-    for quoted in [false, true] {
-        let mut app = MainSurface(popup().0);
-        app.0.reply_text = "hidden draft".into();
-        app.0.reply_quoted = quoted;
-        app.0.last_msg = Some(if quoted {
-            message("allowed last")
-        } else {
-            fields_restricted("restricted last")
-        });
-        app.0.quote_target = Some(if quoted {
-            fields_restricted("restricted quote")
-        } else {
-            message("allowed quote")
-        });
-        let mut context = static_context();
-        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
-        for _ in 0..3 {
-            context.frame(&mut target, &mut app);
-        }
-        let tree = context.accessibility();
-        for label in ["Gửi trả lời", "Gửi lại trả lời", "Trích dẫn tin gốc"] {
-            assert!(
-                !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
-                "quoted={quoted}: {label}"
-            );
-        }
-        assert!(!tree
-            .nodes
-            .iter()
-            .any(|(_, n)| n.label().map_or(false, |s| s.starts_with("Trích dẫn "))));
-        assert_eq!(
-            tree.nodes
-                .iter()
-                .filter(|(_, n)| matches!(
-                    n.role(),
-                    cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
-                ))
-                .count(),
-            4,
-            "only connection inputs remain"
-        );
-        assert_eq!(app.0.reply_text, "hidden draft");
-        // An unrestricted exact target stays open despite the other restricted message.
-        if quoted {
-            app.0.quote_target = Some(message("allowed quote"));
-        } else {
-            app.0.last_msg = Some(message("allowed last"));
-        }
-        context.frame(&mut target, &mut app);
-        let tree = context.accessibility();
-        assert!(tree
-            .nodes
-            .iter()
-            .any(|(_, n)| n.label() == Some("Gửi trả lời")));
-    }
-}
-
-#[test]
-fn fields_main_callback_guards_preserve_draft_quote_and_pending_key() {
-    for quoted in [false, true] {
-        let mut app = popup().0;
-        let restricted = fields_restricted("restricted");
-        app.last_msg = Some(if quoted {
-            message("allowed last")
-        } else {
-            restricted.clone()
-        });
-        app.quote_target = Some(restricted.clone());
-        app.reply_quoted = quoted;
-        app.reply_text = "keep draft".into();
-        app.pending_idem = "unchanged".into();
-        app.send_window_reply();
-        assert!(!app.reply_sending);
-        assert_eq!(app.status, "Tin này không cho phép trả lời.");
-        app.set_window_quote(true);
-        assert_eq!(app.reply_quoted, quoted);
-        assert_eq!(app.quote_target, Some(restricted));
-        assert_eq!(app.reply_text, "keep draft");
-        assert_eq!(app.pending_idem, "unchanged");
-    }
-}
-
-#[test]
-fn fields_main_119_completion_keeps_verbatim_error_quote_and_same_retry_key() {
-    const ERROR: &str = "119 Không thể gửi tin nhắn (fixture)";
-    for quoted in [false, true] {
-        let mut app = MainSurface(popup().0);
-        let msg = message("target");
-        app.0.last_msg = Some(msg.clone());
-        app.0.quote_target = if quoted { Some(msg.clone()) } else { None };
-        app.0.reply_quoted = quoted;
-        app.0.reply_text = "  giữ bản nháp  ".into();
-        let key = app.0.window_reply_idem(&msg, "giữ bản nháp");
-        app.0.reply_sending = true;
-        app.0.finish_window_reply(
-            key.clone(),
-            app.0.reply_text.clone(),
-            0,
-            Err(failure("API_ERROR", ERROR)),
-        );
-        assert_eq!(app.0.status, ERROR);
-        assert_eq!(app.0.reply_error.as_deref(), Some(ERROR));
-        assert_eq!(app.0.reply_text, "  giữ bản nháp  ");
-        assert_eq!(app.0.reply_quoted, quoted);
-        assert_eq!(
-            app.0.quote_target,
-            if quoted { Some(msg.clone()) } else { None }
-        );
-        assert!(!app.0.reply_sending);
-        assert!(app.0.last_msg.as_ref().unwrap().can_reply());
-        assert_eq!(app.0.window_reply_idem(&msg, "giữ bản nháp"), key);
-        let mut context = static_context();
-        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
-        for _ in 0..3 {
-            context.frame(&mut target, &mut app);
-        }
-        assert!(context
-            .accessibility()
-            .nodes
-            .iter()
-            .any(|(_, n)| n.label() == Some("Gửi lại trả lời")));
-        assert_ne!(app.0.window_reply_idem(&msg, "edited"), key);
-    }
-}
-
 fn advisory(value: Option<bool>) -> zrust_notify_cpui::engine::Interaction {
     zrust_notify_cpui::engine::Interaction {
         can_reply: value,
         reason: "unknown-reason".into(),
         basis: "unknown-basis".into(),
     }
-}
-
-#[test]
-fn window_effective_target_guards_send_and_quote_without_mutating_attempt() {
-    let mut app = popup().0;
-    let mut denied = message("denied");
-    denied.interaction = Some(advisory(Some(false)));
-    let allowed = message("allowed");
-    app.last_msg = Some(allowed.clone());
-    app.quote_target = Some(denied.clone());
-    app.reply_quoted = true;
-    app.reply_text = "  retained draft  ".into();
-    app.pending_idem = "existing-key".into();
-    app.pending_text = "prior payload".into();
-    app.pending_target = Some(allowed.clone());
-    app.reply_revision = 7;
-    app.send_window_reply();
-    assert_eq!(app.status, "Tin này không cho phép trả lời.");
-    assert!(!app.reply_sending);
-    assert_eq!(app.reply_text, "  retained draft  ");
-    assert_eq!(app.pending_idem, "existing-key");
-    assert_eq!(app.pending_text, "prior payload");
-    assert_eq!(app.pending_target, Some(allowed.clone()));
-    assert_eq!(app.quote_target, Some(denied.clone()));
-    assert_eq!(app.reply_revision, 7);
-    app.set_window_quote(false);
-    app.last_msg = Some(denied);
-    app.set_window_quote(true);
-    assert!(!app.reply_quoted);
-    assert!(app.quote_target.is_none());
-    app.send_window_reply();
-    assert_eq!(app.status, "Tin này không cho phép trả lời.");
-    // Opposite permissions: quoted effective target wins over latest denied.
-    app.reply_quoted = true;
-    app.quote_target = Some(allowed);
-    app.send_window_reply();
-    assert_ne!(app.status, "Tin này không cho phép trả lời.");
-    assert_eq!(app.pending_idem, "existing-key");
-}
-
-#[test]
-fn window_119_preserves_exact_operation_for_explicit_retry() {
-    const ERROR: &str = "API_ERROR: 119 Không gửi được tin.\nThông báo nguyên văn  ";
-    let mut app = popup().0;
-    let target = message("original");
-    app.reply_text = "  nháp\n  nguyên văn  ".into();
-    app.reply_quoted = true;
-    app.quote_target = Some(target.clone());
-    let key = app.window_reply_idem(&target, "nháp\n  nguyên văn");
-    app.reply_sending = true;
-    app.finish_window_reply(
-        key.clone(),
-        app.reply_text.clone(),
-        0,
-        Err(failure("API_ERROR", ERROR)),
-    );
-    assert_eq!(app.status, ERROR);
-    assert_eq!(app.reply_error.as_deref(), Some(ERROR));
-    assert_eq!(app.reply_text, "  nháp\n  nguyên văn  ");
-    assert!(app.reply_quoted);
-    assert_eq!(app.quote_target, Some(target.clone()));
-    assert_eq!(app.pending_target, Some(target.clone()));
-    assert!(app.pending_quoted);
-    assert!(!app.reply_sending);
-    assert_eq!(app.window_reply_idem(&target, "nháp\n  nguyên văn"), key);
-    assert_ne!(app.window_reply_idem(&target, "edited"), key);
 }
 
 #[test]
@@ -309,7 +278,8 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         let allowed = msg.can_reply();
         let id = app.0.popup_mgr.add(msg);
         app.0.popup_mgr.set_draft(id, "  retained draft  ");
-        app.0.reaction_pickers.insert(id);
+        let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
+        app.0.reaction_pickers.insert(id, target_message);
         app.0
             .toasts
             .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
@@ -321,6 +291,7 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         for _ in 0..3 {
             context.frame(&mut target, &mut app);
         }
+        hover_message_row(&mut app, &mut context, &mut target, id, 0);
         let tree = context.accessibility();
         let inputs = tree
             .nodes
@@ -328,13 +299,13 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
             .filter(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
             .count();
         assert_eq!(inputs, usize::from(allowed));
-        for label in ["Gửi", "Trích dẫn"] {
+        for label in ["Gửi", "↶"] {
             assert_eq!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 allowed
             );
         }
-        for label in ["Cảm xúc…", "heart", "pray", "✕"] {
+        for label in ["☺", "heart", "pray", "✕"] {
             assert!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
                 "missing {label}"
@@ -342,75 +313,6 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         }
         assert_static_text(&tree, "visible body");
         assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "  retained draft  ");
-    }
-}
-
-struct Main(NotifyApp);
-impl App for Main {
-    fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.0.main_ui(ui);
-    }
-}
-
-#[test]
-fn main_accessibility_uses_effective_target_and_retains_exact_error_and_retry_label() {
-    const ERROR: &str = "API_ERROR: 119 Thông báo nguyên văn\nDòng hai  ";
-    for quoted in [false, true] {
-        for allowed in [false, true] {
-            let mut app = Main(popup().0);
-            let mut effective = message("effective");
-            effective.interaction = Some(advisory(Some(allowed)));
-            let mut other = message("other");
-            other.interaction = Some(advisory(Some(!allowed)));
-            app.0.last_msg = Some(if quoted { other } else { effective.clone() });
-            app.0.reply_quoted = quoted;
-            app.0.quote_target = if quoted {
-                Some(effective.clone())
-            } else {
-                None
-            };
-            app.0.reply_text = "  retained  ".into();
-            app.0.window_reply_idem(&effective, "retained");
-            app.0.reply_error = Some(ERROR.into());
-            app.0.status = "unrelated connection status".into();
-            let mut context = static_context();
-            let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
-            for _ in 0..3 {
-                context.frame(&mut target, &mut app);
-            }
-            let tree = context.accessibility();
-            // Four connection fields always exist; reply is the fifth.
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .filter(|(_, n)| matches!(
-                        n.role(),
-                        cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
-                    ))
-                    .count(),
-                4 + usize::from(allowed)
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .any(|(_, n)| n.label() == Some("Gửi lại trả lời")),
-                allowed
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .any(|(_, n)| n.label() == Some("Trích dẫn tin gốc")),
-                allowed && !quoted
-            );
-            assert_eq!(
-                tree.nodes
-                    .iter()
-                    .any(|(_, n)| n.label() == Some("Huỷ trích dẫn")),
-                quoted
-            );
-            assert_static_text(&tree, ERROR);
-            assert_eq!(app.0.reply_text, "  retained  ");
-        }
     }
 }
 
@@ -435,9 +337,10 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
     }
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     assert_static_text(&tree, ERROR);
-    for label in ["Gửi lại", "Cảm xúc…"] {
+    for label in ["Gửi lại", "☺", "↶"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"
@@ -447,110 +350,11 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
 }
 
 #[test]
-fn window_idem_binds_target_text_and_quote() {
-    let mut app = popup().0;
-    let mut m = message("original");
-    let first = app.window_reply_idem(&m, "reply");
-    assert_eq!(first, app.window_reply_idem(&m, "reply"));
-    m.conversation_id = "other-target".into();
-    let target = app.window_reply_idem(&m, "reply");
-    assert_ne!(first, target);
-    let text = app.window_reply_idem(&m, "changed");
-    assert_ne!(target, text);
-    app.reply_quoted = true;
-    assert_ne!(text, app.window_reply_idem(&m, "changed"));
-}
-
-#[test]
-fn window_completion_keeps_errors_and_newer_drafts_and_ignores_duplicates() {
-    let mut app = popup().0;
-    app.reply_text = "draft".into();
-    app.pending_idem = "attempt".into();
-    app.reply_sending = true;
-    app.finish_window_reply(
-        "attempt".into(),
-        "draft".into(),
-        0,
-        Err(failure("FAIL", "verbatim failure")),
-    );
-    assert_eq!(app.reply_text, "draft");
-    assert_eq!(app.pending_idem, "attempt");
-    assert!(app.status.contains("verbatim failure"));
-    app.reply_sending = true;
-    app.reply_text = "newer draft".into();
-    app.reply_revision = 1;
-    app.finish_window_reply("attempt".into(), "draft".into(), 0, Ok(()));
-    assert_eq!(app.reply_text, "newer draft");
-    assert!(!app.reply_sending);
-    app.finish_window_reply("attempt".into(), "newer draft".into(), 1, Ok(()));
-    assert_eq!(app.reply_text, "newer draft");
-    app.reply_sending = true;
-    app.pending_idem = "second".into();
-    app.finish_window_reply("second".into(), "newer draft".into(), 1, Ok(()));
-    assert!(app.reply_text.is_empty());
-}
-
-#[test]
-fn window_known_non_delivery_keeps_draft_quote_and_pending_operation() {
-    let mut app = popup().0;
-    let target = message("original");
-    app.reply_text = "  keep quoted draft  ".into();
-    app.reply_quoted = true;
-    app.quote_target = Some(target.clone());
-    app.pending_idem = "known-nondelivery".into();
-    app.pending_text = "keep quoted draft".into();
-    app.pending_target = Some(target.clone());
-    app.pending_quoted = true;
-    app.reply_sending = true;
-    // Engine transport regression verifies this classification; exercise the
-    // binary crate's completion boundary without exposing a parser as public API.
-    let result = Err(failure(
-        "NOT_DELIVERED",
-        "Không giao được tin: upstream trả msgId \"0\".",
-    ));
-    assert!(result.is_err());
-    app.finish_window_reply(
-        "known-nondelivery".into(),
-        app.reply_text.clone(),
-        0,
-        result,
-    );
-    assert!(!app.reply_sending);
-    assert_eq!(app.reply_text, "  keep quoted draft  ");
-    assert!(app.reply_quoted);
-    assert_eq!(app.quote_target, Some(target.clone()));
-    assert_eq!(app.pending_idem, "known-nondelivery");
-    assert_eq!(app.pending_target, Some(target));
-    assert_eq!(app.pending_text, "keep quoted draft");
-    assert!(app.pending_quoted);
-    assert!(app.status.contains("msgId \"0\""));
-    assert_eq!(app.reply_error.as_deref(), Some(app.status.as_str()));
-    assert!(!app.status.contains("thành công"));
-}
-
-#[test]
-fn window_duplicate_callback_and_invalid_quote_do_not_send_or_discard_draft() {
-    let mut app = popup().0;
-    app.last_msg = Some(message("original"));
-    app.reply_text = "keep this".into();
-    app.reply_sending = true;
-    app.status = "in flight".into();
-    app.send_window_reply();
-    app.set_window_quote(true);
-    assert_eq!(app.status, "in flight");
-    assert!(!app.reply_quoted);
-    app.reply_sending = false;
-    app.set_window_quote(true);
-    assert!(!app.reply_quoted, "display-only messages cannot be quoted");
-    assert_eq!(app.reply_text, "keep this");
-    assert!(app.pending_idem.is_empty());
-}
-
-#[test]
 fn popup_picker_exposes_all_seventeen_named_reactions() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
-    app.0.reaction_pickers.insert(id);
+    let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
+    app.0.reaction_pickers.insert(id, target_message);
     app.0
         .toasts
         .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
@@ -592,24 +396,16 @@ fn popup() -> Popup {
         account: String::new(),
         thread: String::new(),
         trust_http: false,
-        reply_text: String::new(),
-        pending_text: String::new(),
-        pending_idem: String::new(),
-        pending_target: None,
-        pending_quoted: false,
-        reply_quoted: false,
-        quote_target: None,
-        reply_sending: false,
-        reply_error: None,
-        reply_revision: 0,
-        reaction_pickers: HashSet::new(),
+        reaction_pickers: HashMap::new(),
+        message_rows: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
         auto_connect_epoch: None,
         env_path: None,
         settings_status: String::new(),
-        last_msg: None,
         status: String::new(),
+        update_status: "Chưa kiểm tra cập nhật".to_string(),
+        pending_update: None,
         editors: HashMap::new(),
         popup_open: true,
         popup_ready: false,
@@ -622,6 +418,182 @@ fn popup() -> Popup {
         demo_on_start: false,
         tray_mode: false,
     })
+}
+
+// Keep these tests under a shared filter: the whole app module exceeds the
+// targeted-run budget. started=true in popup() avoids startup network checks.
+#[test]
+fn status_separation_startup_defaults() {
+    let (status, update_status) = startup_statuses(None, None, || {
+        panic!("tray hint must not be queried without a tray error")
+    });
+    assert_eq!(
+        status,
+        "Chưa kết nối. Token cần data.read + data.events + zalo.act."
+    );
+    assert_eq!(update_status, "Chưa kiểm tra cập nhật");
+}
+
+#[test]
+fn status_separation_startup_cleanup_error_only_updates_update_status() {
+    let (status, update_status) = startup_statuses(Some("cleanup fixture"), None, || {
+        panic!("tray hint must not be queried without a tray error")
+    });
+    assert_eq!(
+        status,
+        "Chưa kết nối. Token cần data.read + data.events + zalo.act."
+    );
+    assert_eq!(
+        update_status,
+        "Không thể dọn bản cập nhật cũ: cleanup fixture"
+    );
+}
+
+#[test]
+fn status_separation_startup_tray_error_preserves_update_default() {
+    let (status, update_status) = startup_statuses(None, Some("tray fixture"), || {
+        "tray hint fixture".to_string()
+    });
+    assert_eq!(
+        status,
+        "App vẫn chạy nhưng không có biểu tượng khay (tray fixture). tray hint fixture"
+    );
+    assert_eq!(update_status, "Chưa kiểm tra cập nhật");
+}
+
+#[test]
+fn status_separation_startup_cleanup_and_tray_errors_remain_independent() {
+    let (status, update_status) =
+        startup_statuses(Some("cleanup fixture"), Some("tray fixture"), || {
+            "tray hint fixture".to_string()
+        });
+    assert_eq!(
+        status,
+        "App vẫn chạy nhưng không có biểu tượng khay (tray fixture). tray hint fixture"
+    );
+    assert_eq!(
+        update_status,
+        "Không thể dọn bản cập nhật cũ: cleanup fixture"
+    );
+}
+
+#[test]
+fn status_separation_update_events_preserve_connection_status() {
+    let release = update::Release {
+        tag_name: "v99.0.0".to_string(),
+        assets: Vec::new(),
+    };
+    for (event, expected, clears_pending, quits) in [
+        (
+            UpdateEvent::Checking,
+            "Đang kiểm tra cập nhật…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Available("v99.0.0".to_string()),
+            "Có bản cập nhật v99.0.0; bấm Cập nhật để cài.",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Downloading,
+            "Đang tải bản cập nhật…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::Installing,
+            "Đang cài cập nhật và chuẩn bị khởi động lại…",
+            false,
+            false,
+        ),
+        (
+            UpdateEvent::RestartRequired,
+            "Đã cài cập nhật; đang khởi động lại…",
+            true,
+            true,
+        ),
+        (
+            UpdateEvent::NoUpdate,
+            "Đã kiểm tra: app đang ở bản mới nhất.",
+            true,
+            false,
+        ),
+        (
+            UpdateEvent::Error("fixture error".to_string()),
+            "Cập nhật lỗi: fixture error",
+            false,
+            false,
+        ),
+    ] {
+        let mut app = popup().0;
+        app.status = "Đã kết nối — đang nhận tin nhắn…".to_string();
+        assert_eq!(app.update_status, "Chưa kiểm tra cập nhật");
+        app.pending_update = Some(release.clone());
+        app.bus.push(AppMsg::Update(event));
+        cpui::doctest::update(|control| app.update(control));
+        assert_eq!(app.status, "Đã kết nối — đang nhận tin nhắn…");
+        assert_eq!(app.update_status, expected);
+        assert_eq!(app.pending_update.is_none(), clears_pending);
+        assert_eq!(app.want_quit, quits);
+    }
+
+    let mut app = popup().0;
+    app.status = "Kết nối dừng: fixture".to_string();
+    app.update_status = "Có bản cập nhật v99.0.0; bấm Cập nhật để cài.".to_string();
+    app.bus.push(AppMsg::UpdateReady(release.clone()));
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.status, "Kết nối dừng: fixture");
+    assert_eq!(
+        app.update_status,
+        "Có bản cập nhật v99.0.0; bấm Cập nhật để cài."
+    );
+    assert_eq!(app.pending_update, Some(release));
+    assert!(!app.want_quit, "discovering a release must not install it");
+}
+
+#[test]
+fn status_separation_connection_events_preserve_update_status() {
+    let mut app = popup().0;
+    app.epoch = 7;
+    app.update_status = "Đang tải bản cập nhật…".to_string();
+    for (msg, expected) in [
+        (AppMsg::Status(7, "Đã kết nối".to_string()), "Đã kết nối"),
+        (
+            AppMsg::Status(6, "obsolete connection".to_string()),
+            "Đã kết nối",
+        ),
+        (
+            AppMsg::StatusLine("Thông báo kết nối".to_string()),
+            "Thông báo kết nối",
+        ),
+        (
+            AppMsg::RunEnded(6, Some(failure("STALE", "obsolete"))),
+            "Thông báo kết nối",
+        ),
+    ] {
+        app.bus.push(msg);
+        cpui::doctest::update(|control| app.update(control));
+        assert_eq!(app.status, expected);
+        assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+    }
+    app.bus.push(AppMsg::RunEnded(
+        7,
+        Some(failure("NO_CONN", "fixture disconnect")),
+    ));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.status.starts_with("Kết nối dừng: "));
+    assert!(app.status.contains("fixture disconnect"));
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+
+    app.disconnect(true);
+    assert_eq!(app.status, "Đã ngắt kết nối. Bấm Kết nối để kết nối lại.");
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
+    // Empty-token validation exercises connect() without starting a session.
+    app.connect();
+    assert_eq!(app.status, "Nhập Bearer token để kết nối.");
+    assert_eq!(app.update_status, "Đang tải bản cập nhật…");
 }
 
 fn static_context() -> Context {
@@ -802,6 +774,202 @@ fn dismiss_all_visibility_tracks_live_conversation_count() {
         .iter()
         .any(|(_, n)| n.label() == Some("+1 thẻ ngoài stack — mở app")));
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("Tắt hết")));
+}
+
+#[test]
+fn dismiss_all_keeps_sending_card_visible_and_preserves_its_draft_and_quote() {
+    let mut app = popup();
+    let mut sending = Message::display_only(
+        "acct",
+        "sending-room",
+        "Chat",
+        "Alice",
+        "sending body",
+        "sending",
+        true,
+        0,
+    );
+    sending.msg_id = "sending".into();
+    sending.cli_msg_id = "client-sending".into();
+    sending.owner_uid = "sender".into();
+    sending.quote_content = sending.text.clone();
+    sending.quote_msg_type = Some(1);
+    sending.quote_ts = "1795970058546".into();
+    let sending_id = app.0.popup_mgr.add(sending.clone());
+    let mut quote_target = sending.clone();
+    quote_target.message_id = "quote-target".into();
+    quote_target.msg_id = "quote-target".into();
+    quote_target.cli_msg_id = "client-quote-target".into();
+    quote_target.text = "quoted body".into();
+    quote_target.quote_content = quote_target.text.clone();
+    assert_eq!(app.0.popup_mgr.add(quote_target.clone()), sending_id);
+    let draft = "  preserve this draft  ";
+    app.0.popup_mgr.set_draft(sending_id, draft);
+    app.0.popup_mgr.set_quote_message(sending_id, &quote_target);
+    assert!(app.0.popup_mgr.begin_send(sending_id).is_some());
+
+    for (conversation, text, message_id) in [
+        ("idle-room-a", "idle one", "idle-a"),
+        ("idle-room-b", "idle two", "idle-b"),
+    ] {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct",
+            conversation,
+            "Chat",
+            "Bob",
+            text,
+            message_id,
+            false,
+            0,
+        ));
+    }
+    assert_eq!(app.0.popup_mgr.snapshot().len(), 3);
+
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert!(context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Tắt hết")));
+    click_label(&mut app, &mut context, &mut target, "Tắt hết");
+    let _ = settle(&mut app, &mut context);
+
+    let cards = app.0.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, sending_id);
+    assert_eq!(cards[0].status, CardStatus::Sending);
+    assert_eq!(cards[0].draft, draft);
+    assert!(cards[0].quoted);
+    assert_eq!(cards[0].quote_message(), &quote_target);
+    assert_eq!(app.0.toasts.items.len(), 1);
+    assert_eq!(app.0.toasts.items[0].card.id, sending_id);
+    assert!(!context
+        .accessibility()
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some("Tắt hết")));
+    drop(target);
+}
+
+#[test]
+fn dismiss_all_keeps_sending_card_through_send_success_and_119_failure() {
+    for fail_send in [false, true] {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let reply: zrust_notify_cpui::cards::QuoteSendFunc = Arc::new(move |_, _, _, quoted| {
+            assert!(quoted);
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            if fail_send {
+                Err(failure(
+                    "API_ERROR",
+                    "API_ERROR: 119 nguyên văn\nDòng hai  ",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        let mgr = Arc::new(Manager::with_actions(Some(reply), None));
+        mgr.set_defer_completion(true);
+        let mut app = popup();
+        app.0.popup_mgr = mgr.clone();
+
+        let mut sending = Message::display_only(
+            "acct",
+            "sending-room",
+            "Chat",
+            "Alice",
+            "sending body",
+            "sending",
+            false,
+            0,
+        );
+        sending.msg_id = "sending".into();
+        sending.cli_msg_id = "client-sending".into();
+        sending.owner_uid = "sender".into();
+        sending.quote_content = sending.text.clone();
+        sending.quote_msg_type = Some(1);
+        sending.quote_ts = "1795970058546".into();
+        let sending_id = mgr.add(sending.clone());
+        let mut quote_target = sending.clone();
+        quote_target.message_id = "quote-target".into();
+        quote_target.msg_id = "quote-target".into();
+        quote_target.cli_msg_id = "client-quote-target".into();
+        quote_target.text = "quoted body".into();
+        quote_target.quote_content = quote_target.text.clone();
+        assert_eq!(mgr.add(quote_target.clone()), sending_id);
+        let draft = "  preserve this draft  ";
+        mgr.set_draft(sending_id, draft);
+        mgr.set_quote_message(sending_id, &quote_target);
+        for (conversation, text, message_id) in [
+            ("idle-room-a", "idle one", "idle-a"),
+            ("idle-room-b", "idle two", "idle-b"),
+        ] {
+            mgr.add(Message::display_only(
+                "acct",
+                conversation,
+                "Chat",
+                "Bob",
+                text,
+                message_id,
+                false,
+                0,
+            ));
+        }
+        app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+        app.0.toasts.items[0].expanded = true;
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        click_label(&mut app, &mut context, &mut target, "Gửi");
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        target = settle(&mut app, &mut context);
+        click_label(&mut app, &mut context, &mut target, "Tắt hết");
+        let _ = settle(&mut app, &mut context);
+
+        let cards = mgr.snapshot();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, sending_id);
+        assert_eq!(cards[0].status, CardStatus::Sending);
+        assert_eq!(cards[0].draft, draft);
+        assert!(cards[0].quoted);
+        assert_eq!(cards[0].quote_message(), &quote_target);
+        assert_eq!(app.0.toasts.items.len(), 1);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        if fail_send {
+            while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(mgr.snapshot()[0].status, CardStatus::Failed);
+            target = settle(&mut app, &mut context);
+            let card = &mgr.snapshot()[0];
+            assert_eq!(card.draft, draft);
+            assert!(card.quoted);
+            assert_eq!(card.quote_message(), &quote_target);
+            assert_eq!(card.err, "API_ERROR: 119 nguyên văn\nDòng hai  ");
+            assert!(app.0.toasts.items[0].expanded);
+            assert_static_text(&context.accessibility(), &card.err);
+        } else {
+            while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+                let _ = settle(&mut app, &mut context);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            target = settle(&mut app, &mut context);
+            let card = &mgr.snapshot()[0];
+            assert_eq!(card.status, CardStatus::Succeeded);
+            assert!(card.draft.is_empty());
+            assert!(card.quoted);
+            assert_eq!(card.quote_message(), &quote_target);
+        }
+        drop(target);
+    }
 }
 
 #[test]
@@ -1410,7 +1578,7 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
         "title alpha={title_alpha}"
     );
     assert_eq!(dim.pixels[0] >> 24, 0);
-    assert_eq!(app.0.popup_size, size);
+    assert_eq!(app.0.popup_size, (190.0, size.1));
     save_render(&target, "idle-dimmed-popup.bmp");
 
     // Hovering a child button must restore the entire card without expanding.
@@ -1422,6 +1590,7 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
     assert!(app.0.toasts.items[0].dim_at.is_none());
     context.frame(&mut target, &mut app);
     assert_eq!(target.snapshot().pixels[surface] >> 24, 255);
+    assert_eq!(app.0.popup_size, (380.0, size.1));
     assert!(!app.0.toasts.items[0].expanded);
     context.input.pointer = None;
     let output = context.frame(&mut target, &mut app);
@@ -1758,7 +1927,7 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
 }
 
 #[test]
-fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
+fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
     let mut context = static_context();
@@ -1795,7 +1964,7 @@ fn expanded_reply_buttons_send_without_toggling_or_opening_other_windows() {
     assert_eq!(card.message_count, before.message_count);
     assert_eq!(card.message.text, before.message.text);
     assert_eq!(app.0.editors.get(&id).map(String::as_str), Some(""));
-    assert!(app.0.toasts.items[0].expanded);
+    assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(app.0.popup_open, popup_open);
 }
 
@@ -1818,11 +1987,204 @@ fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
     }
     assert_eq!(app.0.popup_mgr.snapshot()[0].status, CardStatus::Failed);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft");
+    target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
     assert_eq!(app.0.editors[&id], "draft");
-    target = settle(&mut app, &mut context);
     click_label(&mut app, &mut context, &mut target, "✕");
     assert!(app.0.popup_mgr.snapshot().is_empty());
+}
+
+#[test]
+fn loading_icon_motion_uses_presentation_frames_and_is_static_without_motion() {
+    for (millis, glyph) in [(0, "◴"), (100, "◷"), (200, "◶"), (300, "◵"), (400, "◴")] {
+        assert_eq!(loading_glyph(Duration::from_millis(millis), true), glyph);
+        assert_eq!(loading_glyph(Duration::from_millis(millis), false), "◴");
+    }
+}
+
+#[test]
+fn loading_send_sync_catches_failure_even_when_sending_frame_was_skipped() {
+    let mgr = Manager::new(None);
+    let id = mgr.add(message("body"));
+    mgr.set_draft(id, "  exact draft  ");
+    let now = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), now, false);
+    stack.items[0].expanded = true;
+    assert!(mgr.begin_send(id).is_some());
+    // A callback may finish before presentation can observe Sending.
+    stack.items[0].expanded = false;
+    mgr.send_failed(id, &failure("NETWORK", "raw network error  "));
+    stack.sync(&mgr.snapshot(), now, false);
+    assert!(stack.items[0].expanded && stack.items[0].focus_editor);
+    assert_eq!(stack.items[0].card.draft, "  exact draft  ");
+    assert_eq!(stack.items[0].card.err, "raw network error  ");
+    // A dismissed error's expansion is not repeatedly forced open.
+    stack.items[0].expanded = false;
+    stack.sync(&mgr.snapshot(), now, false);
+    assert!(!stack.items[0].expanded);
+}
+
+fn assert_loading_icon_without_sending_text(tree: &cpui::accesskit::TreeUpdate) {
+    assert_static_text(tree, "◴");
+    for (_, node) in &tree.nodes {
+        for text in [node.value(), node.label()].into_iter().flatten() {
+            assert!(
+                !text.contains("Đang gửi"),
+                "loading must be icon-only: {text}"
+            );
+        }
+    }
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| n.value() == Some("◴"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_error() {
+    for (code, error) in [
+        ("API_ERROR", "API_ERROR: 119 nguyên văn\nDòng hai  "),
+        (
+            "NOT_DELIVERED",
+            "NOT_DELIVERED: chưa giao tin\nGiữ nguyên  ",
+        ),
+    ] {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let reply: zrust_notify_cpui::cards::QuoteSendFunc = Arc::new(move |_, _, _, quoted| {
+            assert!(quoted);
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Err(failure(code, error))
+        });
+        let mgr = Arc::new(Manager::with_actions(Some(reply), None));
+        let mut app = popup();
+        app.0.popup_mgr = mgr.clone();
+        let mut original =
+            Message::display_only("acct", "conv", "Chat", "Alice", "quote body", "1", false, 0);
+        original.cli_msg_id = "cli-original".into();
+        original.owner_uid = "sender".into();
+        original.quote_msg_type = Some(1);
+        original.quote_ts = "1795970058546".into();
+        let id = mgr.add(original.clone());
+        let draft = "  bản nháp\n  nguyên văn  ";
+        mgr.set_draft(id, draft);
+        mgr.set_quote_message(id, &original);
+        app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+        app.0.toasts.items[0].expanded = true;
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        let expanded_height = app.0.popup_size.1;
+        click_label(&mut app, &mut context, &mut target, "Gửi");
+        assert!(
+            !app.0.toasts.items[0].expanded,
+            "dispatch frame must collapse"
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        target = settle(&mut app, &mut context);
+        assert!(app.0.popup_size.1 < expanded_height);
+        assert_loading_icon_without_sending_text(&context.accessibility());
+        assert!(!context
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+        // Revisiting/hovering and attempting to open/dismiss cannot expose a
+        // second send or discard the manager/editor buffers while in flight.
+        click_label(&mut app, &mut context, &mut target, "quote body");
+        assert!(!app.0.toasts.items[0].expanded);
+        click_label(&mut app, &mut context, &mut target, "✕");
+        assert_eq!(mgr.snapshot()[0].status, CardStatus::Sending);
+        assert_eq!(mgr.snapshot()[0].draft, draft);
+        assert_eq!(app.0.editors[&id], draft);
+        assert!(mgr.begin_send(id).is_none());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        settle(&mut app, &mut context);
+        let card = mgr.snapshot().remove(0);
+        assert_eq!(card.status, CardStatus::Failed);
+        assert!(app.0.toasts.items[0].expanded);
+        assert_eq!(card.draft, draft);
+        assert_eq!(app.0.editors[&id], draft);
+        assert!(card.quoted);
+        assert_eq!(card.quote_message(), &original);
+        assert_eq!(card.err, error);
+        let tree = context.accessibility();
+        assert_static_text(&tree, error);
+        assert_static_text(&tree, "Trích dẫn Alice: quote body");
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Gửi lại")));
+        assert!(!tree.nodes.iter().any(|(_, n)| n.value() == Some("◴")));
+    }
+}
+
+#[test]
+fn loading_reaction_stays_on_its_row_without_collapsing_or_sending_text() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let react: zrust_notify_cpui::cards::ReactFunc = Arc::new(move |_, _, _| {
+        started_tx.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(())
+    });
+    let mgr = Arc::new(Manager::with_actions(None, Some(react)));
+    let mut app = popup();
+    app.0.popup_mgr = mgr.clone();
+    let first = Message::display_only("acct", "conv", "Chat", "Alice", "first", "1", false, 0);
+    let mut second = first.clone();
+    second.text = "second".into();
+    second.message_id = "2".into();
+    let id = mgr.add(first.clone());
+    mgr.add(second);
+    mgr.set_draft(id, "retained draft");
+    app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
+    app.0.toasts.items[0].expanded = true;
+    let mut context = static_context();
+    settle(&mut app, &mut context);
+    mgr.react_message(id, &first, "heart");
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    settle(&mut app, &mut context);
+    assert!(app.0.toasts.items[0].expanded);
+    let tree = context.accessibility();
+    assert_loading_icon_without_sending_text(&tree);
+    let spinner = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.value() == Some("◴"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let &(_, y, _, h) = app.0.message_rows.get(&(id, 0)).unwrap();
+    assert!(spinner.y0 >= y as f64 && spinner.y1 <= (y + h) as f64 + 0.5);
+    assert_eq!(mgr.snapshot()[0].draft, "retained draft");
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.snapshot()[0].react_status == CardStatus::Sending && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settle(&mut app, &mut context);
+    assert_eq!(mgr.snapshot()[0].react_status, CardStatus::Succeeded);
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(!context.accessibility().nodes.iter().any(|(_, n)| n
+        .value()
+        .is_some_and(|v| v == "◴" || v.contains("thành công"))));
 }
 
 #[test]
@@ -3148,7 +3510,14 @@ fn timed_popup_frame(
 ) -> (bool, Option<Instant>, bool) {
     app.now = now;
     context.input.time = Some(now);
+    let old_position = app.app.popup_pos;
     let output = context.frame(target, app);
+    // Model a stationary desktop pointer when the right/bottom-anchored popup
+    // moves on resize. Keeping local coordinates would move it off the button.
+    if let Some((x, y)) = context.input.pointer.as_mut() {
+        *x += old_position.0 - app.app.popup_pos.0;
+        *y += old_position.1 - app.app.popup_pos.1;
+    }
     if let Some(size) = output.window_size {
         *target = Offscreen::new_transparent(size.0, size.1, 1.0).unwrap();
     }
@@ -3211,11 +3580,18 @@ fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_l
         }
         assert!(app.app.toasts.highlighted());
         let bright = target.snapshot();
+        assert_eq!(dim_width, 190);
+        assert_eq!(bright.width, 380);
         let mut card_rows = 0;
         let x = dim_width / 2;
-        for y in 0..dim_height {
-            let pixel = y * dim_width + x;
-            if (25..=27).contains(&(dim_pixels[pixel] >> 24)) && bright.pixels[pixel] >> 24 == 255 {
+        for y in 0..dim_height.min(bright.height as usize) {
+            let dim_pixel = y * dim_width + x;
+            // The snapshots have different strides after width restoration;
+            // compare the same distance from their anchored right edge.
+            let bright_pixel = y * bright.width as usize + bright.width as usize - dim_width + x;
+            if (25..=27).contains(&(dim_pixels[dim_pixel] >> 24))
+                && bright.pixels[bright_pixel] >> 24 == 255
+            {
                 card_rows += 1;
             }
         }
@@ -3271,6 +3647,14 @@ fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_l
             &mut target,
             start + Duration::from_secs(23),
         );
+        // The restore shrinks the native window. The offscreen replacement is
+        // blank until the following frame paints into its new allocation.
+        timed_popup_frame(
+            &mut app,
+            &mut context,
+            &mut target,
+            start + Duration::from_secs(23),
+        );
         assert!((25..=27).contains(&surface_alpha(&target)));
         assert!(!app.app.toasts.highlighted());
         for _ in 0..3 {
@@ -3320,7 +3704,87 @@ impl App for MainForm {
 }
 
 #[test]
-fn main_form_has_settings_controls_and_issue_one_reply_without_history() {
+fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_message() {
+    for with_message in [false, true] {
+        let mut popup = popup();
+        let id = if with_message {
+            let id = popup.0.popup_mgr.show_demo();
+            popup.0.popup_mgr.set_draft(id, "popup-only draft");
+            let mut context = static_context();
+            settle(&mut popup, &mut context);
+            Some(id)
+        } else {
+            None
+        };
+        let mut app = MainForm(popup.0);
+        app.0.node_url = "https://connection-fixture.invalid".into();
+        app.0.token = "connection-token-fixture".into();
+        app.0.account = "connection-account-fixture".into();
+        app.0.thread = "connection-thread-fixture".into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        let tree = context.accessibility();
+        let inputs: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.role(),
+                    cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
+                )
+            })
+            .map(|(_, node)| node)
+            .collect();
+        assert_eq!(inputs.len(), 4, "only connection inputs remain");
+        assert_eq!(
+            inputs
+                .iter()
+                .filter(|node| node.role() == cpui::accesskit::Role::PasswordInput)
+                .count(),
+            1,
+            "connection token remains hidden"
+        );
+        for expected in [&app.0.node_url, &app.0.account, &app.0.thread] {
+            assert!(inputs
+                .iter()
+                .any(|node| node.value() == Some(expected.as_str())));
+        }
+        for (_, node) in &tree.nodes {
+            for text in [node.label(), node.value()].into_iter().flatten() {
+                assert!(
+                    !text.starts_with("Trả lời nhóm")
+                        && !text.starts_with("Trích dẫn ")
+                        && ![
+                            "Gửi",
+                            "Gửi lại",
+                            "Gửi trả lời",
+                            "Gửi lại trả lời",
+                            "Trích dẫn",
+                            "Huỷ trích dẫn",
+                            "Nhập trả lời và Enter để gửi",
+                            "Trả lời…",
+                            "popup-only draft",
+                        ]
+                        .contains(&text),
+                    "unexpected main-window reply control: {text:?}"
+                );
+            }
+        }
+        if let Some(id) = id {
+            let entries = app.0.popup_mgr.snapshot();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, id);
+            assert_eq!(entries[0].draft, "popup-only draft");
+            assert!(!app.0.toasts.items.is_empty());
+        }
+    }
+}
+
+#[test]
+fn main_form_has_settings_controls_without_reply_or_history() {
     let mut app = MainForm(popup().0);
     let mut context = static_context();
     let mut target = Offscreen::new_transparent(720.0, 760.0, 1.0).unwrap();
@@ -3349,7 +3813,7 @@ fn main_form_has_settings_controls_and_issue_one_reply_without_history() {
         .iter()
         .any(|(_, node)| node.label() == Some(crate::APP_TITLE)));
     assert!(!labels.iter().any(|label| label.contains("Tin gần đây")));
-    assert!(labels.contains(&"Gửi trả lời"));
+    assert!(!labels.contains(&"Gửi trả lời"));
     assert!(
         app.0.conn.lock().unwrap().is_none(),
         "rendering must not connect"
