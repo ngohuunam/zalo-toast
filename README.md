@@ -15,6 +15,7 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Trả lời ngay trên thẻ**: Enter để gửi; đích trả lời luôn là đúng tài khoản / hội thoại của tin nguồn. Tin mới hoặc nháp sửa trong lúc gửi phải được giữ, kể cả buffer editor trong cùng frame hoàn tất gửi.
 - **React & trích dẫn (quote)**: thả cảm xúc bằng bộ chọn icon (6 biểu tượng cơ bản của Zalo — phần còn lại Zalo để sau nút + trả phí), trả lời kèm trích dẫn tin gốc có chip xem trước và icon "−" để hủy. Khi rê chuột lên từng tin trong toast compact hoặc expanded, nút react/reply hiện trong cột action riêng của tin — như mọi control nhỏ của toast, chúng nghỉ ở 30px và phóng lên 40px khi hover để dễ bấm; hover ở compact bung riêng tin đó tại chỗ (hiện đủ nội dung, không overlay chồng lên hàng kề) mà không mở rộng cả toast. Bấm nút react thì gửi ngay 👍 mặc định; giữ hover trên nút react 500 ms thì bộ chọn 6 icon mới mở, và tự đóng khi rời chuột khỏi vùng nút + bộ chọn quá 300 ms. Reply chọn đúng tin làm quote target và mở composer; gửi bằng icon ">" cuối hàng ô nhập, thu gọn bằng nút "Thu nhỏ" ở header thẻ. Spinner gửi chiếm khung 30×30 logical px.
 - **Tôn trọng trạng thái hội thoại**: khi node cấp advisory `can_reply = false`, thẻ ẩn ô trả lời; lỗi 119, `SEND_PREFLIGHT` và `SEND_BLOCKED` giữ nguyên thông báo không rỗng từ node và cho thử lại rõ ràng, giữ nháp/quote. Không tự cache trạng thái khóa/chặn phía app.
+- **Báo sức khỏe kết nối Zalo**: app nghe thêm sự kiện `health` của node — khi listener trên node mất kết nối Zalo, app hiện một thẻ hệ thống bền "Mất kết nối Zalo từ …" (không tự tắt, lệnh Tắt hết cũng giữ lại) và dòng trạng thái tài khoản trong nhóm Kết nối đổi sang MẤT KẾT NỐI; phiên chết hẳn thì hiện "PHIÊN ĐÃ HẾT HẠN — cần đăng nhập lại trên node". Node nối lại thì thẻ tự gỡ. Đường app ↔ node đứt vẫn do cơ chế reconnect/status riêng của app báo, tách bạch với tín hiệu này.
 - **Phân biệt lỗi gửi thật**: phản hồi `msgId = "0"` là *không giao được* — không báo thành công giả, không xóa nháp.
 - **Tên người gửi & @mention nổi bật**: tên in đậm, mention màu nhấn trong cả hai chế độ. Metadata mention được chuyển UTF-16 sang UTF-8 an toàn; thiếu metadata dùng fallback `@tên` liền nhau, tránh email. Chưa xác minh metadata qua node live.
 - **Animation & tự mờ**: fade/slide, nội suy chiều cao đo thật; tôn trọng reduced motion. Tin mới rõ 7 giây rồi nền còn 10%, nội dung 50%; hover khôi phục, rời thẻ thu gọn chờ 2 giây, thẻ mở rộng luôn rõ. Không auto-dismiss. Hover **Tắt hết** giữ rõ và pause animation/countdown toàn stack; rời nút có grace 2 giây. Nút chỉ hiện khi có hơn một thẻ live; slot footer trong suốt vẫn được giữ để toast đơn không đổi vị trí.
@@ -27,7 +28,7 @@ Chi tiết layout, timer, hover và bằng chứng lịch sử: [docs/toast-layo
 
 ## Thông số & benchmark
 
-**Bằng chứng kiểm mới:** lần chạy `cargo test` ngày 2026-12-09 đạt **183/183 Rust tests pass** (96 library + 87 app, 0 failed; 0 doctests). Badge phản ánh lần chạy này; không phải kiểm nghiệm GUI desktop hoặc node/Zalo live.
+**Bằng chứng kiểm mới:** CI Windows ngày 2026-12-09 (run 48329002108) đạt **188/188 Rust tests pass** (98 library + 90 app, 0 failed; 0 doctests). Badge phản ánh lần chạy này; không phải kiểm nghiệm GUI desktop hoặc node/Zalo live.
 
 **Bằng chứng lịch sử, không phải benchmark hoặc số test hiện tại.** Số liệu v0.1.1 dưới đây được giữ từ README main (Windows CI/desktop); chưa đo lại sau hợp nhất:
 
@@ -56,6 +57,7 @@ Thời lượng animation là hằng số thiết kế, không phải số đo �
 Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Backend bắt buộc:
 
 - **Một node [zrust](https://github.com/ngohuunam) đang chạy, phiên bản ≥ 0.22.4** để có endpoint react/quote và `provide`/`extra.interaction` cho `can_reply`; node cũ hơn không cung cấp đầy đủ hành vi này.
+- **Tín hiệu sức khỏe kết nối** (thẻ "Mất kết nối Zalo" / "Phiên đã hết hạn") cần node có tính năng CONNECTION-HEALTH — bản zrust sau 0.22.4 (mục "Chưa phát hành" trong CHANGELOG của zrust, đã chạy trên node InstaBox từ 2026-12-09). Node chưa có tính năng này thì app chạy bình thường, chỉ không hiện các thẻ sức khỏe đó.
 - Node phục vụ **HTTP + SSE theo zbus/1**, có manifest `zrust-bus-manifest/1` để tiền kiểm tra.
 - **Ít nhất một tài khoản Zalo đã đăng nhập trên node**.
 - **Operator token** có ba capability `data.read`, `data.events`, `zalo.act`.
