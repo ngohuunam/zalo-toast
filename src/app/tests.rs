@@ -149,6 +149,11 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         context.frame(&mut target, &mut app);
         std::thread::sleep(Duration::from_millis(1));
     }
+    // The pointer is still parked on the picker glyph, which sits
+    // over the next row once the picker closes; re-hover the reacted
+    // message's row so its own react button is the one exposed.
+    target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 1);
     // A plain click on the react button skips the picker and sends
     // the default 👍 at once.
     click_label(&mut app, &mut context, &mut target, "☺");
