@@ -4,6 +4,11 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed — bỏ phóng chữ khi hover tin (chỉ hiện nút action)
+
+- `src/app.rs`: bỏ hẳn zoom 1.3x của dòng tin đang hover — chủ sở hữu phản hồi 2026-12-09 là phóng to trông xấu và giật (đổi cỡ tức thì, không animation). Hover một tin giờ chỉ bung tin đó tại chỗ và hiện cột nút react/reply; toàn bộ cơ chế ổn định hover của đợt 0.1.5 (hover đã commit có biên ±30 px, đóng băng khi nhấn, dwell trên nút react, click thân tin ở tầng app) giữ nguyên.
+- `src/app/tests.rs`: thêm test hồi quy `media_rows_expose_react_and_reply_on_hover` — tin dạng nhãn media (`[Ảnh]`, `[File] …`) trong toast gộp và trong toast chỉ có một tin đều phải hiện ☺/↶ khi hover như tin text. Test này đã chạy xanh trên CI trước cả thay đổi này (run 48299524109 trên branch chẩn đoán), chứng tỏ đường render vốn áp cho mọi loại tin; giữ lại làm chốt chặn hồi quy.
+
 ## [0.1.5] — 2026-12-09
 
 > Agent: **Muse** · 2026-12-09 — thiết kế chủ sở hữu chốt qua 4 bản render mockup trong ngày (dòng hover phóng 1.3x; nút nghỉ 30×30, hover 40×40; bấm ☺ = 👍 mặc định; composer dùng icon). Mục này thay thế hành vi của hai mục Codex bên dưới (nút 40×40 tĩnh, overlay compact).

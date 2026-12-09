@@ -280,7 +280,7 @@ pub struct NotifyApp {
     /// The row rendered open by hover as of the last finished frame.
     hover_row: Option<(u64, usize)>,
     /// Snapshot of `hover_row` taken when a pointer press began; while
-    /// the press is held, hover-open/zoom follow the snapshot so the
+    /// the press is held, hover-open follows the snapshot so the
     /// widget tree cannot change between press and release (CPUI only
     /// completes a click when both land on the same widget).
     press_frozen_row: Option<(u64, usize)>,
@@ -871,7 +871,7 @@ impl NotifyApp {
         let presentation_now = self.toasts.time(now);
         // Freeze the hover-open row for the duration of a pointer press:
         // CPUI completes a click only when the press and the release land
-        // on the same widget, and a row that opens or zooms between the
+        // on the same widget, and a row that opens between the
         // two frames swaps the widget under the pointer, silently eating
         // body clicks. The snapshot is the pre-press frame's hover row.
         // The latch is state, not the raw flags: a frame renders in
@@ -1346,13 +1346,6 @@ impl NotifyApp {
                                                                         || row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
-                                                                    // The open row zooms its text by 30%
-                                                                    // while it is being interacted with;
-                                                                    // the action buttons keep their own
-                                                                    // fixed sizes and never scale with it.
-                                                                    let zoomed = row_hovered
-                                                                        || sending_reaction
-                                                                        || picker_target.as_ref() == Some(message);
                                                                     let react_size = control_size(control_hover, react_key);
                                                                     let reply_size = control_size(control_hover, reply_key);
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
@@ -1383,14 +1376,7 @@ impl NotifyApp {
                                                                             react_size
                                                                         };
                                                                         let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
-                                                                            if zoomed {
-                                                                                let mut zoom_theme = ui.theme();
-                                                                                zoom_theme.font_size *= 1.3;
-                                                                                zoom_theme.font_size_sm *= 1.3;
-                                                                                ui.with_theme(zoom_theme, |ui| ui.column().w_fill().children(|ui| body.render(ui, true)));
-                                                                            } else {
-                                                                                ui.column().w_fill().children(|ui| body.render(ui, true));
-                                                                            }
+                                                                            ui.column().w_fill().children(|ui| body.render(ui, true));
                                                                             ui.row().w(actions_w).h(actions_h).gap(2.0).disabled(busy).children(&mut render_actions);
                                                                         });
                                                                         expand |= row.clicked() && !react_used;

@@ -41,6 +41,67 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
     }
 }
 
+#[test]
+fn media_rows_expose_react_and_reply_on_hover() {
+    let mut app = popup();
+    let text = Message::display_only(
+        "acct",
+        "room",
+        "Chat",
+        "Alice",
+        "text body",
+        "m-text",
+        true,
+        0,
+    );
+    let mut photo = text.clone();
+    photo.sender = "Bob".into();
+    photo.text = "[Ảnh]".into();
+    photo.message_id = "m-photo".into();
+    let mut file = text.clone();
+    file.sender = "Carol".into();
+    file.text = "[File] bao-cao.pdf".into();
+    file.message_id = "m-file".into();
+    let id = app.0.popup_mgr.add(text);
+    assert_eq!(app.0.popup_mgr.add(photo), id);
+    assert_eq!(app.0.popup_mgr.add(file), id);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for index in 0..3 {
+        hover_message_row(&mut app, &mut context, &mut target, id, index);
+        let tree = context.accessibility();
+        for label in ["☺", "↶"] {
+            assert!(
+                tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+                "row {index} should expose {label} on hover"
+            );
+        }
+        context.input.pointer = None;
+        target = settle(&mut app, &mut context);
+    }
+    // A media message alone in its own card gets the same treatment.
+    let mut solo = popup();
+    let only = Message::display_only(
+        "acct",
+        "room2",
+        "Chat",
+        "Dan",
+        "[Ảnh]",
+        "m-solo",
+        true,
+        0,
+    );
+    let solo_id = solo.0.popup_mgr.add(only);
+    let mut context2 = static_context();
+    let mut target2 = settle(&mut solo, &mut context2);
+    hover_message_row(&mut solo, &mut context2, &mut target2, solo_id, 0);
+    let tree = context2.accessibility();
+    assert!(
+        tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")),
+        "solo media row should expose react on hover"
+    );
+}
+
 /// Hover the react button of one row, then backdate its dwell timer so
 /// the next frames open the reaction picker for that row's message.
 fn dwell_open_picker(
@@ -2942,10 +3003,10 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         .unwrap();
     click_label(&mut app, &mut context, &mut target, &preview);
     settle(&mut app, &mut context);
-    // The click left the pointer over the long message, which zooms it
+    // The click left the pointer over the long message, which opens it
     // and inflates the history scroll offset; park the pointer away and
     // settle again so the measurements below start from the stable,
-    // unzoomed layout.
+    // closed-preview layout.
     context.input.pointer = None;
     target = settle(&mut app, &mut context);
     let size = app.0.popup_size;
@@ -2995,8 +3056,8 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         context.frame(&mut target, &mut app);
     }
     // The pointer is parked inside the history over the long message,
-    // which zooms that row by design; move it away and settle so the
-    // geometry comparisons below measure the unzoomed layout again.
+    // which opens that row by design; move it away and settle so the
+    // geometry comparisons below measure the closed-preview layout again.
     context.input.pointer = None;
     target = settle(&mut app, &mut context);
     assert!((bounds_of(&context, &long).y1 - bottom.y1).abs() < 1.0);
