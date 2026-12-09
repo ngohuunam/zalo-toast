@@ -478,7 +478,7 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
     let server = start_server(Arc::new(move |rec, stream| {
         let n = count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(rec.path(), "/prefix/v1/events");
-        assert_eq!(rec.query("types").as_deref(), Some("message"));
+        assert_eq!(rec.query("types").as_deref(), Some("message,health"));
         assert_eq!(rec.query("provide").as_deref(), Some("interaction"));
         assert_eq!(rec.query("account").as_deref(), Some("account/a"));
         assert_eq!(rec.query("thread").as_deref(), Some("peer-42"));
@@ -1231,7 +1231,7 @@ fn degraded_preflight_cached_and_prefix_preserved() {
             "/prefix/v1/events" => {
                 assert_eq!(rec.query("account"), Some("a/b".to_string()));
                 assert_eq!(rec.query("thread"), Some("name & value".to_string()));
-                assert_eq!(rec.query("types"), Some("message".to_string()));
+                assert_eq!(rec.query("types"), Some("message,health".to_string()));
                 sse_headers(stream, "text/event-stream; charset=utf-8");
                 write_chunk(
                     stream,
@@ -1955,7 +1955,7 @@ fn dedup_window_and_legacy_migration() {
     s.close();
 
     // Legacy v1 migration with deterministic trimming.
-    let legacy_ns = hash_fields(&["https://legacy.test/", TOKEN, "", "", "types=message"]);
+    let legacy_ns = hash_fields(&["https://legacy.test/", TOKEN, "", "", "types=message,health"]);
     let legacy_path = dir.join(format!("{}.json", legacy_ns));
     let mut seen = serde_json::Map::new();
     for i in 0..DEDUP_LIMIT + 10 {
