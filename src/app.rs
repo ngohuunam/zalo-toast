@@ -302,6 +302,9 @@ pub struct NotifyApp {
     /// in progress; a loss shorter than the flicker tolerance does not
     /// reset the dwell.
     react_hover_lost: HashMap<(u64, usize), Instant>,
+    /// When the pointer was first seen off the hover-open row; the
+    /// open state survives a short absence (see popup_ui_at).
+    hover_row_lost: Option<Instant>,
     control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
     auto_connect: bool,
@@ -1011,7 +1014,34 @@ impl NotifyApp {
                     });
                 footer_height = footer.rect().h;
             });
-        self.hover_row = self.frame_hover_row;
+        // Hover-open is sticky for a short window: the stack's scroll
+        // re-pinning can shift the hovered row out from under the
+        // resting pointer for a frame or two, and revoking the open
+        // state on the first miss makes the layout oscillate (the row
+        // closes, the stack shrinks, the row re-opens, and the react
+        // button never rests under the pointer long enough to dwell).
+        // Only a sustained absence — or the pointer landing on another
+        // row — moves or clears the hover.
+        match self.frame_hover_row {
+            Some(key) => {
+                self.hover_row = Some(key);
+                self.hover_row_lost = None;
+            }
+            None => {
+                if self.hover_row.is_some() {
+                    let lost = self.hover_row_lost.get_or_insert(now);
+                    let waited = now.duration_since(*lost);
+                    if waited >= Duration::from_millis(150) {
+                        self.hover_row = None;
+                        self.hover_row_lost = None;
+                    } else {
+                        ui.request_repaint_after(Duration::from_millis(150) - waited);
+                    }
+                } else {
+                    self.hover_row_lost = None;
+                }
+            }
+        }
         if let Some(cid) = self.pending_body_expand.take() {
             // The card may have been dismissed by its own ✕ in the same
             // release frame; only expand a card that is still live.
@@ -1285,13 +1315,11 @@ impl NotifyApp {
                                                                             // re-pinning can move the button out
                                                                             // from under the resting pointer for a
                                                                             // frame or two; only a sustained loss
-                                                                            // (or leaving the row) resets the dwell.
+                                                                            // resets the dwell.
                                                                             let lost = react_hover_lost
                                                                                 .entry(dwell_key)
                                                                                 .or_insert(now);
-                                                                            if !row_hovered
-                                                                                || now.duration_since(*lost) >= Duration::from_millis(150)
-                                                                            {
+                                                                            if now.duration_since(*lost) >= Duration::from_millis(150) {
                                                                                 react_hover_since.remove(&dwell_key);
                                                                                 react_hover_lost.remove(&dwell_key);
                                                                             }
@@ -1875,6 +1903,7 @@ pub fn run() {
         body_press: None,
         pending_body_expand: None,
         react_hover_lost: HashMap::new(),
+        hover_row_lost: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
