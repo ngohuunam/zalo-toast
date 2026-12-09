@@ -1072,20 +1072,21 @@ impl NotifyApp {
                                                                         let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
                                                                             ui.column().w_fill().children(|ui| body.render(ui, true));
                                                                             let mut actions_theme = ui.theme();
-                                                                            actions_theme.control_height_sm = 20.0;
+                                                                            actions_theme.control_height_sm = 40.0;
+                                                                            actions_theme.font_size_sm = 24.0;
                                                                             actions_theme.spacing = 0.0;
-                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(42.0).h(20.0).gap(2.0).disabled(busy).children(|ui| {
+                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(82.0).h(40.0).gap(2.0).disabled(busy).children(|ui| {
                                                                                 if card.reaction_for(message).is_some_and(|state| state.status == CardStatus::Sending) {
                                                                                     loading_icon(ui, spinner_elapsed, motion);
                                                                                 } else if row_hovered {
-                                                                                    if ui.button("☺").ghost().small().w(20.0).clicked() {
+                                                                                    if ui.button("☺").ghost().small().w(40.0).clicked() {
                                                                                         if picker_target.as_ref() == Some(message) {
                                                                                             picker_target = None;
                                                                                         } else {
                                                                                             picker_target = Some(message.clone());
                                                                                         }
                                                                                     }
-                                                                                    if message.can_reply() && ui.button("↶").ghost().small().w(20.0).clicked() {
+                                                                                    if message.can_reply() && ui.button("↶").ghost().small().w(40.0).clicked() {
                                                                                         quote_target = Some(message.clone());
                                                                                         expand = true;
                                                                                     }
@@ -1213,7 +1214,7 @@ impl NotifyApp {
                                     });
                                 }
                                 if card.status == CardStatus::Sending {
-                                    ui.row().h(20.0).children(|ui| {
+                                    ui.row().h(40.0).children(|ui| {
                                         loading_icon(ui, spinner_elapsed, motion);
                                     });
                                 }
@@ -1363,8 +1364,12 @@ fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
 }
 
 fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
-    ui.column().w(20.0).h(20.0).children(|ui| {
-        ui.text(loading_glyph(elapsed, motion)).muted();
+    let mut theme = ui.theme();
+    theme.font_size *= 2.0;
+    ui.with_theme(theme, |ui| {
+        ui.column().w(40.0).h(40.0).children(|ui| {
+            ui.text(loading_glyph(elapsed, motion)).muted();
+        });
     });
     if motion {
         ui.request_repaint_after(Duration::from_millis(100));

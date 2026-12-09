@@ -1,6 +1,17 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.3** (hợp nhất UI line; chưa tag/release trong job này). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.4** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+
+## [Unreleased]
+
+> Agent: **Codex (DeepSeek Harness)** · Session Ref: `codex/20261209-1129`
+
+### Changed — tăng vùng thao tác action trên từng tin
+
+- `src/app.rs`: tăng nút react/reply khi hover từ 20×20 lên 40×40 logical px, tăng vùng action hàng tin lên 82×40 logical px và tăng cỡ chữ icon; spinner tại hàng tin và trạng thái gửi chung cũng dùng vùng 40×40 logical px để dễ nhận biết/thao tác. Giữ nguyên điều kiện hover, quote target, hành vi gửi và contract backend.
+- `src/app/tests.rs`: cập nhật kiểm tra bounds của nút hàng tin từ giới hạn tối đa 20.5×20.5 lên tối thiểu 39.5×39.5 logical px.
+- `README.md`, `SPEC.md`, `docs/toast-layout.md`: ghi kích thước điều khiển mới; đồng bộ version package trong header SPEC với Cargo.toml. README tiếp tục ghi bản mới nhất trên GitHub Releases là 0.1.3; thay đổi này chưa tạo release.
+- Không đổi endpoint, schema, layout cửa sổ/geometry hay feature contract; vì vậy `docs/merge-ui-line.md`, `docs/message-actions-plan.md` và các tài liệu backend/monitor/release khác giữ nguyên sau khi rà soát.
 
 ## [0.1.4] — 2026-12-09
 

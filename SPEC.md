@@ -1,8 +1,12 @@
 # Đặc tả Zalo Toast
 
-- **Phiên bản package:** 0.1.3, theo [Cargo.toml](Cargo.toml). Tên package nội bộ vẫn là `zrust-notify-cpui`; tên sản phẩm và file phát hành là **Zalo Toast** / `ZaloToast.exe` (repo và sản phẩm đổi tên 2026-12-08).
-- **Cập nhật:** 2026-12-08 (đổi tên sản phẩm sang Zalo Toast; phần phạm vi dưới đây là của đợt TOAST-017, các mục bằng chứng giữ nguyên theo ngày lịch sử).
+- **Phiên bản package:** 0.1.4, theo [Cargo.toml](Cargo.toml). Tên package nội bộ vẫn là `zrust-notify-cpui`; tên sản phẩm và file phát hành là **Zalo Toast** / `ZaloToast.exe` (repo và sản phẩm đổi tên 2026-12-08).
+- **Cập nhật:** 2026-12-09 (đồng bộ package 0.1.4 và vùng thao tác action trên từng tin; phần phạm vi dưới đây là của đợt TOAST-017, các mục bằng chứng giữ nguyên theo ngày lịch sử).
 - **Phạm vi:** TOAST-017: Tắt hết chỉ khi `cards.len() > 1` thẻ hội thoại live; luôn giữ slot footer cao control_height và gap/clearance kể cả khi không có action để toast đơn giữ cùng vị trí đáy stack có Tắt hết; vị trí/kích thước bootstrap trước frame native đầu và layout đo thật đều dùng work-area màn hình chọn để tránh taskbar/đồng hồ, padding trong 6 logical px, không lề ngoài; chặn nhá sai vị trí khi mở popup bằng native geometry feedback trước reveal; chống append lặp cùng message ID trong thẻ hội thoại đang mở; hover nút Tắt hết hiển thị rõ toàn bộ toast, pause/resume timer và phase từng thẻ, rời nút 2 giây mới khôi phục; tin nhận trong hover bắt đầu 7 giây ngay khi rời nút; chọn màn hình thông báo qua form/menu khay, lưu vào `.env`, fallback màn hình chính; startup tự kết nối ẩn khi `.env` có node+token và chỉ báo thành công qua system tray sau khi SSE mở; nâng riêng cụm toast thêm 42 logical px so với khoảng nâng 1,5 lần chiều cao nút Tắt hết, giữ nguyên vị trí nút; version trên heading/tiêu đề cửa sổ, tooltip và menu khay lấy chung từ Cargo; fade hai chiều rõ ↔ mờ và animation chiều cao mở rộng ↔ thu gọn; toast compact tự mờ nền 10%/nội dung 50% sau arrival 7 giây hoặc hết hover 2 giây, hover/expanded khôi phục độ rõ; tên người gửi in đậm và @mention highlight trong compact/expanded; gom toast theo hội thoại; compact viewport khoảng 5 preview mới nhất, tối đa 3 rendered lines mỗi tin với literal `...` khi cắt; cả hai mode có cap chiều cao/history scrollbar và chỉ dẫn tin cũ; click-to-expand và form/lưu credential `.env`; công cụ ngoài app đo CPU/RAM live trên Windows.
+
+## Vùng thao tác action trên từng tin
+
+Khi hover một tin, nút react/reply mỗi nút rộng40 logical px, cao40 logical px; action row rộng82 logical px, cao40 logical px, với gap2 logical px giữa hai nút. Nút vẫn chỉ hiện khi hover và reply giữ điều kiện khả dụng hiện có. Spinner action khi gửi và spinner trạng thái gửi ở composer đều chiếm vùng40×40 logical px. Đây là thay đổi hit area/presentation; không đổi target tin, quote/draft lifecycle, trạng thái gửi hoặc backend contract.
 
 ## Kiến trúc và target
 

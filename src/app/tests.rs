@@ -91,8 +91,8 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         assert_eq!(actions.len(), 1, "only hovered row exposes {label}");
         let bounds = actions[0].1.bounds().unwrap();
         assert!(
-            bounds.x1 - bounds.x0 <= 20.5 && bounds.y1 - bounds.y0 <= 20.5,
-            "row action too large: {bounds:?}"
+            bounds.x1 - bounds.x0 >= 39.5 && bounds.y1 - bounds.y0 >= 39.5,
+            "row action hit area should be about 40x40: {bounds:?}"
         );
     }
     click_label(&mut app, &mut context, &mut target, "↶");

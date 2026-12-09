@@ -1,6 +1,10 @@
 # Giới hạn nội dung toast
 
-Cập nhật 2026-12-07; package 0.1.0. Workspace `D:/Code/zrust-notify-cpui`. Agent ZCode, ref `zcode/sess_4e369311-ad14-4d9b-9109-b6fe85fe43f7`. Contract giữ vị trí toast đơn ở đầu là hiện tại và đính chính phần bỏ slot của TOAST-017; bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+Cập nhật contract giao diện 2026-12-09; package hiện tại 0.1.4. Workspace `D:/Code/zrust-notify-cpui`. Contract giữ vị trí toast đơn ở đầu là hiện tại và đính chính phần bỏ slot của TOAST-017; bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+
+## Vùng thao tác action trên từng tin — 2026-12-09
+
+Khi hover một tin, các nút react/reply có kích thước 40×40 logical px; hàng action rộng 82 logical px, cao 40 logical px, gồm hai nút cách nhau2 px. Hàng action chỉ hiện theo hover và giữ điều kiện khả dụng reply hiện có. Khi action đang gửi, spinner chiếm vùng40×40 logical px. Spinner gửi chung phía composer cũng nằm trong hàng cao40 logical px. Các kích thước này chỉ ảnh hưởng hit area/presentation: target tin, draft, quote, trạng thái gửi và geometry cửa sổ không đổi. Offscreen test `row_actions_hover_permissions_and_quote_target_preserve_draft` đã được cập nhật để đòi hit area tối thiểu39.5×39.5 logical px; lần chạy test cho revision này chưa thực hiện.
 
 ## Sửa vị trí toast đơn khi ẩn Tắt hết — 2026-12-07
 
