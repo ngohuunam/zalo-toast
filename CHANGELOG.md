@@ -4,6 +4,11 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed — hover alert hết chớp giật + sửa chữ "không kết nối từ" (chủ sở hữu báo 2026-12-10)
+
+- **Chớp giật khi hover:** lần nở chi tiết làm cửa sổ đổi chiều cao, tín hiệu hover thô nhấp nháy theo, alert phóng to/thu nhỏ liên tục. Thêm trễ thời gian hai chiều: hover liên tục 120ms mới nở, rời liên tục 400ms mới thu (kèm `request_repaint_after` canh đúng mốc) — nhấp nháy bị hấp thụ hết.
+- **Chữ:** chi tiết hover và dòng trạng thái cửa sổ chính đổi "mất từ"/"MẤT KẾT NỐI từ" thành "không kết nối từ"/"KHÔNG KẾT NỐI từ" theo đúng chữ chủ sở hữu; "Tổng thời gian mất" thành "Tổng thời gian không kết nối". Câu nghỉ một câu "Mất kết nối Zalo" giữ nguyên như đã chốt.
+
 ## [0.1.11] — 2026-12-10
 
 ### Fixed/Changed — alert: hover mở chi tiết + hết bị bóp chiều ngang (lệnh của chủ sở hữu 2026-12-10)

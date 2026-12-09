@@ -665,6 +665,8 @@ fn popup() -> Popup {
         popup_open: true,
         popup_ready: false,
         alert_hovered: false,
+        alert_hover_in: None,
+        alert_hover_out: None,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
@@ -4551,7 +4553,7 @@ fn health_down_raises_alert_and_up_shows_recovery() {
     assert_eq!(a.kind, AlertKind::Down);
     assert_eq!(a.attempt, 3);
     assert_eq!(a.last_error, "WS_READ: peer closed");
-    assert!(app.0.health_line().contains("MẤT KẾT NỐI"));
+    assert!(app.0.health_line().contains("KHÔNG KẾT NỐI"));
 
     let up = HealthUpdate {
         account: "huunam".to_string(),

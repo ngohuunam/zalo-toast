@@ -365,8 +365,14 @@ pub struct NotifyApp {
     popup_open: bool,
     popup_ready: bool,
     /// Pointer is over the alert: it expands to the full detail
-    /// (the resting alert stays one short sentence).
+    /// (the resting alert stays one short sentence). The in/out
+    /// timestamps give the hover time hysteresis — expanding
+    /// resizes the window, which makes the raw hover signal
+    /// flutter; without dwell/grace timers the alert strobes
+    /// open/closed (owner's report 2026-12-10).
     alert_hovered: bool,
+    alert_hover_in: Option<i64>,
+    alert_hover_out: Option<i64>,
     toasts: ToastStack,
     popup_size: (f32, f32),
     popup_pos: (f32, f32),
@@ -654,13 +660,13 @@ impl NotifyApp {
             let err = display_text(&h.last_error, 80);
             if err.is_empty() {
                 format!(
-                    "Zalo ({}): MẤT KẾT NỐI từ {} — node đang tự kết nối lại.",
+                    "Zalo ({}): KHÔNG KẾT NỐI từ {} — node đang tự kết nối lại.",
                     h.account,
                     winutil::local_hhmm(h.since)
                 )
             } else {
                 format!(
-                    "Zalo ({}): MẤT KẾT NỐI từ {} — node đang tự kết nối lại. Lỗi cuối: {}",
+                    "Zalo ({}): KHÔNG KẾT NỐI từ {} — node đang tự kết nối lại. Lỗi cuối: {}",
                     h.account,
                     winutil::local_hhmm(h.since),
                     err
@@ -1338,17 +1344,51 @@ impl NotifyApp {
                 });
             // The app's settled hover law: the widget's own
             // hover OR the pointer inside its rect with a
-            // ±30px vertical margin, so the expansion's own
-            // layout shift cannot drop the hover mid-gesture.
+            // ±30px vertical margin.
             let r = response.rect();
             response_hovered = response.hovered()
                 || ui.pointer().is_some_and(|(px, py)| {
                     px >= r.x && px < r.x + r.w && py >= r.y - 30.0 && py < r.y + r.h + 30.0
                 });
         });
-        if response_hovered != self.alert_hovered {
-            self.alert_hovered = response_hovered;
-            ui.request_repaint();
+        // Time hysteresis over the raw signal: expand only
+        // after 120ms of continuous hover, collapse only after
+        // 400ms of continuous absence. The expansion resizes
+        // the window, which makes the raw signal flutter — the
+        // timers absorb the flutter instead of strobing the
+        // alert open/closed (owner's report 2026-12-10).
+        if response_hovered {
+            self.alert_hover_out = None;
+            if !self.alert_hovered {
+                match self.alert_hover_in {
+                    None => {
+                        self.alert_hover_in = Some(now_ms);
+                        ui.request_repaint_after(Duration::from_millis(130));
+                    }
+                    Some(t) if now_ms - t >= 120 => {
+                        self.alert_hovered = true;
+                        self.alert_hover_in = None;
+                        ui.request_repaint();
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.alert_hover_in = None;
+            if self.alert_hovered {
+                match self.alert_hover_out {
+                    None => {
+                        self.alert_hover_out = Some(now_ms);
+                        ui.request_repaint_after(Duration::from_millis(410));
+                    }
+                    Some(t) if now_ms - t >= 400 => {
+                        self.alert_hovered = false;
+                        self.alert_hover_out = None;
+                        ui.request_repaint();
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1360,7 +1400,7 @@ impl NotifyApp {
         match alert.kind {
             AlertKind::Down => {
                 ui.text(format!(
-                    "Tài khoản {} · mất từ {} · đã {}",
+                    "Tài khoản {} · không kết nối từ {} · kéo dài {}",
                     alert.account,
                     winutil::local_hhmm(alert.since),
                     duration_text(now_ms - alert.since)
@@ -1396,7 +1436,7 @@ impl NotifyApp {
             }
             AlertKind::LinkDown => {
                 ui.text(format!(
-                    "Node: {} · mất kết nối từ {}",
+                    "Node: {} · không kết nối từ {}",
                     self.node_url,
                     winutil::local_hhmm(alert.since)
                 ))
@@ -1409,7 +1449,11 @@ impl NotifyApp {
             }
             AlertKind::Recovered => {
                 if let Some(d) = alert.downtime_ms {
-                    ui.text(format!("Tổng thời gian mất: {}.", duration_text(d))).muted();
+                    ui.text(format!(
+                        "Tổng thời gian không kết nối: {}.",
+                        duration_text(d)
+                    ))
+                    .muted();
                 }
             }
         }
@@ -2282,6 +2326,8 @@ pub fn run() {
         popup_open: false,
         popup_ready: false,
         alert_hovered: false,
+        alert_hover_in: None,
+        alert_hover_out: None,
         toasts: ToastStack::default(),
         popup_size: (0.0, 0.0),
         popup_pos: (0.0, 0.0),
