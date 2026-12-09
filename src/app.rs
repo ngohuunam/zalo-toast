@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 mod toast;
 use toast::ToastStack;
 
-use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, Waker, Window};
+use cpui::{
+    App, AppControl, Appearance, Bitmap, Color, FileDialog, Options, Theme, Ui, Waker, Window,
+};
 
 use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
 use zrust_notify_cpui::engine::{
-    failure, Error, HealthUpdate, Message, Options as EngineOptions, Session,
+    failure, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
 };
 use zrust_notify_cpui::settings::{self, Settings};
 use zrust_notify_cpui::update::{self, UpdateEvent};
@@ -43,6 +45,11 @@ pub enum AppMsg {
     /// A connection-health transition from the node itself
     /// (zrust CONNECTION-HEALTH), tagged with the connection epoch.
     Health(u64, HealthUpdate),
+    /// A QR-login progress step from the node's login session
+    /// (zrust QR-LOGIN-SPEED §2A), tagged with the connection epoch.
+    Login(u64, LoginUpdate),
+    /// A one-off login HTTP call finished (start or state read).
+    LoginCall(u64, Result<LoginUpdate, Error>),
     /// Untagged status line (send outcomes, demo, tray problems).
     StatusLine(String),
     /// The session thread ended; carries its error, if any.
@@ -164,6 +171,67 @@ fn duration_text(ms: i64) -> String {
         return format!("{hours} giờ {rem} phút");
     }
     format!("{} ngày {} giờ", hours / 24, hours % 24)
+}
+
+/// The QR-login panel body in the Kết nối group: one phase
+/// line per state of the node's login session, the QR image
+/// itself while waiting for the scan, and a 1s repaint tick
+/// so the expiry countdown stays honest.
+fn login_panel_ui(
+    ui: &mut Ui<'_>,
+    phase: &str,
+    qr_bitmap: &Option<Bitmap>,
+    expires_at_ms: Option<i64>,
+    attempt: u32,
+    error: &Option<String>,
+    busy: bool,
+) {
+    ui.column().gap(6.0).children(|ui| {
+        match phase {
+            "qr" => {
+                if let Some(bmp) = qr_bitmap {
+                    ui.image(bmp).size(232.0, 232.0);
+                }
+                let remain = expires_at_ms
+                    .map(|e| ((e - wall_now_ms()).max(0) + 999) / 1000)
+                    .unwrap_or(0);
+                ui.text(format!(
+                    "Quét mã bằng Zalo trên điện thoại — mã hết hạn sau {remain} giây."
+                ));
+                if attempt > 1 {
+                    ui.text(format!("(Mã thứ {attempt} — mã trước đã hết hạn.)"))
+                        .muted();
+                }
+                ui.request_repaint_after(Duration::from_secs(1));
+            }
+            "scanned" => {
+                ui.text("Đã quét — hãy bấm xác nhận trên điện thoại…");
+            }
+            "confirmed" => {
+                ui.text("Đã xác nhận — đang hoàn tất đăng nhập…");
+            }
+            "expired" => {
+                ui.text("Mã đã hết hạn — đang tạo mã mới…");
+            }
+            "success" => {
+                ui.text("Đăng nhập thành công ✓ — node đang kết nối lại.");
+            }
+            "error" => {
+                ui.text(format!(
+                    "Đăng nhập thất bại: {}",
+                    error.as_deref().unwrap_or("lỗi không rõ")
+                ));
+                ui.text("Bấm Quét QR đăng nhập lại để thử lại.").muted();
+            }
+            _ => {
+                ui.text(if busy {
+                    "Đang tạo mã QR…"
+                } else {
+                    "Đang chờ node…"
+                });
+            }
+        }
+    });
 }
 
 /// Heartbeat envelope for the Down alert (owner's suggestion
@@ -307,6 +375,30 @@ const PICKER_CLOSE_GRACE: Duration = Duration::from_millis(300);
 /// The reaction a plain click on the react button sends.
 const DEFAULT_REACTION: &str = "like";
 
+/// The QR-login panel in the Kết nối group: mirrors the
+/// login session running on the node (phases from zrust
+/// `login_progress`). The QR bitmap is decoded once per new
+/// code; the panel re-renders in place as phases advance.
+#[derive(Default)]
+struct LoginPanel {
+    phase: String,
+    qr_b64: Option<String>,
+    qr_bitmap: Option<Bitmap>,
+    expires_at_ms: Option<i64>,
+    attempt: u32,
+    error: Option<String>,
+    busy: bool,
+}
+
+/// Decode a base64 PNG (the node's inline QR) into a bitmap.
+fn decode_qr_bitmap(b64: &str) -> Option<Bitmap> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .ok()?;
+    Bitmap::from_png(&bytes).ok()
+}
+
 pub struct NotifyApp {
     bus: Arc<Bus>,
     popup_mgr: Arc<Manager>,
@@ -359,6 +451,7 @@ pub struct NotifyApp {
     /// Latest connection-health state reported by the node for its
     /// Zalo account (separate from the app<->node session status).
     health: Option<HealthUpdate>,
+    login_panel: Option<LoginPanel>,
     update_status: String,
     pending_update: Option<update::Release>,
     editors: HashMap<u64, String>,
@@ -398,6 +491,7 @@ impl NotifyApp {
         }
         *self.conn.lock().unwrap() = None;
         self.health = None;
+        self.login_panel = None;
         self.popup_mgr.clear();
         if announce {
             self.status = "Đã ngắt kết nối. Bấm Kết nối để kết nối lại.".to_string();
@@ -467,7 +561,16 @@ impl NotifyApp {
             let on_health = move |h: HealthUpdate| {
                 bus4.push(AppMsg::Health(epoch, h));
             };
-            let result = session.run(&mut on_msg, Some(&on_status), Some(&on_health));
+            let bus5 = bus.clone();
+            let on_login = move |l: LoginUpdate| {
+                bus5.push(AppMsg::Login(epoch, l));
+            };
+            let result = session.run(
+                &mut on_msg,
+                Some(&on_status),
+                Some(&on_health),
+                Some(&on_login),
+            );
             bus.push(AppMsg::RunEnded(epoch, result.err()));
         });
     }
@@ -645,6 +748,61 @@ impl NotifyApp {
         }
     }
 
+    /// A QR-login progress step from the node's login session:
+    /// fold it into the login panel (opened from the Kết nối
+    /// group). Steps also land when the panel is closed (a
+    /// login started elsewhere) — the panel then simply
+    /// reflects the node's current login state when opened.
+    fn on_login(&mut self, epoch: u64, l: LoginUpdate) {
+        if epoch != self.epoch {
+            return;
+        }
+        self.apply_login_update(l);
+    }
+
+    fn apply_login_update(&mut self, l: LoginUpdate) {
+        let panel = self.login_panel.get_or_insert_with(LoginPanel::default);
+        panel.busy = false;
+        panel.phase = l.phase.clone();
+        panel.attempt = l.attempt;
+        panel.expires_at_ms = l.expires_at_ms.or(panel.expires_at_ms);
+        panel.error = l.error.clone();
+        if let Some(b64) = &l.qr_png_b64 {
+            if panel.qr_b64.as_deref() != Some(b64.as_str()) {
+                panel.qr_bitmap = decode_qr_bitmap(b64);
+                panel.qr_b64 = Some(b64.clone());
+            }
+        }
+        if l.phase == "success" || l.phase == "error" {
+            panel.qr_bitmap = None;
+            panel.qr_b64 = None;
+        }
+    }
+
+    /// The "Quét QR đăng nhập lại" action: open the panel in
+    /// its starting state and kick the node's login session
+    /// off on a worker thread. A session already running on
+    /// the node (409) is read back instead of failing.
+    fn start_qr_login(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.login_panel = Some(LoginPanel {
+            busy: true,
+            ..LoginPanel::default()
+        });
+        let epoch = self.epoch;
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let result = match session.start_login() {
+                Ok(()) => session.login_state(),
+                Err(e) if e.code == "LOGIN_IN_PROGRESS" => session.login_state(),
+                Err(e) => Err(e),
+            };
+            bus.push(AppMsg::LoginCall(epoch, result));
+        });
+    }
+
     /// The account-health line for the Kết nối group; empty when
     /// the node has not reported any health state this session.
     fn health_line(&self) -> String {
@@ -687,6 +845,7 @@ impl NotifyApp {
         }
         *self.conn.lock().unwrap() = None;
         self.health = None;
+        self.login_panel = None;
         self.popup_mgr.clear();
         if let Some(error) = err {
             self.status = format!("Kết nối dừng: {}", error);
@@ -758,6 +917,23 @@ impl App for NotifyApp {
                 }
                 AppMsg::Health(epoch, h) => {
                     self.on_health(epoch, h);
+                }
+                AppMsg::Login(epoch, l) => {
+                    self.on_login(epoch, l);
+                }
+                AppMsg::LoginCall(epoch, result) => {
+                    if epoch == self.epoch {
+                        match result {
+                            Ok(state) => self.apply_login_update(state),
+                            Err(e) => {
+                                if let Some(p) = &mut self.login_panel {
+                                    p.busy = false;
+                                    p.phase = "error".into();
+                                    p.error = Some(e.message().to_string());
+                                }
+                            }
+                        }
+                    }
                 }
                 AppMsg::RunEnded(epoch, err) => {
                     if self.session_ended(epoch, err) {
@@ -880,6 +1056,19 @@ impl NotifyApp {
         let mut next_monitor = false;
         let mut check_update = false;
         let mut install_update = false;
+        let mut qr_login = false;
+        let mut close_login = false;
+        let login_view = self.login_panel.as_ref().map(|p| {
+            (
+                p.phase.clone(),
+                p.qr_bitmap.clone(),
+                p.expires_at_ms,
+                p.attempt,
+                p.error.clone(),
+                p.busy,
+            )
+        });
+        let has_session = self.session.is_some();
         let monitors = winutil::monitors();
         let monitor_label = winutil::selected_monitor(&monitors, &self.monitor)
             .map(|monitor| format!("Màn hình thông báo: {}", monitor.device))
@@ -942,6 +1131,33 @@ impl NotifyApp {
                     ui.text(status);
                     if !health_line.is_empty() {
                         ui.text(health_line);
+                    }
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui
+                            .button("Quét QR đăng nhập lại")
+                            .disabled(!has_session)
+                            .clicked()
+                        {
+                            qr_login = true;
+                        }
+                        if login_view.is_some()
+                            && ui.button("Đóng panel QR").clicked()
+                        {
+                            close_login = true;
+                        }
+                    });
+                    if let Some((phase, qr_bitmap, expires_at_ms, attempt, error, busy)) =
+                        &login_view
+                    {
+                        login_panel_ui(
+                            ui,
+                            phase,
+                            qr_bitmap,
+                            *expires_at_ms,
+                            *attempt,
+                            error,
+                            *busy,
+                        );
                     }
                 });
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
@@ -1008,6 +1224,12 @@ impl NotifyApp {
         }
         if disconnect {
             self.disconnect(true);
+        }
+        if qr_login {
+            self.start_qr_login();
+        }
+        if close_login {
+            self.login_panel = None;
         }
         if demo {
             self.show_demo();
@@ -2320,6 +2542,7 @@ pub fn run() {
         settings_status: String::new(),
         status,
         health: None,
+        login_panel: None,
         update_status,
         pending_update: None,
         editors: HashMap::new(),

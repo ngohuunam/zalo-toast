@@ -156,6 +156,27 @@ pub struct HealthUpdate {
     pub downtime_ms: Option<i64>,
 }
 
+/// A QR-login progress step published by the node itself
+/// (zrust `login_progress`, QR-LOGIN-SPEED §2A): the login
+/// session running inside serve reports `qr` (with the QR
+/// image inline), `scanned`, `confirmed`, `expired`,
+/// `success` and `error`. The app shows these in its login
+/// panel; this is NOT a chat message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoginUpdate {
+    pub account: String,
+    /// "qr", "scanned", "confirmed", "expired", "success" or "error".
+    pub phase: String,
+    /// Base64 PNG of the current QR (phase `qr` only).
+    pub qr_png_b64: Option<String>,
+    /// Epoch milliseconds when the current QR expires.
+    pub expires_at_ms: Option<i64>,
+    /// QR generation attempt within the login session.
+    pub attempt: u32,
+    /// Failure detail (phase `error` only).
+    pub error: Option<String>,
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.
@@ -448,7 +469,7 @@ impl Session {
             opts.token.as_str(),
             opts.account.as_str(),
             opts.thread.as_str(),
-            "types=message,health",
+            "types=message,health,login_progress",
         ]);
         let state_path = state::state_path(state_dir, &namespace);
         let st = state::load_state(&state_path, &opts.token)?;
@@ -610,6 +631,7 @@ impl Session {
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         on_status: Option<&dyn Fn(&str)>,
         on_health: Option<&dyn Fn(HealthUpdate)>,
+        on_login: Option<&dyn Fn(LoginUpdate)>,
     ) -> Result<(), Error> {
         if self.running.swap(true, Ordering::SeqCst) {
             return Err(failure(
@@ -617,7 +639,7 @@ impl Session {
                 "This session is already receiving events.",
             ));
         }
-        let result = self.run_inner(on_message, on_status, on_health);
+        let result = self.run_inner(on_message, on_status, on_health, on_login);
         self.running.store(false, Ordering::SeqCst);
         result
     }
@@ -644,6 +666,7 @@ impl Session {
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         on_status: Option<&dyn Fn(&str)>,
         on_health: Option<&dyn Fn(HealthUpdate)>,
+        on_login: Option<&dyn Fn(LoginUpdate)>,
     ) -> Result<(), Error> {
         if self.is_closed() {
             return Err(failure("CLOSED", "The connection has been closed."));
@@ -663,6 +686,11 @@ impl Session {
         let health = |h: HealthUpdate| {
             if let Some(f) = on_health {
                 f(h);
+            }
+        };
+        let login = |l: LoginUpdate| {
+            if let Some(f) = on_login {
+                f(l);
             }
         };
         let verdict = match self.preflight_with(&client) {
@@ -686,7 +714,7 @@ impl Session {
             let mut connected_since: Option<Instant> = None;
             let outcome = {
                 let mut on_connected = || connected_since = Some(self.now());
-                self.receive(&client, on_message, &status, &health, &mut on_connected)
+                self.receive(&client, on_message, &status, &health, &login, &mut on_connected)
             };
             if self.stopped() {
                 return Ok(());
@@ -731,12 +759,13 @@ impl Session {
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         status: &dyn Fn(&str),
         on_health: &dyn Fn(HealthUpdate),
+        on_login: &dyn Fn(LoginUpdate),
         on_connected: &mut dyn FnMut(),
     ) -> ReceiveOutcome {
         // Negotiation is connection-local and never part of durable replay state.
         self.interaction_granted.store(false, Ordering::SeqCst);
         let mut query: Vec<(&str, &str)> =
-            vec![("types", "message,health"), ("provide", "interaction")];
+            vec![("types", "message,health,login_progress"), ("provide", "interaction")];
         if !self.opts.account.is_empty() {
             query.push(("account", self.opts.account.as_str()));
         }
@@ -786,7 +815,7 @@ impl Session {
         on_connected();
         status(STATUS_CONNECTED);
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
-            self.handle_frame(id, data, on_message, status, on_health)
+            self.handle_frame(id, data, on_message, status, on_health, on_login)
         };
         match sse::read_sse(&mut exchange.body, &mut dispatch) {
             RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
@@ -885,6 +914,59 @@ impl Session {
         let payload = serde_json::to_vec(&body).unwrap();
         self.request_json(&self.client, "POST", &relative, None, &payload)
             .map(|_| ())
+    }
+
+    /// Start a QR login session for the configured account on
+    /// the node (zrust QR-LOGIN-SPEED §2A). Progress arrives
+    /// asynchronously as `LoginUpdate`s on the running event
+    /// stream; this call only kicks the session off. A 409
+    /// (`LOGIN_IN_PROGRESS`) means a session is already
+    /// running — read it back with `login_state` instead.
+    pub fn start_login(&self) -> Result<(), Error> {
+        if self.opts.account.is_empty() {
+            return Err(failure(
+                "LOGIN",
+                "No account is configured for this connection.",
+            ));
+        }
+        let relative = format!(
+            "v1/accounts/{}/login-qr",
+            path_escape_segment(&self.opts.account)
+        );
+        self.request_json(&self.client, "POST", &relative, None, b"{}")
+            .map(|_| ())
+    }
+
+    /// Read the node's current QR-login state for the
+    /// configured account (the same shape the `login_progress`
+    /// events carry). 404 when no login session exists yet.
+    pub fn login_state(&self) -> Result<LoginUpdate, Error> {
+        if self.opts.account.is_empty() {
+            return Err(failure(
+                "LOGIN",
+                "No account is configured for this connection.",
+            ));
+        }
+        let relative = format!(
+            "v1/accounts/{}/login-qr",
+            path_escape_segment(&self.opts.account)
+        );
+        let v = self.request_json(&self.client, "GET", &relative, None, &[])?;
+        Ok(LoginUpdate {
+            account: self.opts.account.clone(),
+            phase: v
+                .get("phase")
+                .and_then(|p| p.as_str())
+                .unwrap_or("")
+                .to_string(),
+            qr_png_b64: v
+                .get("qr_png_b64")
+                .and_then(|p| p.as_str())
+                .map(str::to_string),
+            expires_at_ms: v.get("expires_at_ms").and_then(|p| p.as_i64()),
+            attempt: v.get("attempt").and_then(|p| p.as_u64()).unwrap_or(0) as u32,
+            error: v.get("error").and_then(|p| p.as_str()).map(str::to_string),
+        })
     }
 
     fn send_reply_inner(

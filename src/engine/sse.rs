@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::http::{BodySource, FlowErr};
-use super::{failure, Error, HealthUpdate, Interaction, Message, Session, MAX_FRAME};
+use super::{failure, Error, HealthUpdate, Interaction, LoginUpdate, Message, Session, MAX_FRAME};
 
 /// How a receive pass ended, in the Go build's terms: EOF and network
 /// failures are reconnectable, a fatal `Error` is not.
@@ -241,6 +241,7 @@ impl Session {
         on_message: &mut dyn FnMut(Message) -> Result<(), Error>,
         status: &dyn Fn(&str),
         on_health: &dyn Fn(HealthUpdate),
+        on_login: &dyn Fn(LoginUpdate),
     ) -> Result<(), Error> {
         if !valid_cursor(cursor) || cursor.contains(self.opts.token.as_str()) {
             return Err(failure(
@@ -327,6 +328,37 @@ impl Session {
                 attempt: payload.get("attempt").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                 last_error: string_field(&payload, "last_error"),
                 downtime_ms: payload.get("downtime_ms").and_then(|v| v.as_i64()),
+            });
+            return self.acknowledge(cursor, "");
+        }
+        if kind == "login_progress" {
+            // QR-login progress from the login session running
+            // inside serve (zrust QR-LOGIN-SPEED §2A): the QR
+            // image travels inline in the `qr` phase. Parse
+            // leniently like health: malformed payloads are
+            // skipped but acknowledged.
+            let payload = env.get("payload").cloned().unwrap_or(Value::Null);
+            let phase = string_field(&payload, "phase");
+            if !matches!(
+                phase.as_str(),
+                "qr" | "scanned" | "confirmed" | "expired" | "success" | "error"
+            ) {
+                status("Skipped a malformed login event.");
+                return self.acknowledge(cursor, "");
+            }
+            on_login(LoginUpdate {
+                account: account.clone(),
+                phase,
+                qr_png_b64: payload
+                    .get("qr_png_b64")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                expires_at_ms: payload.get("expires_at_ms").and_then(|v| v.as_i64()),
+                attempt: payload.get("attempt").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                error: payload
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
             });
             return self.acknowledge(cursor, "");
         }

@@ -659,6 +659,7 @@ fn popup() -> Popup {
         settings_status: String::new(),
         status: String::new(),
         health: None,
+        login_panel: None,
         update_status: "Chưa kiểm tra cập nhật".to_string(),
         pending_update: None,
         editors: HashMap::new(),
@@ -4509,6 +4510,42 @@ fn session_end_and_reconnect_drive_link_alerts() {
     // A clean end (the user disconnecting) raises nothing.
     app.0.session_ended(0, None);
     assert!(app.0.popup_mgr.alert(wall_now_ms()).is_none());
+}
+
+#[test]
+fn login_updates_drive_the_panel() {
+    let mut app = popup();
+    let upd = |phase: &str| zrust_notify_cpui::engine::LoginUpdate {
+        account: "huunam".into(),
+        phase: phase.into(),
+        qr_png_b64: None,
+        expires_at_ms: None,
+        attempt: 0,
+        error: None,
+    };
+    // A QR arrives: the panel opens in the qr phase and keeps
+    // the code + expiry for the countdown.
+    let mut qr = upd("qr");
+    qr.qr_png_b64 = Some("iVBORw0KGgo=".into());
+    qr.expires_at_ms = Some(1796815262000i64);
+    qr.attempt = 2;
+    app.0.on_login(0, qr);
+    let p = app.0.login_panel.as_ref().expect("panel opens");
+    assert_eq!(p.phase, "qr");
+    assert_eq!(p.qr_b64.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(p.expires_at_ms, Some(1796815262000i64));
+    assert_eq!(p.attempt, 2);
+    // Scanned keeps the panel; success clears the code.
+    app.0.on_login(0, upd("scanned"));
+    assert_eq!(app.0.login_panel.as_ref().unwrap().phase, "scanned");
+    app.0.on_login(0, upd("success"));
+    let p = app.0.login_panel.as_ref().unwrap();
+    assert_eq!(p.phase, "success");
+    assert!(p.qr_b64.is_none());
+    // A stale epoch is ignored entirely.
+    app.0.login_panel = None;
+    app.0.on_login(99, upd("qr"));
+    assert!(app.0.login_panel.is_none());
 }
 
 #[test]

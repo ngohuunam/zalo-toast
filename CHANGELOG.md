@@ -4,6 +4,11 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — quét lại QR đăng nhập ngay từ client (lệnh của chủ sở hữu 2026-12-10)
+
+- Cửa sổ chính (nhóm Kết nối) có nút **"Quét QR đăng nhập lại"**: bấm là node khởi phiên đăng nhập QR trong serve (route mới `POST /v1/accounts/{id}/login-qr`, năng lực `account.login` phía node), tiến trình về qua bus bằng event `login_progress` và panel QR hiện ngay trong cửa sổ chính — ảnh QR đi trong phong bì sự kiện, đếm ngược 100s, hết hạn thì mã mới thay tại chỗ, các pha quét/xác nhận/thành công/thất bại đều có dòng trạng thái riêng. Không gửi ảnh qua chat, không đường file (đúng hướng QR-LOGIN-SPEED §2A đã chốt phía node từ 2026-12-01).
+- Engine đăng ký thêm type `login_progress` (namespace state đổi theo — app tự bắt đầu vùng nhớ phát lại mới), thêm `Session::start_login`/`login_state` và callback `on_login`; đăng nhập xong thì listener của node tự nhận phiên mới, health `up` về theo đường sẵn có.
+
 ### Fixed — hover alert hết chớp giật + sửa chữ "không kết nối từ" (chủ sở hữu báo 2026-12-10)
 
 - **Chớp giật khi hover:** lần nở chi tiết làm cửa sổ đổi chiều cao, tín hiệu hover thô nhấp nháy theo, alert phóng to/thu nhỏ liên tục. Thêm trễ thời gian hai chiều: hover liên tục 120ms mới nở, rời liên tục 400ms mới thu (kèm `request_repaint_after` canh đúng mốc) — nhấp nháy bị hấp thụ hết.
