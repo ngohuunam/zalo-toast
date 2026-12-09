@@ -4,6 +4,13 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed — health chuyển từ "thẻ hệ thống" sang alert lỗi riêng (lệnh của chủ sở hữu 2026-12-09)
+
+- Chủ sở hữu chốt: mất kết nối Zalo là một **lỗi**, phải có UI toast alert/error riêng — không bọc thành thẻ tin nhắn giả trong chồng thẻ tin như 0.1.7.
+- `src/cards.rs`: bỏ hẳn cơ chế thẻ hệ thống (`Card.system`, `show_system`/`clear_system`); thêm ô **alert độc lập** trong Manager (`Alert {account, kind, since, attempt, last_error, downtime_ms, snoozed_until_ms, expires_ms}`, `AlertKind::{Down, NeedsLogin, Recovered}`) — không phải card, không tính vào quota MAX_CARDS, không bị luồng tin đẩy văng, lệnh Tắt hết không đụng tới. `set_alert` làm mới tại chỗ cho cùng một đợt mất kết nối và giữ nguyên snooze đang chạy; `snooze_alert` ẩn 15 phút; `alert(now)` tự thu hồi thông báo hồi phục đã hết hạn.
+- `src/app.rs`: khối alert vẽ ghim trên cùng chồng toast bằng surface thẻ nhưng viền/màu theo mức độ (warning cho Down, danger cho NeedsLogin, success cho Recovered), có đồng hồ thời gian mất chạy trực tiếp, số lần node thử lại, lỗi cuối; nút của alert là nút xử lý lỗi — "Mở ứng dụng" và "Để sau" (✕ trên alert lỗi = Để sau; ✕ trên thông báo hồi phục = tắt). `up` sau một đợt down thay alert lỗi bằng thông báo hồi phục xanh "ĐÃ KẾT NỐI LẠI" kèm tổng thời gian mất, tự tắt sau 8 giây. Dòng trạng thái trong nhóm Kết nối giữ nguyên. Cửa sổ popup mở cả khi chỉ có alert mà không có thẻ tin nào.
+- Kiểm chứng: lib test 100/100 (3 test alert mới thay test thẻ hệ thống), `cargo check --target x86_64-pc-windows-gnu --all-targets` sạch; hình thức thật trên Windows do chủ sở hữu nghiệm thu.
+
 ## [0.1.7] — 2026-12-09
 
 ### Added — app tiêu thụ tín hiệu sức khỏe kết nối của node (CONNECTION-HEALTH)

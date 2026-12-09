@@ -4445,7 +4445,7 @@ fn startup_failure_reveals_form_and_stale_or_manual_failures_do_not() {
 }
 
 #[test]
-fn health_down_raises_system_card_and_up_clears_it() {
+fn health_down_raises_alert_and_up_shows_recovery() {
     let mut app = popup();
     let down = HealthUpdate {
         account: "huunam".to_string(),
@@ -4457,14 +4457,20 @@ fn health_down_raises_system_card_and_up_clears_it() {
     };
     // A stale epoch must not touch the UI.
     app.0.on_health(99, down.clone());
-    assert!(app.0.popup_mgr.snapshot().is_empty());
+    assert!(app.0.popup_mgr.alert(wall_now_ms()).is_none());
     assert!(app.0.health_line().is_empty());
 
     app.0.on_health(0, down);
-    let cards = app.0.popup_mgr.snapshot();
-    assert_eq!(cards.len(), 1);
-    assert!(cards[0].system);
-    assert!(cards[0].message.text.contains("Mất kết nối Zalo"));
+    // The alert is NOT a card: the card stack stays empty.
+    assert!(app.0.popup_mgr.snapshot().is_empty());
+    let a = app
+        .0
+        .popup_mgr
+        .alert(wall_now_ms())
+        .expect("down raises the standalone alert");
+    assert_eq!(a.kind, AlertKind::Down);
+    assert_eq!(a.attempt, 3);
+    assert_eq!(a.last_error, "WS_READ: peer closed");
     assert!(app.0.health_line().contains("MẤT KẾT NỐI"));
 
     let up = HealthUpdate {
@@ -4476,12 +4482,18 @@ fn health_down_raises_system_card_and_up_clears_it() {
         downtime_ms: Some(4820000),
     };
     app.0.on_health(0, up);
-    assert!(app.0.popup_mgr.snapshot().is_empty());
+    let a = app
+        .0
+        .popup_mgr
+        .alert(wall_now_ms())
+        .expect("up swaps the alert for the recovery notice");
+    assert_eq!(a.kind, AlertKind::Recovered);
+    assert_eq!(a.downtime_ms, Some(4820000));
     assert!(app.0.health_line().contains("đã kết nối"));
 
-    // needs_login: same persistent card, but the text must say
-    // the session is over (not "reconnecting"), and the status
-    // line must ask for a re-login.
+    // needs_login: same alert slot, but the kind must say the
+    // session is over (not "reconnecting"), and the status line
+    // must ask for a re-login.
     let nl = HealthUpdate {
         account: "huunam".to_string(),
         state: "needs_login".to_string(),
@@ -4491,9 +4503,11 @@ fn health_down_raises_system_card_and_up_clears_it() {
         downtime_ms: None,
     };
     app.0.on_health(0, nl);
-    let cards = app.0.popup_mgr.snapshot();
-    assert_eq!(cards.len(), 1);
-    assert!(cards[0].system);
-    assert!(cards[0].message.text.contains("đăng nhập lại"));
+    let a = app
+        .0
+        .popup_mgr
+        .alert(wall_now_ms())
+        .expect("needs_login raises the standalone alert");
+    assert_eq!(a.kind, AlertKind::NeedsLogin);
     assert!(app.0.health_line().contains("HẾT HẠN"));
 }

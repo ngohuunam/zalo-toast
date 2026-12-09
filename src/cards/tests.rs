@@ -1324,50 +1324,83 @@ fn on_change_fires_on_mutations() {
     );
 }
 
+fn down_alert(attempt: u32) -> Alert {
+    Alert {
+        account: "huunam".to_string(),
+        kind: AlertKind::Down,
+        since: 1_000_000,
+        attempt,
+        last_error: "WS_READ: peer closed".to_string(),
+        downtime_ms: None,
+        snoozed_until_ms: 0,
+        expires_ms: 0,
+    }
+}
+
 #[test]
-fn system_card_is_single_refreshed_by_reshow_kept_by_bulk_dismiss_and_cleared() {
+fn alert_is_not_a_card_and_never_consumes_card_quota() {
     let m = Manager::new(None);
-    let first = m.show_system(Message::display_only(
-        "huunam",
-        "system:health",
-        "Zalo · huunam",
-        "Hệ thống",
-        "Mất kết nối Zalo (lần 1)",
-        "",
-        false,
-        100,
-    ));
-    assert_ne!(first, 0);
-    let cards = m.snapshot();
-    assert_eq!(cards.len(), 1);
-    assert!(cards[0].system);
-
-    // Re-showing refreshes the same card instead of stacking a copy.
-    let again = m.show_system(Message::display_only(
-        "huunam",
-        "system:health",
-        "Zalo · huunam",
-        "Hệ thống",
-        "Mất kết nối Zalo (lần 2)",
-        "",
-        false,
-        200,
-    ));
-    assert_eq!(again, first);
-    let cards = m.snapshot();
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0].message.text, "Mất kết nối Zalo (lần 2)");
-
-    // A normal message card does not group into or replace it.
-    m.add(row_message("plain"));
-    assert_eq!(m.snapshot().len(), 2);
-
-    // Bulk dismiss (the owner's "tắt hết" rule) keeps the system card.
-    m.dismiss_all_except_sending();
-    let cards = m.snapshot();
-    assert_eq!(cards.len(), 1);
-    assert!(cards[0].system);
-
-    m.clear_system();
+    m.set_alert(down_alert(3));
+    // No card is created and the card cap is untouched: a full
+    // stack of messages still fits alongside the alert.
     assert!(m.snapshot().is_empty());
+    for i in 0..MAX_CARDS {
+        m.add(test_message(&i.to_string()));
+    }
+    assert_eq!(m.snapshot().len(), MAX_CARDS);
+    let a = m.alert(1_000_500).expect("alert must be visible");
+    assert_eq!(a.kind, AlertKind::Down);
+    assert_eq!(a.attempt, 3);
+
+    // Bulk dismiss clears cards but never the alert.
+    m.dismiss_all_except_sending();
+    assert!(m.snapshot().is_empty());
+    assert!(m.alert(1_000_600).is_some());
+
+    // Message flow cannot evict it either: it is not in the stack.
+    for i in 0..MAX_CARDS + 2 {
+        m.add(test_message(&format!("x{i}")));
+    }
+    assert!(m.alert(1_000_700).is_some());
+
+    m.clear_alert();
+    assert!(m.alert(1_000_800).is_none());
+}
+
+#[test]
+fn alert_refresh_updates_in_place_and_keeps_an_active_snooze() {
+    let m = Manager::new(None);
+    m.set_alert(down_alert(3));
+    m.snooze_alert(2_000_000);
+    assert!(m.alert(2_000_100).is_none(), "snoozed alert is hidden");
+    // A refresh of the SAME outage (same account/kind/since)
+    // updates the attempt but must not un-hide the alert.
+    m.set_alert(down_alert(4));
+    assert!(m.alert(2_000_200).is_none());
+    // Once the snooze lapses the alert returns, refreshed.
+    let a = m
+        .alert(2_000_000 + ALERT_SNOOZE_MS + 1)
+        .expect("alert returns after the snooze");
+    assert_eq!(a.attempt, 4);
+    // A NEW outage (different since) is a fresh alert: no snooze.
+    let mut newer = down_alert(1);
+    newer.since = 9_000_000;
+    m.set_alert(newer);
+    assert!(m.alert(9_000_100).is_some());
+}
+
+#[test]
+fn recovered_alert_expires_and_clear_drops_the_alert() {
+    let m = Manager::new(None);
+    let mut rec = down_alert(0);
+    rec.kind = AlertKind::Recovered;
+    rec.downtime_ms = Some(4_820_000);
+    rec.expires_ms = 5_000_000;
+    m.set_alert(rec);
+    assert_eq!(m.alert(4_999_999).unwrap().kind, AlertKind::Recovered);
+    assert!(m.alert(5_000_000).is_none(), "recovery notice expires");
+    // Snoozing a recovery notice is a no-op (it expires instead).
+    m.set_alert(down_alert(2));
+    m.clear();
+    assert!(m.alert(1_000_100).is_none(), "clear() drops the alert");
 }

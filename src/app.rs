@@ -13,7 +13,8 @@ use toast::ToastStack;
 use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, Waker, Window};
 
 use zrust_notify_cpui::cards::{
-    reaction_glyph, Card, Manager, Status as CardStatus, REACTION_PICKER_ICONS,
+    reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
+    REACTION_PICKER_ICONS,
 };
 use zrust_notify_cpui::engine::{
     failure, Error, HealthUpdate, Message, Options as EngineOptions, Session,
@@ -135,49 +136,34 @@ fn popup_options(bounds: Option<(i32, i32, i32, i32)>, scale: f32) -> Options {
     }
 }
 
-/// The synthetic message carried by the connection-health system
-/// card. Display-only: it is not a chat message and can never be
-/// replied to or reacted to.
-fn health_system_message(h: &HealthUpdate) -> Message {
-    if h.state == "needs_login" {
-        let text = format!(
-            "Phiên Zalo đã hết hạn — cần đăng nhập lại trên node. Tin nhắn sẽ không tới cho tới khi đăng nhập lại. (tài khoản {})",
-            h.account
-        );
-        return Message::display_only(
-            &h.account,
-            "system:health",
-            &format!("Zalo · {}", h.account),
-            "Hệ thống",
-            &text,
-            "",
-            false,
-            h.since,
-        );
+/// Wall-clock now in epoch milliseconds — the clock health
+/// timestamps (`since`, downtime) are stated in.
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A compact Vietnamese duration for the alert: "chưa tới
+/// 1 phút", "42 phút", "1 giờ 5 phút", "2 ngày 3 giờ".
+fn duration_text(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        return "chưa tới 1 phút".to_string();
     }
-    let err = display_text(&h.last_error, 120);
-    let text = if err.is_empty() {
-        format!(
-            "Mất kết nối Zalo từ {}. Node đang tự kết nối lại — tin nhắn mới sẽ không tới cho tới khi kết nối hồi phục.",
-            winutil::local_hhmm(h.since)
-        )
-    } else {
-        format!(
-            "Mất kết nối Zalo từ {}. Node đang tự kết nối lại — tin nhắn mới sẽ không tới cho tới khi kết nối hồi phục. Lỗi cuối: {}",
-            winutil::local_hhmm(h.since),
-            err
-        )
-    };
-    Message::display_only(
-        &h.account,
-        "system:health",
-        &format!("Zalo · {}", h.account),
-        "Hệ thống",
-        &text,
-        "",
-        false,
-        h.since,
-    )
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} phút");
+    }
+    let (hours, rem) = (mins / 60, mins % 60);
+    if hours < 24 {
+        if rem == 0 {
+            return format!("{hours} giờ");
+        }
+        return format!("{hours} giờ {rem} phút");
+    }
+    format!("{} ngày {} giờ", hours / 24, hours % 24)
 }
 
 fn display_text(s: &str, max_chars: usize) -> String {
@@ -574,20 +560,50 @@ impl NotifyApp {
     }
 
     /// A connection-health transition published by the node itself:
-    /// `down` raises the persistent system card, `up` clears it.
-    /// The app<->node session status is a separate signal and is
-    /// not touched here.
+    /// `down`/`needs_login` raise the standalone alert (an error
+    /// surface, not a message card), `up` swaps it for the brief
+    /// recovery notice. The app<->node session status is a
+    /// separate signal and is not touched here.
     fn on_health(&mut self, epoch: u64, h: HealthUpdate) {
         if epoch != self.epoch {
             return;
         }
+        let was_down = self
+            .health
+            .as_ref()
+            .is_some_and(|p| p.state == "down" || p.state == "needs_login");
         if h.state == "down" || h.state == "needs_login" {
-            let msg = health_system_message(&h);
+            self.popup_mgr.set_alert(Alert {
+                account: h.account.clone(),
+                kind: if h.state == "needs_login" {
+                    AlertKind::NeedsLogin
+                } else {
+                    AlertKind::Down
+                },
+                since: h.since,
+                attempt: h.attempt,
+                last_error: h.last_error.clone(),
+                downtime_ms: None,
+                snoozed_until_ms: 0,
+                expires_ms: 0,
+            });
             self.health = Some(h);
-            self.popup_mgr.show_system(msg);
         } else if h.state == "up" {
+            if was_down || h.downtime_ms.is_some() {
+                self.popup_mgr.set_alert(Alert {
+                    account: h.account.clone(),
+                    kind: AlertKind::Recovered,
+                    since: h.since,
+                    attempt: 0,
+                    last_error: String::new(),
+                    downtime_ms: h.downtime_ms,
+                    snoozed_until_ms: 0,
+                    expires_ms: wall_now_ms() + ALERT_RECOVERY_MS,
+                });
+            } else {
+                self.popup_mgr.clear_alert();
+            }
             self.health = Some(h);
-            self.popup_mgr.clear_system();
         }
     }
 
@@ -731,7 +747,8 @@ impl App for NotifyApp {
             Instant::now(),
             winutil::animations_enabled(),
         );
-        let has_cards = !self.toasts.items.is_empty();
+        let has_cards = !self.toasts.items.is_empty()
+            || self.popup_mgr.alert(wall_now_ms()).is_some();
         if has_cards && !self.popup_open {
             app.open_window(
                 popup_window(),
@@ -949,13 +966,15 @@ impl NotifyApp {
     fn popup_ui_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
         let cards = self.popup_mgr.snapshot();
         let overflow = self.popup_mgr.overflow();
+        let now_ms = wall_now_ms();
+        let alert = self.popup_mgr.alert(now_ms);
         self.toasts.sync(&cards, now, motion);
         let toasts = self.toasts.items.clone();
         let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
         self.reaction_pickers.retain(|id, _| ids.contains(id));
         self.message_rows.retain(|(id, _), _| ids.contains(id));
-        if toasts.is_empty() {
+        if toasts.is_empty() && alert.is_none() {
             self.popup_open = false;
             self.popup_ready = false;
             ui.close_window();
@@ -982,6 +1001,8 @@ impl NotifyApp {
         ui.set_click_through(!ready);
         let mut open_main = false;
         let mut dismiss_all = false;
+        let mut alert_snooze = false;
+        let mut alert_dismiss = false;
         let mut bulk_hovered = false;
         let highlighted = self.toasts.highlighted();
         let presentation_now = self.toasts.time(now);
@@ -1076,6 +1097,16 @@ impl NotifyApp {
                 // newlines, editor and error controls instead of guessing lines.
                 ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
+                        if let Some(alert) = &alert {
+                            self.alert_ui(
+                                ui,
+                                alert,
+                                now_ms,
+                                &mut open_main,
+                                &mut alert_snooze,
+                                &mut alert_dismiss,
+                            );
+                        }
                         for toast in &toasts {
                             let progress = if highlighted {
                                 1.0
@@ -1155,6 +1186,24 @@ impl NotifyApp {
         if let Some(at) = self.toasts.restore_at() {
             ui.request_repaint_after(at.saturating_duration_since(now));
         }
+        // The alert's own clocks: a snooze lapsing or a recovery
+        // notice expiring must repaint on time, and a visible
+        // error alert refreshes its elapsed readout periodically.
+        if let Some(wake) = self.popup_mgr.alert_wake_ms(now_ms) {
+            ui.request_repaint_after(Duration::from_millis(
+                (wake - now_ms).clamp(50, 60_000) as u64,
+            ));
+        } else if alert.is_some() {
+            ui.request_repaint_after(Duration::from_secs(20));
+        }
+        if alert_snooze {
+            self.popup_mgr.snooze_alert(wall_now_ms());
+            ui.request_repaint();
+        }
+        if alert_dismiss {
+            self.popup_mgr.clear_alert();
+            ui.request_repaint();
+        }
         if dismiss_all {
             // Dismiss the rest of the stack, but leave every reply in flight untouched.
             self.popup_mgr.dismiss_all_except_sending();
@@ -1170,6 +1219,114 @@ impl NotifyApp {
             // Response rectangles come from the preceding laid-out frame.
             ui.request_repaint();
         }
+    }
+
+    /// The standalone alert block pinned above the card stack: a
+    /// node connection-health error, or its recovery notice. It is
+    /// NOT a card — no hover rows, no composer, no reactions. Its
+    /// only actions are opening the main window, snoozing ("Để
+    /// sau", also the close button on errors), and dismissing the
+    /// recovery notice.
+    fn alert_ui(
+        &self,
+        ui: &mut Ui<'_>,
+        alert: &Alert,
+        now_ms: i64,
+        open_main: &mut bool,
+        snooze: &mut bool,
+        dismiss: &mut bool,
+    ) {
+        let theme = ui.theme();
+        let (glyph, title, color) = match alert.kind {
+            AlertKind::NeedsLogin => ("⚠", "PHIÊN ZALO ĐÃ HẾT HẠN", theme.danger),
+            AlertKind::Down => ("⚠", "MẤT KẾT NỐI ZALO", theme.warning),
+            AlertKind::Recovered => ("✓", "ĐÃ KẾT NỐI LẠI", theme.success),
+        };
+        ui.key("health-alert", |ui| {
+            let (_, _response) = ui
+                .card()
+                .w_fill()
+                .p(0.0)
+                .gap(0.0)
+                .bg(theme.surface)
+                .border(1, color)
+                .shadow(12, 2, theme.shadow)
+                .children_with_response(|ui| {
+                    ui.column().w_fill().p(10.0).gap(6.0).children(|ui| {
+                        ui.row().w_fill().gap(6.0).children(|ui| {
+                            ui.text(glyph).text_color(color).font_bold();
+                            ui.text(title).text_color(color).font_bold().truncate();
+                            ui.spacer();
+                            if ui.button("✕").ghost().clicked() {
+                                if alert.kind == AlertKind::Recovered {
+                                    *dismiss = true;
+                                } else {
+                                    *snooze = true;
+                                }
+                            }
+                        });
+                        match alert.kind {
+                            AlertKind::NeedsLogin => {
+                                ui.text(format!(
+                                    "Tài khoản {} — cần đăng nhập lại trên node. Tin nhắn sẽ không tới cho tới khi đăng nhập lại.",
+                                    alert.account
+                                ));
+                                if !alert.last_error.is_empty() {
+                                    ui.text(format!(
+                                        "Lỗi cuối: {}",
+                                        display_text(&alert.last_error, 120)
+                                    ))
+                                    .muted();
+                                }
+                            }
+                            AlertKind::Down => {
+                                ui.text(format!(
+                                    "Tài khoản {} · mất từ {} · đã {}",
+                                    alert.account,
+                                    winutil::local_hhmm(alert.since),
+                                    duration_text(now_ms - alert.since)
+                                ))
+                                .muted();
+                                let mut line = "Node đang tự kết nối lại".to_string();
+                                if alert.attempt > 0 {
+                                    line += &format!(" (lần {})", alert.attempt);
+                                }
+                                line += " — tin nhắn mới sẽ không tới cho tới khi hồi phục.";
+                                ui.text(line);
+                                if !alert.last_error.is_empty() {
+                                    ui.text(format!(
+                                        "Lỗi cuối: {}",
+                                        display_text(&alert.last_error, 120)
+                                    ))
+                                    .muted();
+                                }
+                            }
+                            AlertKind::Recovered => {
+                                let dt = alert
+                                    .downtime_ms
+                                    .map(|d| {
+                                        format!(" Tổng thời gian mất: {}.", duration_text(d))
+                                    })
+                                    .unwrap_or_default();
+                                ui.text(format!(
+                                    "Kết nối Zalo của tài khoản {} đã hồi phục.{}",
+                                    alert.account, dt
+                                ));
+                            }
+                        }
+                        if alert.kind != AlertKind::Recovered {
+                            ui.row().w_fill().gap(6.0).children(|ui| {
+                                if ui.button("Mở ứng dụng").clicked() {
+                                    *open_main = true;
+                                }
+                                if ui.button("Để sau").ghost().clicked() {
+                                    *snooze = true;
+                                }
+                            });
+                        }
+                    });
+                });
+        });
     }
 
     fn card_ui(
@@ -1465,11 +1622,6 @@ impl NotifyApp {
                                                                     let react_size = control_size(control_hover, react_key);
                                                                     let reply_size = control_size(control_hover, reply_key);
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
-                                                                        if card.system {
-                                                                            // System cards have no
-                                                                            // react/reply actions.
-                                                                            return;
-                                                                        }
                                                                         if sending_reaction {
                                                                             loading_icon(ui, spinner_elapsed, motion);
                                                                         } else if row_hovered {
@@ -1489,15 +1641,9 @@ impl NotifyApp {
                                                                         }
                                                                     };
                                                                     if row_open {
-                                                                        let actions_w = if card.system {
-                                                                            0.0
-                                                                        } else {
-                                                                            react_size
-                                                                                + if message.can_reply() { 2.0 + reply_size } else { 0.0 }
-                                                                        };
-                                                                        let actions_h = if card.system {
-                                                                            0.0
-                                                                        } else if message.can_reply() {
+                                                                        let actions_w = react_size
+                                                                            + if message.can_reply() { 2.0 + reply_size } else { 0.0 };
+                                                                        let actions_h = if message.can_reply() {
                                                                             react_size.max(reply_size)
                                                                         } else {
                                                                             react_size
@@ -1605,8 +1751,7 @@ impl NotifyApp {
                                 }
                                 // Stable explicit keys keep the composer focused even when
                                 // counts, timestamps or the latest sender change above it.
-                                // System cards never get a composer.
-                                if expanded && !card.system {
+                                if expanded {
                                     ui.key("reply", |ui| {
                                         if can_reply {
                                             // The send control is an icon button at the

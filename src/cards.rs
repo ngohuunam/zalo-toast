@@ -99,10 +99,6 @@ pub struct Card {
     /// A short, user-safe failure line shown on the card.
     pub err: String,
     pub demo: bool,
-    /// A system card (e.g. node connection-health), not a chat
-    /// conversation: no react/reply/composer, never grouped, and
-    /// bulk dismiss keeps it — only its own lifecycle removes it.
-    pub system: bool,
     pub quoted: bool,
     pub react_status: Status,
     pub react_icon: String,
@@ -142,8 +138,51 @@ impl Card {
     }
 }
 
+/// How long a snoozed error alert stays hidden before it
+/// re-appears while the condition persists.
+pub const ALERT_SNOOZE_MS: i64 = 15 * 60 * 1_000;
+/// How long the recovery notice stays up after the connection
+/// comes back.
+pub const ALERT_RECOVERY_MS: i64 = 8_000;
+
+/// The severity class of the standalone alert — deliberately NOT
+/// a card: an error condition is not a chat message, does not
+/// consume card quota, and is never evicted by message flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertKind {
+    /// The node's Zalo connection is down; the node is retrying.
+    Down,
+    /// The node's Zalo session is over; a human must re-login.
+    NeedsLogin,
+    /// The connection came back; a transient good-news notice.
+    Recovered,
+}
+
+/// The popup stack's single alert slot (one per app, keyed to the
+/// account it describes). Raised and cleared by node health
+/// transitions; refreshed in place by later transitions of the
+/// same outage instead of stacking.
+#[derive(Clone, Debug)]
+pub struct Alert {
+    pub account: String,
+    pub kind: AlertKind,
+    /// Wall-clock ms when the outage began (Down/NeedsLogin).
+    pub since: i64,
+    /// The node's current reconnect attempt (Down only).
+    pub attempt: u32,
+    /// The node's last connection error, for display (Down only).
+    pub last_error: String,
+    /// Total outage length once known (Recovered).
+    pub downtime_ms: Option<i64>,
+    /// Hidden until this wall-clock ms (snooze); 0 = not snoozed.
+    pub snoozed_until_ms: i64,
+    /// Auto-clear at this wall-clock ms (Recovered); 0 = none.
+    pub expires_ms: i64,
+}
+
 struct Inner {
     cards: Vec<Card>,
+    alert: Option<Alert>,
     next_id: u64,
     idem_seq: u64,
     overflow: usize,
@@ -173,6 +212,7 @@ impl Manager {
             defer_completion: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
+                alert: None,
                 next_id: 0,
                 idem_seq: 0,
                 overflow: 0,
@@ -282,7 +322,7 @@ impl Manager {
     /// already in flight for it simply completes into a card that no
     /// longer exists).
     pub fn add(&self, msg: Message) -> u64 {
-        self.add_inner(msg, false, false)
+        self.add_inner(msg, false)
     }
 
     /// Append the demo card. A demo card's send never reaches the
@@ -300,43 +340,95 @@ impl Manager {
                 0,
             ),
             true,
-            false,
         )
     }
 
-    /// Show the (single) system card, or refresh its text if it is
-    /// already up. System cards carry node/account state notices —
-    /// currently the connection-health "down" card — and stay until
-    /// `clear_system`, their own close button, or shutdown.
-    pub fn show_system(&self, msg: Message) -> u64 {
-        self.add_inner(msg, true, true)
-    }
-
-    /// Remove the system card if present (health recovered, or the
-    /// session that owned it ended).
-    pub fn clear_system(&self) {
+    /// Raise or refresh the standalone alert. A refresh of the
+    /// SAME outage (same account, kind and start) keeps an active
+    /// snooze — the node's repeated transitions must not un-hide
+    /// an alert the user just put away.
+    pub fn set_alert(&self, mut alert: Alert) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.cards.retain(|c| !c.system);
+            if g.closed {
+                return;
+            }
+            if let Some(old) = &g.alert {
+                if old.account == alert.account
+                    && old.kind == alert.kind
+                    && old.since == alert.since
+                {
+                    alert.snoozed_until_ms = old.snoozed_until_ms;
+                }
+            }
+            g.alert = Some(alert);
         }
         self.changed();
     }
 
-    fn add_inner(&self, msg: Message, demo: bool, system: bool) -> u64 {
+    /// Hide the current error alert for ALERT_SNOOZE_MS. The
+    /// condition is not resolved — the alert returns when the
+    /// snooze lapses, and the main window keeps the status line.
+    /// A recovery notice is never snoozed (it expires instead).
+    pub fn snooze_alert(&self, now_ms: i64) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(a) = &mut g.alert {
+                if a.kind != AlertKind::Recovered {
+                    a.snoozed_until_ms = now_ms + ALERT_SNOOZE_MS;
+                }
+            }
+        }
+        self.changed();
+    }
+
+    /// Drop the alert entirely (condition resolved, or the
+    /// session that owned it ended).
+    pub fn clear_alert(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.alert = None;
+        }
+        self.changed();
+    }
+
+    /// The alert to show at `now_ms`, if any. A lapsed recovery
+    /// notice is reaped here; a snoozed error stays stored but
+    /// hidden.
+    pub fn alert(&self, now_ms: i64) -> Option<Alert> {
+        let mut g = self.inner.lock().unwrap();
+        let a = g.alert.as_ref()?;
+        if a.kind == AlertKind::Recovered && a.expires_ms > 0 && now_ms >= a.expires_ms {
+            g.alert = None;
+            return None;
+        }
+        if a.snoozed_until_ms > now_ms {
+            return None;
+        }
+        g.alert.clone()
+    }
+
+    /// The next wall-clock instant at which `alert`'s answer can
+    /// change on its own (a snooze lapsing or a recovery notice
+    /// expiring) — the renderer arms a repaint for it.
+    pub fn alert_wake_ms(&self, now_ms: i64) -> Option<i64> {
+        let g = self.inner.lock().unwrap();
+        let a = g.alert.as_ref()?;
+        let mut wakes: Vec<i64> = Vec::new();
+        if a.snoozed_until_ms > now_ms {
+            wakes.push(a.snoozed_until_ms);
+        }
+        if a.kind == AlertKind::Recovered && a.expires_ms > now_ms {
+            wakes.push(a.expires_ms);
+        }
+        wakes.into_iter().min()
+    }
+
+    fn add_inner(&self, msg: Message, demo: bool) -> u64 {
         let id = {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
                 return 0;
-            }
-            if system {
-                if let Some(card) = g.cards.iter_mut().find(|c| c.system) {
-                    card.messages = Arc::new(vec![msg.clone()]);
-                    card.message = msg;
-                    let id = card.id;
-                    drop(g);
-                    self.changed();
-                    return id;
-                }
             }
             if !demo {
                 if let Some(card) = g
@@ -374,7 +466,6 @@ impl Manager {
                 status: Status::Idle,
                 err: String::new(),
                 demo,
-                system,
                 quoted: false,
                 react_status: Status::Idle,
                 react_icon: String::new(),
@@ -775,24 +866,26 @@ impl Manager {
         });
     }
 
-    /// Drop every card (used on disconnect and shutdown).
+    /// Drop every card and the alert (used on disconnect and shutdown).
     pub fn clear(&self) {
         {
             let mut g = self.inner.lock().unwrap();
             g.cards.clear();
+            g.alert = None;
             g.overflow = 0;
         }
         self.changed();
     }
 
-    /// Dismiss all cards except replies currently being delivered
-    /// and the system card (it belongs to the node's health state,
-    /// not to the message flow the user is clearing).
+    /// Dismiss all cards except replies currently being delivered.
+    /// The alert is not a card and is never touched by bulk dismiss:
+    /// it belongs to the node's health state, not to the message
+    /// flow the user is clearing.
     /// Their draft, quote target and in-flight state remain owned by the manager.
     pub fn dismiss_all_except_sending(&self) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.cards.retain(|c| c.status == Status::Sending || c.system);
+            g.cards.retain(|c| c.status == Status::Sending);
             g.overflow = 0;
         }
         self.changed();
@@ -804,6 +897,7 @@ impl Manager {
             let mut g = self.inner.lock().unwrap();
             g.closed = true;
             g.cards.clear();
+            g.alert = None;
             g.overflow = 0;
         }
         self.changed();
