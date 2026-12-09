@@ -145,27 +145,6 @@ fn wall_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// A compact Vietnamese duration for the alert: "chưa tới
-/// 1 phút", "42 phút", "1 giờ 5 phút", "2 ngày 3 giờ".
-fn duration_text(ms: i64) -> String {
-    let secs = ms.max(0) / 1000;
-    if secs < 60 {
-        return "chưa tới 1 phút".to_string();
-    }
-    let mins = secs / 60;
-    if mins < 60 {
-        return format!("{mins} phút");
-    }
-    let (hours, rem) = (mins / 60, mins % 60);
-    if hours < 24 {
-        if rem == 0 {
-            return format!("{hours} giờ");
-        }
-        return format!("{hours} giờ {rem} phút");
-    }
-    format!("{} ngày {} giờ", hours / 24, hours % 24)
-}
-
 fn display_text(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1098,14 +1077,7 @@ impl NotifyApp {
                 ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
                         if let Some(alert) = &alert {
-                            self.alert_ui(
-                                ui,
-                                alert,
-                                now_ms,
-                                &mut open_main,
-                                &mut alert_snooze,
-                                &mut alert_dismiss,
-                            );
+                            self.alert_ui(ui, alert, &mut alert_snooze, &mut alert_dismiss);
                         }
                         for toast in &toasts {
                             let progress = if highlighted {
@@ -1187,14 +1159,11 @@ impl NotifyApp {
             ui.request_repaint_after(at.saturating_duration_since(now));
         }
         // The alert's own clocks: a snooze lapsing or a recovery
-        // notice expiring must repaint on time, and a visible
-        // error alert refreshes its elapsed readout periodically.
+        // notice expiring must repaint on time.
         if let Some(wake) = self.popup_mgr.alert_wake_ms(now_ms) {
             ui.request_repaint_after(Duration::from_millis(
                 (wake - now_ms).clamp(50, 60_000) as u64,
             ));
-        } else if alert.is_some() {
-            ui.request_repaint_after(Duration::from_secs(20));
         }
         if alert_snooze {
             self.popup_mgr.snooze_alert(wall_now_ms());
@@ -1221,26 +1190,20 @@ impl NotifyApp {
         }
     }
 
-    /// The standalone alert block pinned above the card stack: a
-    /// node connection-health error, or its recovery notice. It is
-    /// NOT a card — no hover rows, no composer, no reactions. Its
-    /// only actions are opening the main window, snoozing ("Để
-    /// sau", also the close button on errors), and dismissing the
-    /// recovery notice.
-    fn alert_ui(
-        &self,
-        ui: &mut Ui<'_>,
-        alert: &Alert,
-        now_ms: i64,
-        open_main: &mut bool,
-        snooze: &mut bool,
-        dismiss: &mut bool,
-    ) {
+    /// The standalone alert pinned above the card stack: a node
+    /// connection-health error, or its recovery notice. The owner
+    /// wants it dead simple (2026-12-10, rejecting the detailed
+    /// first version as ugly and over-written): ONE short sentence
+    /// and a close button — nothing else. The detail (account,
+    /// since, attempt, last error) lives in the main window's
+    /// Kết nối status line. Close snoozes an error alert for
+    /// 15 minutes and dismisses the recovery notice.
+    fn alert_ui(&self, ui: &mut Ui<'_>, alert: &Alert, snooze: &mut bool, dismiss: &mut bool) {
         let theme = ui.theme();
-        let (glyph, title, color) = match alert.kind {
-            AlertKind::NeedsLogin => ("⚠", "PHIÊN ZALO ĐÃ HẾT HẠN", theme.danger),
-            AlertKind::Down => ("⚠", "MẤT KẾT NỐI ZALO", theme.warning),
-            AlertKind::Recovered => ("✓", "ĐÃ KẾT NỐI LẠI", theme.success),
+        let (glyph, sentence, color) = match alert.kind {
+            AlertKind::NeedsLogin => ("⚠", "Phiên Zalo đã hết hạn", theme.danger),
+            AlertKind::Down => ("⚠", "Mất kết nối Zalo", theme.warning),
+            AlertKind::Recovered => ("✓", "Đã kết nối lại Zalo", theme.success),
         };
         ui.key("health-alert", |ui| {
             let (_, _response) = ui
@@ -1252,10 +1215,10 @@ impl NotifyApp {
                 .border(1, color)
                 .shadow(12, 2, theme.shadow)
                 .children_with_response(|ui| {
-                    ui.column().w_fill().p(10.0).gap(6.0).children(|ui| {
+                    ui.column().w_fill().p(10.0).children(|ui| {
                         ui.row().w_fill().gap(6.0).children(|ui| {
                             ui.text(glyph).text_color(color).font_bold();
-                            ui.text(title).text_color(color).font_bold().truncate();
+                            ui.text(sentence).font_bold().truncate();
                             ui.spacer();
                             if ui.button("✕").ghost().clicked() {
                                 if alert.kind == AlertKind::Recovered {
@@ -1265,65 +1228,6 @@ impl NotifyApp {
                                 }
                             }
                         });
-                        match alert.kind {
-                            AlertKind::NeedsLogin => {
-                                ui.text(format!(
-                                    "Tài khoản {} — cần đăng nhập lại trên node. Tin nhắn sẽ không tới cho tới khi đăng nhập lại.",
-                                    alert.account
-                                ));
-                                if !alert.last_error.is_empty() {
-                                    ui.text(format!(
-                                        "Lỗi cuối: {}",
-                                        display_text(&alert.last_error, 120)
-                                    ))
-                                    .muted();
-                                }
-                            }
-                            AlertKind::Down => {
-                                ui.text(format!(
-                                    "Tài khoản {} · mất từ {} · đã {}",
-                                    alert.account,
-                                    winutil::local_hhmm(alert.since),
-                                    duration_text(now_ms - alert.since)
-                                ))
-                                .muted();
-                                let mut line = "Node đang tự kết nối lại".to_string();
-                                if alert.attempt > 0 {
-                                    line += &format!(" (lần {})", alert.attempt);
-                                }
-                                line += " — tin nhắn mới sẽ không tới cho tới khi hồi phục.";
-                                ui.text(line);
-                                if !alert.last_error.is_empty() {
-                                    ui.text(format!(
-                                        "Lỗi cuối: {}",
-                                        display_text(&alert.last_error, 120)
-                                    ))
-                                    .muted();
-                                }
-                            }
-                            AlertKind::Recovered => {
-                                let dt = alert
-                                    .downtime_ms
-                                    .map(|d| {
-                                        format!(" Tổng thời gian mất: {}.", duration_text(d))
-                                    })
-                                    .unwrap_or_default();
-                                ui.text(format!(
-                                    "Kết nối Zalo của tài khoản {} đã hồi phục.{}",
-                                    alert.account, dt
-                                ));
-                            }
-                        }
-                        if alert.kind != AlertKind::Recovered {
-                            ui.row().w_fill().gap(6.0).children(|ui| {
-                                if ui.button("Mở ứng dụng").clicked() {
-                                    *open_main = true;
-                                }
-                                if ui.button("Để sau").ghost().clicked() {
-                                    *snooze = true;
-                                }
-                            });
-                        }
                     });
                 });
         });
