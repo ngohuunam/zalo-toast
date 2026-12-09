@@ -1,6 +1,6 @@
 # Giới hạn nội dung toast
 
-Cập nhật contract giao diện 2026-12-09; package hiện tại 0.1.5. Workspace `D:/Code/zrust-notify-cpui`. Contract giữ vị trí toast đơn ở đầu là hiện tại và đính chính phần bỏ slot của TOAST-017; bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
+Cập nhật contract giao diện 2026-12-09; package hiện tại 0.1.6. Workspace `D:/Code/zrust-notify-cpui`. Contract giữ vị trí toast đơn ở đầu là hiện tại và đính chính phần bỏ slot của TOAST-017; bằng chứng triển khai/build bên dưới giữ theo ngày lịch sử.
 
 ## Vùng thao tác action trên từng tin — 2026-12-09
 
