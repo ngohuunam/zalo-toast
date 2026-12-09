@@ -138,6 +138,17 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         "heart",
         "compact picker should react to the hovered message"
     );
+    // The picked reaction is in flight and the row shows its spinner
+    // instead of the buttons; let it land before clicking again.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.0.popup_mgr.snapshot()[0]
+        .reaction_for(&first)
+        .is_some_and(|state| state.status == CardStatus::Sending)
+        && Instant::now() < deadline
+    {
+        context.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     // A plain click on the react button skips the picker and sends
     // the default 👍 at once.
     click_label(&mut app, &mut context, &mut target, "☺");
@@ -574,7 +585,6 @@ fn popup() -> Popup {
         body_press: None,
         pending_body_expand: None,
         react_hover_lost: HashMap::new(),
-        hover_row_lost: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
