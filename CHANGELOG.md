@@ -1,8 +1,10 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.4** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.5** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
+
+## [0.1.5] — 2026-12-09
 
 > Agent: **Muse** · 2026-12-09 — thiết kế chủ sở hữu chốt qua 4 bản render mockup trong ngày (dòng hover phóng 1.3x; nút nghỉ 30×30, hover 40×40; bấm ☺ = 👍 mặc định; composer dùng icon). Mục này thay thế hành vi của hai mục Codex bên dưới (nút 40×40 tĩnh, overlay compact).
 
