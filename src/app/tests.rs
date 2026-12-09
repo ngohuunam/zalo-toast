@@ -2923,6 +2923,12 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         })
         .unwrap();
     click_label(&mut app, &mut context, &mut target, &preview);
+    settle(&mut app, &mut context);
+    // The click left the pointer over the long message, which zooms it
+    // and inflates the history scroll offset; park the pointer away and
+    // settle again so the measurements below start from the stable,
+    // unzoomed layout.
+    context.input.pointer = None;
     target = settle(&mut app, &mut context);
     let size = app.0.popup_size;
     assert!(
@@ -2971,12 +2977,10 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         context.frame(&mut target, &mut app);
     }
     // The pointer is parked inside the history over the long message,
-    // which zooms that row by design; move it away so the geometry
-    // comparisons below measure the unzoomed layout again.
+    // which zooms that row by design; move it away and settle so the
+    // geometry comparisons below measure the unzoomed layout again.
     context.input.pointer = None;
-    for _ in 0..2 {
-        context.frame(&mut target, &mut app);
-    }
+    target = settle(&mut app, &mut context);
     assert!((bounds_of(&context, &long).y1 - bottom.y1).abs() < 1.0);
     assert_eq!(app.0.popup_size, size);
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);

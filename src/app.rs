@@ -895,13 +895,21 @@ impl NotifyApp {
         // card_ui stays as a second trigger; both only set the same
         // expanded flag, so a click both paths catch still expands once.
         if input.pressed {
-            self.body_press = ui.pointer().and_then(|p| {
+            // Retained row rects lag the layout by a frame and the stack
+            // can still be easing after a resize, so an exact match is
+            // preferred but a vertically tolerant one is accepted.
+            let row_at = |p: (f32, f32), tol: f32| {
                 self.message_rows
                     .iter()
                     .find_map(|(&(cid, idx), &(x, y, w, h))| {
-                        (p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
-                            .then_some(((cid, idx), p))
+                        (p.0 >= x && p.0 < x + w && p.1 >= y - tol && p.1 < y + h + tol)
+                            .then_some((cid, idx))
                     })
+            };
+            self.body_press = ui.pointer().and_then(|p| {
+                row_at(p, 0.0)
+                    .or_else(|| row_at(p, 28.0))
+                    .map(|key| (key, p))
             });
         }
         if input.released || input.cancel {
@@ -915,8 +923,8 @@ impl NotifyApp {
                                 .is_some_and(|&(x, y, w, h)| {
                                     p.0 >= x
                                         && p.0 < x + w
-                                        && p.1 >= y
-                                        && p.1 < y + h
+                                        && p.1 >= y - 28.0
+                                        && p.1 < y + h + 28.0
                                         && !(self.hover_row == Some((cid, idx))
                                             && p.0 >= x + w - 92.0)
                                 });
@@ -1651,11 +1659,16 @@ fn grow_icon_button(
     // and the surrounding layout shifts, which kept resetting the
     // react dwell timer that reads this state.
     let rect = resp.rect();
-    let hovered = ui.pointer().is_some_and(|(px, py)| {
-        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
-    });
-    if hover.insert(key, hovered).unwrap_or(false) != hovered {
-        ui.request_repaint();
+    // Measure passes report a zero rect for the button; they must not
+    // clobber the hover state the dwell timer reads, so only a real
+    // laid-out rect updates it.
+    if rect.w > 0.0 && rect.h > 0.0 {
+        let hovered = ui.pointer().is_some_and(|(px, py)| {
+            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+        });
+        if hover.insert(key, hovered).unwrap_or(false) != hovered {
+            ui.request_repaint();
+        }
     }
     resp.clicked()
 }
@@ -1689,11 +1702,16 @@ fn grow_text_button(
     // and the surrounding layout shifts, which kept resetting the
     // react dwell timer that reads this state.
     let rect = resp.rect();
-    let hovered = ui.pointer().is_some_and(|(px, py)| {
-        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
-    });
-    if hover.insert(key, hovered).unwrap_or(false) != hovered {
-        ui.request_repaint();
+    // Measure passes report a zero rect for the button; they must not
+    // clobber the hover state the dwell timer reads, so only a real
+    // laid-out rect updates it.
+    if rect.w > 0.0 && rect.h > 0.0 {
+        let hovered = ui.pointer().is_some_and(|(px, py)| {
+            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+        });
+        if hover.insert(key, hovered).unwrap_or(false) != hovered {
+            ui.request_repaint();
+        }
     }
     resp.clicked()
 }
