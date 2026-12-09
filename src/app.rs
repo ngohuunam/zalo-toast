@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 mod toast;
 use toast::ToastStack;
 
-use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Theme, Ui, Waker, Window};
+use cpui::{App, AppControl, Appearance, Color, FileDialog, Options, Place, Theme, Ui, Waker, Window};
 
 use zrust_notify_cpui::cards::{Card, Manager, Status as CardStatus, REACTION_ICONS};
 use zrust_notify_cpui::engine::{failure, Error, Message, Options as EngineOptions, Session};
@@ -1063,52 +1063,79 @@ impl NotifyApp {
                                                                 .column()
                                                                 .w_fill()
                                                                 .children_with_response(|ui| {
+                                                                    // Retain row geometry: parent responses arrive after
+                                                                    // their children. Compact actions float over the text
+                                                                    // so they never change its wrapping or row height.
+                                                                    let row_hovered = message_rows.get(&(card.id, index))
+                                                                        .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
+                                                                            px >= x && px < x + w && py >= y && py < y + h));
+                                                                    let sending_reaction = card.reaction_for(message)
+                                                                        .is_some_and(|state| state.status == CardStatus::Sending);
+                                                                    let mut render_actions = |ui: &mut Ui<'_>| {
+                                                                        if sending_reaction {
+                                                                            loading_icon(ui, spinner_elapsed, motion);
+                                                                        } else if row_hovered {
+                                                                            if ui.button("☺").ghost().small().w(40.0).clicked() {
+                                                                                if expanded {
+                                                                                    if picker_target.as_ref() == Some(message) {
+                                                                                        picker_target = None;
+                                                                                    } else {
+                                                                                        picker_target = Some(message.clone());
+                                                                                    }
+                                                                                } else {
+                                                                                    reaction = Some((message.clone(), "like"));
+                                                                                }
+                                                                            }
+                                                                            if message.can_reply() && ui.button("↶").ghost().small().w(40.0).clicked() {
+                                                                                quote_target = Some(message.clone());
+                                                                                expand = true;
+                                                                            }
+                                                                        }
+                                                                    };
+                                                                    let mut actions_theme = ui.theme();
+                                                                    actions_theme.control_height_sm = 40.0;
+                                                                    actions_theme.font_size_sm = 24.0;
+                                                                    actions_theme.spacing = 0.0;
                                                                     if expanded {
-                                                                        // Retain row geometry: parent responses arrive after
-                                                                        // their children. Fixed action space prevents reflow.
-                                                                        let row_hovered = message_rows.get(&(card.id, index))
-                                                                            .is_some_and(|&(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
-                                                                                px >= x && px < x + w && py >= y && py < y + h));
                                                                         let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
                                                                             ui.column().w_fill().children(|ui| body.render(ui, true));
-                                                                            let mut actions_theme = ui.theme();
-                                                                            actions_theme.control_height_sm = 40.0;
-                                                                            actions_theme.font_size_sm = 24.0;
-                                                                            actions_theme.spacing = 0.0;
-                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(82.0).h(40.0).gap(2.0).disabled(busy).children(|ui| {
-                                                                                if card.reaction_for(message).is_some_and(|state| state.status == CardStatus::Sending) {
-                                                                                    loading_icon(ui, spinner_elapsed, motion);
-                                                                                } else if row_hovered {
-                                                                                    if ui.button("☺").ghost().small().w(40.0).clicked() {
-                                                                                        if picker_target.as_ref() == Some(message) {
-                                                                                            picker_target = None;
-                                                                                        } else {
-                                                                                            picker_target = Some(message.clone());
-                                                                                        }
-                                                                                    }
-                                                                                    if message.can_reply() && ui.button("↶").ghost().small().w(40.0).clicked() {
-                                                                                        quote_target = Some(message.clone());
-                                                                                        expand = true;
-                                                                                    }
-                                                                                }
-                                                                            }));
+                                                                            ui.with_theme(actions_theme, |ui| ui.row().w(82.0).h(40.0).gap(2.0).disabled(busy).children(&mut render_actions));
                                                                         });
+                                                                        expand |= row.clicked();
                                                                         let rect = row.rect();
                                                                         message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
                                                                         let hovered_now = ui.pointer().is_some_and(|(px, py)|
                                                                             px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
                                                                         if row_hovered != hovered_now { ui.request_repaint(); }
-                                                                        if picker_target.as_ref() == Some(message) {
-                                                                            for icons in REACTION_ICONS.chunks(4) {
-                                                                                ui.row().gap(4.0).disabled(busy).children(|ui| {
-                                                                                    for icon in icons {
-                                                                                        if ui.button(*icon).clicked() {
-                                                                                            reaction = Some((message.clone(), *icon));
-                                                                                        }
-                                                                                    }
+                                                                    } else {
+                                                                        let preview = body.compact(
+                                                                            ui.available_width(),
+                                                                            ui.font_system(),
+                                                                            cpui::Font::ui(ui.theme().font_size),
+                                                                        );
+                                                                        preview.render(ui, false);
+                                                                        if row_hovered || sending_reaction {
+                                                                            if let Some(&(x, y, w, h)) = message_rows.get(&(card.id, index)) {
+                                                                                ui.with_theme(actions_theme, |ui| {
+                                                                                    ui.overlay(Place::At(x + w - 82.0, y + (h - 40.0) / 2.0))
+                                                                                        .w(82.0).h(40.0).flex_row().gap(2.0).disabled(busy)
+                                                                                        .children(&mut render_actions);
                                                                                 });
                                                                             }
                                                                         }
+                                                                    }
+                                                                    if expanded && picker_target.as_ref() == Some(message) {
+                                                                        for icons in REACTION_ICONS.chunks(4) {
+                                                                            ui.row().gap(4.0).disabled(busy).children(|ui| {
+                                                                                for icon in icons {
+                                                                                    if ui.button(*icon).clicked() {
+                                                                                        reaction = Some((message.clone(), *icon));
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    }
+                                                                    if expanded {
                                                                         if let Some(state) = card.reaction_for(message) {
                                                                             match state.status {
                                                                                 CardStatus::Sending | CardStatus::Succeeded => {}
@@ -1116,22 +1143,18 @@ impl NotifyApp {
                                                                                 CardStatus::Idle => {}
                                                                             }
                                                                         }
-                                                                    } else {
-                                                                        let preview = body.compact(
-                                                                            ui.available_width(),
-                                                                            ui.font_system(),
-                                                                            cpui::Font::ui(
-                                                                                ui.theme()
-                                                                                    .font_size,
-                                                                            ),
-                                                                        );
-                                                                        preview.render(ui, false);
-                                                                        if card.reaction_for(message).is_some_and(|state| state.status == CardStatus::Sending) {
-                                                                            loading_icon(ui, spinner_elapsed, motion);
-                                                                        }
                                                                     }
                                                                 });
                                                             expand |= response.clicked();
+                                                            if !expanded {
+                                                                let rect = response.rect();
+                                                                let hovered_now = ui.pointer().is_some_and(|(px, py)|
+                                                                    px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
+                                                                let previous = message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
+                                                                if hovered_now && previous != Some((rect.x, rect.y, rect.w, rect.h)) {
+                                                                    ui.request_repaint();
+                                                                }
+                                                            }
                                                             if !expanded && index >= newest_start {
                                                                 let height = response.rect().h;
                                                                 previews_measured &= height > 0.0;

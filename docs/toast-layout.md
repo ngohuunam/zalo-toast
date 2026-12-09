@@ -4,7 +4,17 @@ Cập nhật contract giao diện 2026-12-09; package hiện tại 0.1.4. Worksp
 
 ## Vùng thao tác action trên từng tin — 2026-12-09
 
-Khi hover một tin, các nút react/reply có kích thước 40×40 logical px; hàng action rộng 82 logical px, cao 40 logical px, gồm hai nút cách nhau2 px. Hàng action chỉ hiện theo hover và giữ điều kiện khả dụng reply hiện có. Khi action đang gửi, spinner chiếm vùng40×40 logical px. Spinner gửi chung phía composer cũng nằm trong hàng cao40 logical px. Các kích thước này chỉ ảnh hưởng hit area/presentation: target tin, draft, quote, trạng thái gửi và geometry cửa sổ không đổi. Offscreen test `row_actions_hover_permissions_and_quote_target_preserve_draft` đã được cập nhật để đòi hit area tối thiểu39.5×39.5 logical px; lần chạy test cho revision này chưa thực hiện.
+Khi hover một tin trong compact hoặc expanded, các nút react/reply có kích thước 40×40 logical px; hàng action rộng 82 logical px, cao 40 logical px, gồm hai nút cách nhau2 px. Reply chỉ hiện khi tin đó cho phép `can_reply`. Compact đặt action bằng `Ui::overlay(Place::At(...))` theo geometry hàng đã giữ lại, nên preview vẫn dùng đủ chiều rộng và không đổi wrapping/chiều cao. React compact chọn Like ngay, không mở rộng toast; reply chọn đúng tin làm quote target, mở rộng và focus composer, giữ draft. Expanded tiếp tục dành chỗ cho action và mở picker 17 reaction. Khi action đang gửi, spinner chiếm vùng40×40 logical px; spinner gửi chung phía composer cũng nằm trong hàng cao40 logical px.
+
+Kiểm ngày 2026-12-09: `cargo test` đạt **183/183 pass** (96 library + 87 app, 0 failed; 0 doctests). Test `row_actions_hover_permissions_and_quote_target_preserve_draft` kiểm hover compact/expanded, quyền reply, Like không expand, quote đúng tin, giữ draft, focus TextInput và hit area tối thiểu39.5×39.5 logical px. Các regressions preview/history/scroll vẫn pass.
+
+Sai → đúng: dành thêm 82×40 logical px trong flow compact làm đổi wrap/chiều cao và lệch hit testing; dùng overlay để giữ layout preview cũ. Điều kiện dừng: action làm expand ngoài ý muốn, sai quote target, mất draft/focus hoặc đổi preview/history cap. Chưa verify GUI Windows/node live, mixed-DPI hoặc Windows GNU/Linux/macOS; không build release hoặc deploy/restart.
+
+Lệnh kiểm riêng regression từ bất kỳ CWD nào:
+
+```powershell
+cargo test --manifest-path D:/Code/zalo-toast/Cargo.toml --bin zrust-notify-cpui app::tests::row_actions_hover_permissions_and_quote_target_preserve_draft -- --exact
+```
 
 ## Sửa vị trí toast đơn khi ẩn Tắt hết — 2026-12-07
 

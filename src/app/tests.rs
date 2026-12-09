@@ -58,16 +58,38 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     app.0.popup_mgr.set_draft(id, "retained draft");
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
-    // Compact cards never expose row actions, even over message text.
-    context.input.pointer = Some((30.0, 70.0));
-    context.frame(&mut target, &mut app);
+    // Compact cards expose row actions on hover, respecting reply permission.
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    let compact_actions = context.accessibility();
+    assert!(compact_actions
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("☺")));
+    assert!(!compact_actions
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("↶")));
+    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    let compact_actions = context.accessibility();
     for label in ["☺", "↶"] {
-        assert!(!context
-            .accessibility()
+        assert!(compact_actions
             .nodes
             .iter()
             .any(|(_, n)| n.label() == Some(label)));
     }
+    click_label(&mut app, &mut context, &mut target, "☺");
+    assert!(
+        !app.0.toasts.items[0].expanded,
+        "compact reaction must not expand the toast"
+    );
+    assert_eq!(
+        app.0.popup_mgr.snapshot()[0]
+            .reaction_for(&first)
+            .unwrap()
+            .icon,
+        "like",
+        "compact reaction should immediately select Like"
+    );
     app.0.toasts.items[0].expanded = true;
     context.input.pointer = None;
     target = settle(&mut app, &mut context);
@@ -103,7 +125,14 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     assert_eq!(cards[0].message, latest);
     assert_eq!(cards[0].draft, "retained draft");
     assert_eq!(app.0.editors[&id], "retained draft");
-    assert_static_text(&context.accessibility(), "Trích dẫn Alice: first body");
+    let replied_tree = context.accessibility();
+    assert_static_text(&replied_tree, "Trích dẫn Alice: first body");
+    let focused = replied_tree
+        .nodes
+        .iter()
+        .find(|(node_id, _)| *node_id == replied_tree.focus)
+        .expect("reply action should focus the composer");
+    assert_eq!(focused.1.role(), cpui::accesskit::Role::TextInput);
     context.input.text.push('!');
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "retained draft!");

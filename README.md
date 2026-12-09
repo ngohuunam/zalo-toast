@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml/badge.svg)](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ngohuunam/zalo-toast)](https://github.com/ngohuunam/zalo-toast/releases)
+![Tests](https://img.shields.io/badge/tests-183%2F183%20passing-brightgreen)
 
 **Thông báo Zalo dạng toast cho desktop Windows** — nhận tin nhắn Zalo theo thời gian thực từ một node [zrust](https://github.com/ngohuunam) qua giao thức zbus/1, hiển thị thành thẻ popup gọn ở góc màn hình, trả lời / react / trích dẫn ngay trên thẻ mà không cần mở ứng dụng Zalo.
 
@@ -12,7 +13,7 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Toast thời gian thực**: popup neo góc dưới-phải vùng làm việc của màn hình đã chọn, tối đa **5 thẻ hội thoại** + bộ đếm thẻ tràn, nền trong suốt theo pixel, không cướp focus khi tin đến.
 - **Gom theo hội thoại, giữ lịch sử**: tin cùng tài khoản / Conversation ID / loại user-group và provenance cập nhật một thẻ, không gom theo tên người gửi. Giữ nháp, focus và trạng thái mở rộng; chặn replay cùng message ID khác rỗng trong thẻ đang mở. Thẻ thu gọn mặc định hiện khoảng 5 preview mới nhất, tối đa 3 dòng đã wrap mỗi tin và dấu `...` nếu còn nội dung; cuộn lên xem tin cũ. Mở rộng để đọc đủ và soạn trả lời. Lịch sử ở RAM, không bị cắt theo viewport.
 - **Trả lời ngay trên thẻ**: Enter để gửi; đích trả lời luôn là đúng tài khoản / hội thoại của tin nguồn. Tin mới hoặc nháp sửa trong lúc gửi phải được giữ, kể cả buffer editor trong cùng frame hoàn tất gửi.
-- **React & trích dẫn (quote)**: thả cảm xúc bằng bộ chọn icon (17 biểu tượng Zalo), trả lời kèm trích dẫn tin gốc có chip xem trước và nút hủy. Khi rê chuột lên tin, nút react/reply có vùng thao tác 40×40 logical px; spinner gửi cũng có khung 40×40 logical px.
+- **React & trích dẫn (quote)**: thả cảm xúc bằng bộ chọn icon (17 biểu tượng Zalo), trả lời kèm trích dẫn tin gốc có chip xem trước và nút hủy. Khi rê chuột lên từng tin trong toast compact hoặc expanded, nút react/reply có vùng thao tác 40×40 logical px; spinner gửi cũng có khung 40×40 logical px. Ở compact, react chọn Like ngay mà không mở rộng toast; reply chọn đúng tin làm quote target và mở composer. Ở expanded, react mở bộ chọn đủ 17 biểu tượng.
 - **Tôn trọng trạng thái hội thoại**: khi node cấp advisory `can_reply = false`, thẻ ẩn ô trả lời; lỗi 119, `SEND_PREFLIGHT` và `SEND_BLOCKED` giữ nguyên thông báo không rỗng từ node và cho thử lại rõ ràng, giữ nháp/quote. Không tự cache trạng thái khóa/chặn phía app.
 - **Phân biệt lỗi gửi thật**: phản hồi `msgId = "0"` là *không giao được* — không báo thành công giả, không xóa nháp.
 - **Tên người gửi & @mention nổi bật**: tên in đậm, mention màu nhấn trong cả hai chế độ. Metadata mention được chuyển UTF-16 sang UTF-8 an toàn; thiếu metadata dùng fallback `@tên` liền nhau, tránh email. Chưa xác minh metadata qua node live.
@@ -26,7 +27,9 @@ Chi tiết layout, timer, hover và bằng chứng lịch sử: [docs/toast-layo
 
 ## Thông số & benchmark
 
-**Bằng chứng lịch sử, không phải benchmark hoặc số test của bản merge 0.1.2.** Số liệu v0.1.1 dưới đây được giữ từ README main (Windows CI/desktop); chưa đo lại sau hợp nhất:
+**Bằng chứng kiểm mới:** lần chạy `cargo test` ngày 2026-12-09 đạt **183/183 Rust tests pass** (96 library + 87 app, 0 failed; 0 doctests). Badge phản ánh lần chạy này; không phải kiểm nghiệm GUI desktop hoặc node/Zalo live.
+
+**Bằng chứng lịch sử, không phải benchmark hoặc số test hiện tại.** Số liệu v0.1.1 dưới đây được giữ từ README main (Windows CI/desktop); chưa đo lại sau hợp nhất:
 
 | Thông số | Giá trị lịch sử v0.1.1 |
 | --- | --- |
@@ -34,7 +37,7 @@ Chi tiết layout, timer, hover và bằng chứng lịch sử: [docs/toast-layo
 | Kích thước gói release (.zip) | **3.156.168 byte (~3,0 MiB)** |
 | RAM khi chạy nền (idle) | **28–30 MB** |
 | CPU khi idle | **~0%** |
-| Bộ test tự động | **82 test pass, 0 fail** (60 library + 22 app/UI) trên Windows CI |
+| Bộ test tự động | **82 test pass, 0 fail** (60 library + 22 app/UI), số lịch sử v0.1.1 trên Windows CI |
 
 Số đo riêng của nhánh UI, ghi trong [docs/resource-monitor.md](docs/resource-monitor.md), ngày **2026-12-06**, Windows PowerShell 5.1, máy **4 logical CPU**: ba mẫu app đang chạy lúc 12:30:34–12:30:36 cho **CPU 0,00%, RAM Working Set 29,30–29,31 MiB**, cửa sổ đo thực **1,031–1,292 giây**. Đây là snapshot idle, không tương tác UI; không chứng minh binary khớp source merge, không phải workload benchmark. Sáu scoped checks của script là bằng chứng riêng, không cộng vào Rust tests.
 

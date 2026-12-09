@@ -4,7 +4,14 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
-> Agent: **Codex (DeepSeek Harness)** · Session Ref: `codex/20261209-1129`
+> Agent: **Codex (DeepSeek Harness)** · Session Ref: `codex/20261209-122940`
+
+### Changed — action trên tin ở toast thu gọn
+
+- `src/app.rs`: hiển thị react/reply khi hover từng tin trong toast compact bằng overlay, không thu hẹp preview hoặc đổi wrapping/chiều cao hàng. React ở compact chọn Like ngay và giữ toast thu gọn; reply chỉ hiện khi `can_reply`, chọn đúng tin làm quote target và mở composer. Toast expanded vẫn mở bộ chọn đủ 17 reaction; action trong lúc gửi giữ spinner.
+- `src/app/tests.rs`: kiểm quyền reply theo từng tin, Like không mở rộng toast, quote đúng tin, giữ draft và focus vào TextInput sau reply.
+- `README.md`, `SPEC.md`, `docs/toast-layout.md`: đồng bộ hành vi compact, giới hạn layout và bằng chứng kiểm mới. `cargo test`: 96 library + 87 app tests pass (183 tổng, 0 fail; 0 doctests).
+- Không đổi API/backend, schema, package version/dependencies, CI, release, monitor hoặc geometry cửa sổ. `docs/resource-monitor.md` và `docs/AUTO-UPDATE.md` giữ nguyên vì công thức đo và luồng cập nhật không đổi; `docs/merge-ui-line.md` là hồ sơ lịch sử merge không mô tả hành vi compact hiện tại; `docs/message-actions-plan.md` giữ vai trò kế hoạch lịch sử đã được README đánh dấu là superseded. Các tài liệu còn lại đã rà soát, không mô tả layout/action compact bị sửa.
 
 ### Changed — tăng vùng thao tác action trên từng tin
 
