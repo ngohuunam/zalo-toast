@@ -571,6 +571,7 @@ fn popup() -> Popup {
         press_held: false,
         press_active: false,
         frame_hover_row: None,
+        body_press: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
@@ -2967,6 +2968,13 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
     context.input.scroll_began = true;
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    // The pointer is parked inside the history over the long message,
+    // which zooms that row by design; move it away so the geometry
+    // comparisons below measure the unzoomed layout again.
+    context.input.pointer = None;
+    for _ in 0..2 {
         context.frame(&mut target, &mut app);
     }
     assert!((bounds_of(&context, &long).y1 - bottom.y1).abs() < 1.0);

@@ -290,6 +290,9 @@ pub struct NotifyApp {
     press_held: bool,
     press_active: bool,
     frame_hover_row: Option<(u64, usize)>,
+    /// A pointer press that began on a message row, with its position:
+    /// the app-level body-click recogniser (see popup_ui_at).
+    body_press: Option<((u64, usize), (f32, f32))>,
     control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
     auto_connect: bool,
@@ -880,6 +883,60 @@ impl NotifyApp {
         } else {
             None
         };
+        // App-level body click. CPUI's click delivery races with the
+        // stack's height/scroll animations: while the layout is still
+        // easing, the press and the release can land on different
+        // widgets and the click is silently dropped (observed after a
+        // collapse, where the second body click never expanded again).
+        // A click on a message body is therefore also recognised from
+        // the retained row geometry: a press and a release within a few
+        // pixels on the same row, outside the row's action zone when
+        // the row was open, expand the card. The CPUI click path in
+        // card_ui stays as a second trigger; both only set the same
+        // expanded flag, so a click both paths catch still expands once.
+        if input.pressed {
+            self.body_press = ui.pointer().and_then(|p| {
+                self.message_rows
+                    .iter()
+                    .find_map(|(&(cid, idx), &(x, y, w, h))| {
+                        (p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
+                            .then_some(((cid, idx), p))
+                    })
+            });
+        }
+        if input.released || input.cancel {
+            if let Some(((cid, idx), press_pos)) = self.body_press.take() {
+                if !input.cancel {
+                    if let Some(p) = ui.pointer() {
+                        let moved = (p.0 - press_pos.0).abs().max((p.1 - press_pos.1).abs());
+                        let on_row =
+                            self.message_rows
+                                .get(&(cid, idx))
+                                .is_some_and(|&(x, y, w, h)| {
+                                    p.0 >= x
+                                        && p.0 < x + w
+                                        && p.1 >= y
+                                        && p.1 < y + h
+                                        && !(self.hover_row == Some((cid, idx))
+                                            && p.0 >= x + w - 92.0)
+                                });
+                        if moved <= 6.0 && on_row {
+                            if let Some(toast) = self
+                                .toasts
+                                .items
+                                .iter_mut()
+                                .find(|t| t.card.id == cid && t.exit.is_none())
+                            {
+                                if toast.card.status != CardStatus::Sending {
+                                    toast.expanded = true;
+                                    toast.focus_editor = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut stack_height = 0.0;
         let mut footer_height = 0.0;
         let footer_slot_height = ui.theme().control_height;
@@ -1588,7 +1645,15 @@ fn grow_icon_button(
             button.ghost().response()
         }
     });
-    let hovered = resp.hovered();
+    // Hover is the pointer against the button's retained rect (the same
+    // geometry test the message rows use), not the framework's hot
+    // widget: the hot widget flickers for a frame when the button grows
+    // and the surrounding layout shifts, which kept resetting the
+    // react dwell timer that reads this state.
+    let rect = resp.rect();
+    let hovered = ui.pointer().is_some_and(|(px, py)| {
+        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+    });
     if hover.insert(key, hovered).unwrap_or(false) != hovered {
         ui.request_repaint();
     }
@@ -1618,7 +1683,15 @@ fn grow_text_button(
             button.ghost().response()
         }
     });
-    let hovered = resp.hovered();
+    // Hover is the pointer against the button's retained rect (the same
+    // geometry test the message rows use), not the framework's hot
+    // widget: the hot widget flickers for a frame when the button grows
+    // and the surrounding layout shifts, which kept resetting the
+    // react dwell timer that reads this state.
+    let rect = resp.rect();
+    let hovered = ui.pointer().is_some_and(|(px, py)| {
+        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h
+    });
     if hover.insert(key, hovered).unwrap_or(false) != hovered {
         ui.request_repaint();
     }
@@ -1744,6 +1817,7 @@ pub fn run() {
         press_held: false,
         press_active: false,
         frame_hover_row: None,
+        body_press: None,
         control_hover: HashMap::new(),
         monitor: String::new(),
         auto_connect: false,
