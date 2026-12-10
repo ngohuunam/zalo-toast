@@ -2272,6 +2272,12 @@ impl NotifyApp {
             mgr.set_quote_message(card.id, &target);
         }
         if let Some((target, icon)) = reaction {
+            // The app-level body recogniser runs before child controls and may
+            // have queued expansion using stale row/hover geometry. A delivered
+            // reaction owns this click, including across CPUI's settle passes.
+            if self.pending_body_expand == Some(card.id) {
+                self.pending_body_expand = None;
+            }
             mgr.react_message(card.id, &target, icon);
             self.reaction_pickers.remove(&card.id);
         }
