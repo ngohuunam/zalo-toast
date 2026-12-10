@@ -346,6 +346,10 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         .find(|(node_id, _)| *node_id == replied_tree.focus)
         .expect("reply action should focus the composer");
     assert_eq!(focused.1.role(), cpui::accesskit::Role::TextInput);
+    let composer_bounds = focused.1.bounds().expect("composer bounds");
+    let composer_width = composer_bounds.x1 - composer_bounds.x0;
+    eprintln!("quoted composer bounds: {composer_bounds:?}, width={composer_width}");
+    assert!(composer_width > 100.0, "quoted composer should fill available row width, got {composer_width}");
     context.input.text.push('!');
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "retained draft!");
@@ -1004,13 +1008,23 @@ fn two_demo_popups_paint_content_in_both_halves() {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
     let demo = "Type a reply to test the popup input. This demo never sends a network request.";
+    // Decision A exposes the painted, explicitly wrapped preview, not a hidden full value.
+    let previews: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.value())
+        .filter(|value| value.starts_with("Type a reply"))
+        .collect();
+    assert_eq!(previews.len(), 2, "both compact cards need a message preview");
+    for preview in previews {
+        assert!(preview.lines().count() <= 3, "compact preview is too tall: {preview}");
+        let text = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(demo.starts_with(text.trim_end_matches("...")), "unexpected preview: {preview}");
+    }
     assert_eq!(
         tree.nodes
             .iter()
             .filter(|(_, n)| n.value() == Some(demo))
             .count(),
-        2,
-        "compact cards still show every full message"
+        0,
+        "compact cards must not expose a hidden full-message value"
     );
     let controls: Vec<_> = tree
         .nodes
@@ -2303,13 +2317,18 @@ fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
     let id = app.0.popup_mgr.show_demo();
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
-    click_label(
-        &mut app,
-        &mut context,
-        &mut target,
+    // Compact accessibility contains the painted preview, including explicit wraps.
+    let tree = context.accessibility();
+    let preview = tree.nodes.iter().filter_map(|(_, n)| n.value())
+        .find(|value| value.starts_with("Type a reply"))
+        .expect("demo message preview")
+        .to_owned();
+    click_label(&mut app, &mut context, &mut target, &preview);
+    target = settle(&mut app, &mut context);
+    assert_static_text(
+        &context.accessibility(),
         "Type a reply to test the popup input. This demo never sends a network request.",
     );
-    target = settle(&mut app, &mut context);
     context.input.text.push_str("demo reply");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "demo reply");
@@ -3422,8 +3441,12 @@ fn idle_one_line_starts_with_fade_and_width_at_seven_seconds_and_eases_height() 
     animated_frame(&mut app, &mut context, &mut target, start, 6999);
     assert_static_text(&context.accessibility(), "one\ntwo\nthree...");
     let full_height = app.app.toasts.items[0].visuals(app.now, true).1;
-    animated_frame(&mut app, &mut context, &mut target, start, 7000);
+    // CPUI responses report the previous layout. Settle the new one-line
+    // intrinsic endpoint at the deadline without advancing the animation clock.
+    for _ in 0..4 { animated_frame(&mut app, &mut context, &mut target, start, 7000); }
     assert_static_text(&context.accessibility(), "one...");
+    assert!(app.app.toasts.items[0].content_height < full_height,
+        "one-line layout must establish a smaller height target at seven seconds");
     assert_eq!(app.app.toasts.items[0].visuals(app.now, true).1, full_height);
     assert_eq!(app.app.toasts.width_dim(), 0.0);
     animated_frame(&mut app, &mut context, &mut target, start, 7090);
