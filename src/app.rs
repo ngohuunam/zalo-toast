@@ -1866,12 +1866,23 @@ impl NotifyApp {
                                 });
                                 ui.key("history", |ui| {
                                     let newest_start = card.messages.len().saturating_sub(5);
-                                    let extent = ui
-                                        .scroll()
-                                        .w_fill()
-                                        .max_h(history_height)
-                                        .stick_to_end()
-                                        .children(|ui| {
+                                    // Once wrapped previews exceed the five-lane budget,
+                                    // the older-history cue must share that budget too.
+                                    // Otherwise it escapes max_h on the scroll alone.
+                                    // Keep uncapped five-message histories unchanged.
+                                    let capped_compact = !expanded && compact_height > compact_max_height;
+                                    let mut history = ui.column().w_fill().gap(6.0);
+                                    if capped_compact {
+                                        history = history.h(history_height);
+                                    }
+                                    history.children(|ui| {
+                                    let mut scroll = ui.scroll().w_fill().stick_to_end();
+                                    scroll = if capped_compact {
+                                        scroll.h_fill()
+                                    } else {
+                                        scroll.max_h(history_height)
+                                    };
+                                    let extent = scroll.children(|ui| {
                                             let (_, content) = ui
                                                 .column()
                                                 .w_fill()
@@ -2160,6 +2171,7 @@ impl NotifyApp {
                                     } else if extent > history_height + 0.5 {
                                         ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
                                     }
+                                    });
                                 });
                                 if expanded && can_reply && card.quoted {
                                     ui.row().gap(6.0).children(|ui| {
