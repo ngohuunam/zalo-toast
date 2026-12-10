@@ -2105,8 +2105,13 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
                     .iter()
                     .filter(|(_, n)| n.value() == Some(label.as_str()))
                     .count(),
-                1
+                usize::from(expanded)
             );
+            if !expanded {
+                assert_eq!(tree.nodes.iter().filter(|(_, n)| {
+                    n.value().is_some_and(|value| value.starts_with("Mỹ Hạnh: @Hữu Nam"))
+                }).count(), 1);
+            }
             assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some("2 tin")));
             assert_eq!(app.0.popup_size, size);
             assert_eq!(
@@ -2135,9 +2140,14 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
                 .iter()
                 .filter(|(_, n)| n.value() == Some(label.as_str()))
                 .count(),
-            2,
+            if expanded { 2 } else { 0 },
             "separate messages with the same text must remain separate"
         );
+        if !expanded {
+            assert_eq!(context.accessibility().nodes.iter().filter(|(_, n)| {
+                n.value().is_some_and(|value| value.starts_with("Mỹ Hạnh: @Hữu Nam"))
+            }).count(), 2, "separate messages must retain separate compact previews");
+        }
     }
 }
 

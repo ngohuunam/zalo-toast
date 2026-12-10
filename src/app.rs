@@ -2083,15 +2083,9 @@ impl NotifyApp {
                                                                                     ui.available_width(), ui.font_system(),
                                                                                     cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
                                                                                 );
-                                                                                if preview.text == body.text {
-                                                                                    preview.render(ui, false);
-                                                                                } else {
-                                                                                    // Keep the complete message available to assistive
-                                                                                    // technology while painting the bounded preview.
-                                                                                    ui.add(AccessiblePreview(&preview))
-                                                                                        .aria_role(cpui::accesskit::Role::Group)
-                                                                                        .aria_value(&body.text);
-                                                                                }
+                                                                                // Compact accessibility follows the painted per-message preview;
+                                                                                // only expanded history exposes the complete message value.
+                                                                                preview.render(ui, false);
                                                                             }
                                                                             if actions_shown > 0.0 {
                                                                                 ui.row().absolute().right(0.0).top(action_top)
