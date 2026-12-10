@@ -1776,6 +1776,10 @@ impl NotifyApp {
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
         let dimmed = toast.is_some_and(|t| t.dimmed(presentation_now));
+        // The same seven-second deadline starts fade, width easing and the
+        // one-line preview together, never after the fade has finished.
+        // Bulk highlight restores the normal preview alongside full width.
+        let preview_lines = if dimmed && !highlighted { 1 } else { 3 };
         let theme = ui.theme();
         let content_height = toast.map_or(0.0, |t| t.content_height);
         let focus_editor = toast.is_some_and(|t| t.focus_editor);
@@ -2079,13 +2083,14 @@ impl NotifyApp {
                                                                             if expanded {
                                                                                 body.render(ui, true);
                                                                             } else {
-                                                                                let preview = body.compact(
+                                                                                let preview = body.compact_lines(
                                                                                     ui.available_width(), ui.font_system(),
                                                                                     cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
+                                                                                    preview_lines,
                                                                                 );
                                                                                 // Compact accessibility follows the painted per-message preview;
                                                                                 // only expanded history exposes the complete message value.
-                                                                                preview.render(ui, false);
+                                                                                preview.render_lines(ui, Some(preview_lines));
                                                                             }
                                                                             if actions_shown > 0.0 {
                                                                                 ui.row().absolute().right(0.0).top(action_top)

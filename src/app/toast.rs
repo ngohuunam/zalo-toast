@@ -123,6 +123,11 @@ impl MessageBody {
     /// Preserve style spans across explicit wraps and cuts. CPUI's own clamp uses `…`,
     /// so reserve literal `...` in the same regular/bold fonts that the label draws.
     pub fn compact(&self, width: f32, fonts: &FontSystem, font: Font) -> Self {
+        self.compact_lines(width, fonts, font, 3)
+    }
+
+    pub fn compact_lines(&self, width: f32, fonts: &FontSystem, font: Font, max_lines: usize) -> Self {
+        let max_lines = max_lines.max(1);
         let dots = fonts.measure(font, "...");
         let width = width.max(dots);
         let mut preview = Self::default();
@@ -168,7 +173,7 @@ impl MessageBody {
                     preview.text.push('\n');
                 }
                 lines += 1;
-                if lines == 3 && !self.text[base + end..].trim().is_empty() {
+                if lines == max_lines && !self.text[base + end..].trim().is_empty() {
                     let mut cut = end;
                     while self.width(base + start..base + trim_end(cut), fonts, font) + dots > width
                     {
@@ -188,14 +193,18 @@ impl MessageBody {
                 start = end;
             }
             base += paragraph.len() + 1;
-            if lines >= 3 {
+            if lines >= max_lines {
                 break;
             }
         }
-        self.clone()
+        preview
     }
 
     pub fn render(&self, ui: &mut Ui<'_>, expanded: bool) {
+        self.render_lines(ui, if expanded { None } else { Some(3) });
+    }
+
+    pub fn render_lines(&self, ui: &mut Ui<'_>, max_lines: Option<usize>) {
         let theme = ui.theme();
         let label = ui
             .rich_text::<()>(|t| {
@@ -215,8 +224,8 @@ impl MessageBody {
             })
             .muted()
             .w_fill();
-        if !expanded {
-            label.line_clamp(3);
+        if let Some(lines) = max_lines {
+            label.line_clamp(lines as u32);
         }
     }
 }

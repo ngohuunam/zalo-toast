@@ -2231,6 +2231,42 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
 }
 
 #[test]
+fn idle_one_line_preview_preserves_unicode_and_normal_three_line_mode() {
+    struct Preview(toast::MessageBody, Option<usize>);
+    impl App for Preview {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.0.render_lines(ui, self.1);
+        }
+    }
+    let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+    let theme = dark_theme();
+    let font = cpui::Font::ui(theme.font_size);
+    for text in [
+        "one\ntwo\nthree\nfour".to_string(),
+        "Tiếng Việt 👩‍💻 e\u{301} @Linh ".repeat(30),
+        "漢字👩‍💻e\u{301}".repeat(50),
+    ] {
+        let msg = Message::display_only("", "", "", "Alice", &text, "", true, 0);
+        let original = toast::MessageBody::new(&msg);
+        for width in [84.0, 170.0, 348.0] {
+            let preview = original.compact_lines(width, &fonts, font, 1);
+            assert_eq!(preview.text.lines().count(), 1, "{}", preview.text);
+            assert!(preview.text.ends_with("..."));
+            let render = |clamp| {
+                let mut app = Preview(preview.clone(), clamp);
+                let mut context = static_context();
+                let mut target = Offscreen::new_transparent(width, 100.0, 1.0).unwrap();
+                for _ in 0..3 { context.frame(&mut target, &mut app); }
+                target.snapshot().pixels.to_vec()
+            };
+            assert_eq!(render(Some(1)), render(None), "one-line preview rewrapped");
+            assert_eq!(original.compact(width, &fonts, font).text.lines().count(), 3);
+        }
+        assert_eq!(msg.text, text);
+    }
+}
+
+#[test]
 fn compact_single_long_message_clamps_and_close_does_not_expand() {
     let mut app = popup();
     let long = "line\n".repeat(100);
@@ -3373,6 +3409,35 @@ fn animated_frame(
 fn surface_alpha(target: &Offscreen) -> u32 {
     let image = target.snapshot();
     image.pixels[12 * image.width as usize + image.width as usize / 2] >> 24
+}
+
+#[test]
+fn idle_one_line_starts_with_fade_and_width_at_seven_seconds_and_eases_height() {
+    let start = Instant::now();
+    let mut app = AnimatedCards { app: popup().0, now: start, motion: true, height: 0.0 };
+    app.app.popup_mgr.add(message("one\ntwo\nthree\nfour"));
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+    for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+    animated_frame(&mut app, &mut context, &mut target, start, 6999);
+    assert_static_text(&context.accessibility(), "one\ntwo\nthree...");
+    let full_height = app.app.toasts.items[0].visuals(app.now, true).1;
+    animated_frame(&mut app, &mut context, &mut target, start, 7000);
+    assert_static_text(&context.accessibility(), "one...");
+    assert_eq!(app.app.toasts.items[0].visuals(app.now, true).1, full_height);
+    assert_eq!(app.app.toasts.width_dim(), 0.0);
+    animated_frame(&mut app, &mut context, &mut target, start, 7090);
+    let halfway = app.app.toasts.items[0].visuals(app.now, true).1;
+    assert!(halfway < full_height && halfway > app.app.toasts.items[0].content_height);
+    assert!(app.app.toasts.width_dim() > 0.0 && app.app.toasts.width_dim() < 1.0);
+    for _ in 0..4 { animated_frame(&mut app, &mut context, &mut target, start, 7300); }
+    assert_static_text(&context.accessibility(), "one...");
+    assert_eq!(app.app.toasts.width_dim(), 1.0);
+    assert_eq!(app.app.toasts.items[0].visuals(app.now, true).1, app.app.toasts.items[0].content_height);
+    app.app.toasts.items[0].interact(true, app.now);
+    animated_frame(&mut app, &mut context, &mut target, start, 7316);
+    assert_static_text(&context.accessibility(), "one\ntwo\nthree...");
+    assert!(!app.app.toasts.items[0].expanded);
 }
 
 #[test]
