@@ -416,18 +416,24 @@ impl Transition {
         if self.to != target {
             if range > 1.0 {
                 let distance = (target - self.shown).abs();
-                let reversing =
-                    self.active() && (target - self.shown) * (self.to - self.from) < 0.0;
+                let direction = (target - self.shown) * (self.to - self.from);
+                let reversing = self.active() && direction < 0.0;
+                let continuing = self.active() && direction > 0.0;
                 // A fresh height change (even a small hover delta) gets 180ms.
-                // Reverse only the travelled part, without restarting a full
-                // 180ms clock. Keep the full excursion across repeated reversals.
+                // Measurement can refine the endpoint on later layout passes:
+                // keep that segment's deadline instead of restarting its clock.
+                // Reverse only the travelled part of the full excursion.
                 self.height_excursion = if reversing {
                     self.height_excursion.max(distance)
+                } else if continuing {
+                    self.height_excursion.max((target - self.from).abs())
                 } else {
                     distance
                 };
                 self.height_duration = if distance == 0.0 {
                     0.0
+                } else if continuing {
+                    self.height_duration * (1.0 - self.progress)
                 } else if reversing && self.height_excursion > 0.0 {
                     0.18 * distance / self.height_excursion
                 } else {

@@ -221,10 +221,10 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     app.0.popup_mgr.set_draft(id, "retained draft");
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
-    // Compact cards expose row actions on hover, respecting reply permission.
+    // Compact cards expose row actions on hover only when reply is permitted.
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let compact_actions = context.accessibility();
-    assert!(compact_actions
+    assert!(!compact_actions
         .nodes
         .iter()
         .any(|(_, n)| n.label() == Some("☺")));
@@ -312,7 +312,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     }
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
-    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
     hover_message_row(&mut app, &mut context, &mut target, id, 1);
     let tree = context.accessibility();
@@ -576,12 +576,14 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
                 allowed
             );
         }
-        for label in ["☺", "❤️", "👍", "😆", "😮", "😢", "😡", "✕"] {
-            assert!(
+        for label in ["☺", "❤️", "👍", "😆", "😮", "😢", "😡"] {
+            assert_eq!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
-                "missing {label}"
+                allowed,
+                "reaction control {label}: allowed={allowed}"
             );
         }
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("✕")));
         for label in ["heart", "pray"] {
             assert!(
                 !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),

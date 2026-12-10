@@ -1782,8 +1782,13 @@ impl NotifyApp {
         let spinner_elapsed = presentation_now
             .saturating_duration_since(toast.map_or(presentation_now, |t| t.entered));
         let compact_height = toast.map_or(0.0, |t| t.compact_history_height);
+        // Compact history is a five-lane viewport, not five arbitrarily tall
+        // wrapped messages. Keep the next toast and footer outside that budget.
+        let compact_max_height = history_max_height.min(CONTROL_HOVER_SIZE * 5.0 + 6.0 * 4.0);
         let history_height = if !expanded && compact_height > 0.0 {
-            compact_height.min(history_max_height)
+            compact_height.min(compact_max_height)
+        } else if !expanded {
+            compact_max_height
         } else {
             history_max_height
         };
