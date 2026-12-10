@@ -422,6 +422,10 @@ impl Transition {
     }
 
     fn step(&mut self, target: f32, now: Instant, motion: bool, range: f32) -> f32 {
+        #[cfg(test)]
+        if range > 1.0 {
+            super::tests::hf_f_log(now, format_args!("height.step.before target={target} motion={motion} from={} to={} shown={} progress={} duration_s={} excursion={} elapsed_s={} retarget={}", self.from, self.to, self.shown, self.progress, self.height_duration, self.height_excursion, now.saturating_duration_since(self.last).as_secs_f32(), self.to != target));
+        }
         if self.to != target {
             if range > 1.0 {
                 let distance = (target - self.shown).abs();
@@ -469,6 +473,10 @@ impl Transition {
         };
         self.last = now;
         self.shown = self.from + (self.to - self.from) * cpui::Easing::EaseOut.at(self.progress);
+        #[cfg(test)]
+        if range > 1.0 {
+            super::tests::hf_f_log(now, format_args!("height.step.after from={} to={} shown={} progress={} eased={} duration_s={} remaining_s={} excursion={} active={}", self.from, self.to, self.shown, self.progress, cpui::Easing::EaseOut.at(self.progress), self.height_duration, self.height_duration * (1.0 - self.progress), self.height_excursion, self.active()));
+        }
         self.shown
     }
 

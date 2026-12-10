@@ -1803,6 +1803,8 @@ impl NotifyApp {
         let mut hovered = false;
         let mut editor_resp = None;
         let mut measured_height = 0.0;
+        #[cfg(test)]
+        tests::hf_f_log(presentation_now, format_args!("card.visuals.before id={} expanded={expanded}", card.id));
         let (dim, height, animating) = self
             .toasts
             .items
@@ -1814,6 +1816,8 @@ impl NotifyApp {
         if animating && !highlighted {
             ui.request_repaint();
         }
+        #[cfg(test)]
+        tests::hf_f_log(presentation_now, format_args!("card.begin id={} expanded={expanded} compact_history={compact_height} compact_cap={compact_max_height} history_cap={history_max_height} history_height={history_height} intrinsic_target={content_height} viewport_shown={height} animating={animating} header_h={CONTROL_HOVER_SIZE} inner_padding_each=10 inner_gap=6", card.id));
         ui.key(card.id, |ui| {
             let dim = if highlighted { 0.0 } else { dim };
             let text_opacity = 1.0 - 0.5 * dim;
@@ -2164,6 +2168,8 @@ impl NotifyApp {
                                         });
                                     // Keep an idle cue: CPUI's native scrollbar appears on
                                     // hover/scroll, while every earlier entry stays reachable.
+                                    #[cfg(test)]
+                                    tests::hf_f_log(presentation_now, format_args!("history id={} expanded={expanded} retained_extent={extent} limit={history_height} capped_compact={capped_compact} newest_start={newest_start} newest_height={newest_height} previews_measured={previews_measured} older_cue={} extent_cue={} cue_gap=6", card.id, !expanded && newest_start > 0, !(!expanded && newest_start > 0) && extent > history_height + 0.5));
                                     if !expanded && newest_start > 0 {
                                         ui.text(format!("+{newest_start} tin cũ hơn — cuộn lên"))
                                             .muted();
@@ -2255,6 +2261,8 @@ impl NotifyApp {
             }
         }
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
+            #[cfg(test)]
+            tests::hf_f_log(presentation_now, format_args!("card.measure id={} expanded={expanded} retained_inner={measured_height} previous_target={content_height} viewport_shown={height} newest_height={newest_height} composer_input_rect={:?} retarget={} inner_padding_total=20 inner_gap=6", card.id, editor_resp.as_ref().map(|r| r.rect()), measured_height > 0.0 && (measured_height - content_height).abs() > 0.5));
             if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
                 toast.measure_height(measured_height, presentation_now, motion);
                 ui.request_repaint();
