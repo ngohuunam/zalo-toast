@@ -1,8 +1,10 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.12** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.13** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
+
+## [0.1.13] — 2026-12-10
 
 ### Added — client tự kiểm, không chỉ đợi tín hiệu từ bus (lệnh của chủ sở hữu 2026-12-10)
 
