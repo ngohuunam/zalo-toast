@@ -1746,40 +1746,33 @@ fn send_permanent_and_cancellation() {
 
 #[test]
 fn backoff_bound_stability_and_cancel() {
-    // Part 1: every connection drops immediately -> bounded retries.
+    // Part 1: immediate drops retry beyond the former eight-retry limit,
+    // with bounded jittered delays, until the fake wait observes cancellation.
     let server = start_server(Arc::new(move |_rec: &Recorded, _s: &mut TcpStream| {}));
     let dir = temp_dir("backoff");
     let s = test_session(&server.url, &dir);
     *s.verdict.lock().unwrap() = Some("fit".to_string());
     let delays: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let dl = delays.clone();
-    *s.wait_fn.lock().unwrap() = Box::new(move |_closed: &AtomicBool, d: Duration| {
-        dl.lock().unwrap().push(d);
-        Ok(())
+    *s.wait_fn.lock().unwrap() = Box::new(move |cancelled: &AtomicBool, d: Duration| {
+        let mut delays = dl.lock().unwrap();
+        delays.push(d);
+        if delays.len() == 12 {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        if cancelled.load(Ordering::SeqCst) { Err(()) } else { Ok(()) }
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s
-        .run(&mut on_msg, None, None, None)
-        .expect_err("run must hit the limit");
-    error_code(&err, "RECONNECT_LIMIT");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server.accepts.load(Ordering::SeqCst) < 9 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+    s.run(&mut on_msg, None, None, None).expect("cancelled retries are Ok");
+    assert_eq!(server.accepts.load(Ordering::SeqCst), 12, "attempts");
+    let recorded = delays.lock().unwrap();
+    assert_eq!(recorded.len(), 12);
+    for (attempt, &delay) in recorded.iter().enumerate() {
+        let base = Duration::from_secs((1u64 << attempt.min(5)).min(30));
+        assert!(delay >= base && delay <= (base + base / 4).min(Duration::from_secs(30)),
+            "attempt {attempt}: delay {delay:?} outside jitter/cap bounds");
     }
-    assert_eq!(server.accepts.load(Ordering::SeqCst), 9, "attempts");
-    assert_eq!(
-        *delays.lock().unwrap(),
-        vec![
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(4),
-            Duration::from_secs(8),
-            Duration::from_secs(16),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-        ]
-    );
+    drop(recorded);
     // Cancelled before start: a clean Ok.
     s.cancel_run();
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
@@ -1828,14 +1821,14 @@ fn backoff_bound_stability_and_cancel() {
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
     s2.run(&mut on_msg, None, None, None).expect("stability run");
-    assert_eq!(
-        *delays2.lock().unwrap(),
-        vec![
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(2)
-        ]
-    );
+    let recorded = delays2.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    for (&delay, seconds) in recorded.iter().zip([1, 1, 2]) {
+        let base = Duration::from_secs(seconds);
+        assert!(delay >= base && delay <= base + base / 4,
+            "stable reset: delay {delay:?} outside jitter bounds for {base:?}");
+    }
+    drop(recorded);
     s2.close();
 }
 
