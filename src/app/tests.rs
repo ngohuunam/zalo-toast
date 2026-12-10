@@ -455,7 +455,7 @@ fn fields_restricted(text: &str) -> Message {
 }
 
 #[test]
-fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_legacy_card() {
+fn fields_popup_hides_all_restricted_reply_controls_but_keeps_legacy_card() {
     let mut app = popup();
     let restricted = app.0.popup_mgr.add(fields_restricted("restricted body"));
     app.0.popup_mgr.set_draft(restricted, "keep draft");
@@ -470,7 +470,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
     let mut target = settle(&mut app, &mut context);
     hover_message_row(&mut app, &mut context, &mut target, restricted, 0);
     let tree = context.accessibility();
-    for label in [">", "↶", "Trích dẫn", "−", "Cảm xúc…"] {
+    for label in [">", "↶", "Trích dẫn", "−", "Cảm xúc…", "☺"] {
         assert!(
             !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "unexpected {label}"
@@ -480,7 +480,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_reactions_and_lega
         n.role(),
         cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
     )));
-    for label in ["✕", "☺"] {
+    for label in ["✕"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
             "missing {label}"

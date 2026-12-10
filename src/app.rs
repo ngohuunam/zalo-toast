@@ -1404,7 +1404,7 @@ impl NotifyApp {
                 // The viewport is bounded by the actual window; its CONTENT is
                 // intrinsic/unbounded vertically, so CPUI measures wrapped text,
                 // newlines, editor and error controls instead of guessing lines.
-                ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
                         for toast in &toasts {
                             let progress = if highlighted {
@@ -1731,7 +1731,10 @@ impl NotifyApp {
         // outside its scroll. Use the desktop, never the resized popup height.
         let history_max_height = winutil::work_area(&self.monitor)
             .map_or(240.0, |(_, top, _, bottom)| {
+                // Five fixed 40px action lanes plus their four 6px gaps.
+                // The old desktop fraction could be smaller than that baseline.
                 240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
+                    .max(CONTROL_HOVER_SIZE * 5.0 + 6.0 * 4.0)
             });
         let editor = self
             .editors
@@ -1831,7 +1834,7 @@ impl NotifyApp {
                             .p(10.0)
                             .gap(6.0)
                             .children_with_response(|ui| {
-                                ui.row().w_fill().gap(6.0).children(|ui| {
+                                ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(6.0).children(|ui| {
                                     ui.text(title).font_bold().truncate();
                                     ui.spacer();
                                     if card.message_count > 1 {
@@ -1920,7 +1923,11 @@ impl NotifyApp {
                                                                         .is_some_and(|state| state.status == CardStatus::Sending);
                                                                     let react_key = (card.id, index, 0u8);
                                                                     let reply_key = (card.id, index, 1u8);
-                                                                    if !row_hovered {
+                                                                    if !message.can_reply() && picker_target.as_ref() == Some(message) {
+                                                                        picker_target = None;
+                                                                        picker_left_at.remove(&(card.id, index));
+                                                                    }
+                                                                    if !row_hovered || !message.can_reply() {
                                                                         // The buttons live inside the row:
                                                                         // an unhovered row means unhovered
                                                                         // buttons, whatever last frame said.
@@ -1941,7 +1948,7 @@ impl NotifyApp {
                                                                     // clock pauses while the stack is
                                                                     // highlighted, which is exactly
                                                                     // while the user is dwelling.
-                                                                    if !busy && !sending_reaction {
+                                                                    if !busy && !sending_reaction && message.can_reply() {
                                                                         let dwell_key = (card.id, index);
                                                                         if control_hover.get(&react_key).copied().unwrap_or(false) {
                                                                             react_hover_lost.remove(&dwell_key);
@@ -2000,14 +2007,14 @@ impl NotifyApp {
                                                                             }
                                                                         }
                                                                     }
-                                                                    let row_open = expanded
-                                                                        || row_hovered
+                                                                    let row_open = row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
                                                                     // Hover only reveals actions; it never changes text mode or width.
                                                                     // Reserve the maximum footprint even while actions are hidden.
-                                                                    let actions_w = CONTROL_HOVER_SIZE
-                                                                        + if message.can_reply() { 2.0 + CONTROL_HOVER_SIZE } else { 0.0 };
+                                                                    let actions_w = if message.can_reply() {
+                                                                        CONTROL_HOVER_SIZE * 2.0 + 2.0
+                                                                    } else { 0.0 };
                                                                     let font = cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale);
                                                                     let regular = ui.font_system().metrics(font);
                                                                     let bold = ui.font_system().metrics(font.bold());
@@ -2017,13 +2024,13 @@ impl NotifyApp {
                                                                     let text_top = ((CONTROL_HOVER_SIZE - first_line) / 2.0).max(0.0);
                                                                     let action_top = text_top + first_line / 2.0 - CONTROL_HOVER_SIZE / 2.0;
                                                                     let actions_shown = ui.animate_with(
-                                                                        "message-actions", if row_open { 1.0 } else { 0.0 },
+                                                                        "message-actions", if row_open && message.can_reply() { 1.0 } else { 0.0 },
                                                                         cpui::Motion::new(0.18).ease_out(),
                                                                     );
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
                                                                         if sending_reaction {
                                                                             loading_icon(ui, spinner_elapsed, motion);
-                                                                        } else {
+                                                                        } else if row_open && message.can_reply() {
                                                                             ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
                                                                             if grow_icon_button(ui, control_hover, react_key, "☺", false, false) {
                                                                                 // A plain click sends the
@@ -2033,6 +2040,8 @@ impl NotifyApp {
                                                                                 reaction = Some((message.clone(), DEFAULT_REACTION));
                                                                                 picker_target = None;
                                                                                 picker_left_at.remove(&(card.id, index));
+                                                                                react_hover_since.remove(&(card.id, index));
+                                                                                react_hover_lost.remove(&(card.id, index));
                                                                             }
                                                                             });
                                                                             if message.can_reply() {
@@ -2058,7 +2067,15 @@ impl NotifyApp {
                                                                                     ui.available_width(), ui.font_system(),
                                                                                     cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
                                                                                 );
-                                                                                preview.render(ui, false);
+                                                                                if preview.text == body.text {
+                                                                                    preview.render(ui, false);
+                                                                                } else {
+                                                                                    // Keep the complete message available to assistive
+                                                                                    // technology while painting the bounded preview.
+                                                                                    ui.add(AccessiblePreview(&preview))
+                                                                                        .aria_role(cpui::accesskit::Role::Group)
+                                                                                        .aria_value(&body.text);
+                                                                                }
                                                                             }
                                                                             if actions_shown > 0.0 {
                                                                                 ui.row().absolute().right(0.0).top(action_top)
@@ -2069,10 +2086,13 @@ impl NotifyApp {
                                                                         });
                                                                     expand |= row.clicked() && !react_used;
                                                                     let rect = row.rect();
-                                                                    message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
+                                                                    let previous_rect = message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
                                                                     let hovered_now = ui.pointer().is_some_and(|(px, py)|
                                                                         px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
-                                                                    if row_hovered != hovered_now { ui.request_repaint(); }
+                                                                    // Compare exact hit tests, not the retained hover grace zone.
+                                                                    let was_hovered = previous_rect.is_some_and(|(x, y, w, h)|
+                                                                        ui.pointer().is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h));
+                                                                    if was_hovered != hovered_now { ui.request_repaint(); }
                                                                     if row_open && picker_target.as_ref() == Some(message) {
                                                                         let mut picker_theme = ui.theme();
                                                                         picker_theme.control_height = 30.0;
@@ -2083,6 +2103,8 @@ impl NotifyApp {
                                                                                     if ui.button(reaction_glyph(icon)).clicked() {
                                                                                         react_used = true;
                                                                                         reaction = Some((message.clone(), icon));
+                                                                                        react_hover_since.remove(&(card.id, index));
+                                                                                        react_hover_lost.remove(&(card.id, index));
                                                                                     }
                                                                                 }
                                                                             })
@@ -2354,6 +2376,14 @@ impl NotifyApp {
 /// Last frame's hover state supplies the target. Animate a normalized
 /// 0..1 value so the entire 30..40px transition takes 180ms, not 1.8s.
 /// Only the control bounds grow; labels retain their resting font size.
+struct AccessiblePreview<'a>(&'a toast::MessageBody);
+
+impl cpui::Widget for AccessiblePreview<'_> {
+    fn show(self, ui: &mut Ui<'_>) -> cpui::Response {
+        ui.column().w_fill().children_with_response(|ui| self.0.render(ui, false)).1
+    }
+}
+
 const CONTROL_REST_SIZE: f32 = 30.0;
 const CONTROL_HOVER_SIZE: f32 = 40.0;
 
@@ -2397,17 +2427,9 @@ fn grow_icon_button(
             button.ghost().response()
         }
     });
-    // Hover is the pointer against the button's retained rect (the same
-    // geometry test the message rows use), not the framework's hot
-    // widget: the hot widget flickers for a frame when the button grows
-    // and the surrounding layout shifts, which kept resetting the
-    // react dwell timer that reads this state. The vertical test
-    // carries a margin: the stack's stick-to-end re-pinning shifts the
-    // grown button by up to ~25px between passes, repeatedly landing
-    // its edge exactly on the resting pointer, so an exact test
-    // flickers even with a stationary pointer. The buttons sit side by
-    // side horizontally, so a vertical-only margin cannot bleed into a
-    // neighbour.
+    // Fixed action/header slots keep the button's centre stable as it grows.
+    // Use its actual hit rect: vertical slop can hover the header or another
+    // message's react button and start an unrelated picker dwell.
     let rect = resp.rect();
     // Measure passes report a zero rect for the button; they must not
     // clobber the hover state the dwell timer reads, so only a real
@@ -2416,8 +2438,8 @@ fn grow_icon_button(
         let hovered = ui.pointer().is_some_and(|(px, py)| {
             px >= rect.x
                 && px < rect.x + rect.w
-                && py >= rect.y - 30.0
-                && py < rect.y + rect.h + 30.0
+                && py >= rect.y
+                && py < rect.y + rect.h
         });
         if hover.insert(key, hovered).unwrap_or(false) != hovered {
             ui.request_repaint();
@@ -2446,17 +2468,9 @@ fn grow_text_button(
             button.ghost().response()
         }
     });
-    // Hover is the pointer against the button's retained rect (the same
-    // geometry test the message rows use), not the framework's hot
-    // widget: the hot widget flickers for a frame when the button grows
-    // and the surrounding layout shifts, which kept resetting the
-    // react dwell timer that reads this state. The vertical test
-    // carries a margin: the stack's stick-to-end re-pinning shifts the
-    // grown button by up to ~25px between passes, repeatedly landing
-    // its edge exactly on the resting pointer, so an exact test
-    // flickers even with a stationary pointer. The buttons sit side by
-    // side horizontally, so a vertical-only margin cannot bleed into a
-    // neighbour.
+    // Fixed action/header slots keep the button's centre stable as it grows.
+    // Use its actual hit rect: vertical slop can hover the header or another
+    // message's react button and start an unrelated picker dwell.
     let rect = resp.rect();
     // Measure passes report a zero rect for the button; they must not
     // clobber the hover state the dwell timer reads, so only a real
@@ -2465,8 +2479,8 @@ fn grow_text_button(
         let hovered = ui.pointer().is_some_and(|(px, py)| {
             px >= rect.x
                 && px < rect.x + rect.w
-                && py >= rect.y - 30.0
-                && py < rect.y + rect.h + 30.0
+                && py >= rect.y
+                && py < rect.y + rect.h
         });
         if hover.insert(key, hovered).unwrap_or(false) != hovered {
             ui.request_repaint();

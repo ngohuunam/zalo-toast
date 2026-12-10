@@ -395,6 +395,8 @@ struct Transition {
     progress: f32,
     shown: f32,
     last: Instant,
+    height_excursion: f32,
+    height_duration: f32,
 }
 
 impl Transition {
@@ -405,20 +407,42 @@ impl Transition {
             progress: 1.0,
             shown: value,
             last: now,
+            height_excursion: 0.0,
+            height_duration: 0.18,
         }
     }
 
     fn step(&mut self, target: f32, now: Instant, motion: bool, range: f32) -> f32 {
         if self.to != target {
+            if range > 1.0 {
+                let distance = (target - self.shown).abs();
+                let reversing =
+                    self.active() && (target - self.shown) * (self.to - self.from) < 0.0;
+                // A fresh height change (even a small hover delta) gets 180ms.
+                // Reverse only the travelled part, without restarting a full
+                // 180ms clock. Keep the full excursion across repeated reversals.
+                self.height_excursion = if reversing {
+                    self.height_excursion.max(distance)
+                } else {
+                    distance
+                };
+                self.height_duration = if distance == 0.0 {
+                    0.0
+                } else if reversing && self.height_excursion > 0.0 {
+                    0.18 * distance / self.height_excursion
+                } else {
+                    0.18
+                };
+            }
             self.from = self.shown;
             self.to = target;
             self.progress = 0.0;
             self.last = now;
         }
-        // The card viewport owns height easing. Small height deltas must
-        // still produce intermediate frames; leave the dim clock unchanged.
+        // Height reversal timing is fixed at retarget, not recomputed each frame.
+        // Leave the dim clock and its existing distance-based timing unchanged.
         let duration = if range > 1.0 {
-            0.18
+            self.height_duration
         } else {
             0.18 * (self.to - self.from).abs() / range
         };
