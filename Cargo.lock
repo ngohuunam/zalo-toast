@@ -570,8 +570,8 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.2.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
+version = "0.2.1"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=3ac89d9de3731486b237d6e0e9f94f44f1484bc8#3ac89d9de3731486b237d6e0e9f94f44f1484bc8"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -600,13 +600,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.2.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
+version = "0.2.1"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=3ac89d9de3731486b237d6e0e9f94f44f1484bc8#3ac89d9de3731486b237d6e0e9f94f44f1484bc8"
 
 [[package]]
 name = "cpui-render"
-version = "0.2.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=197900dbde8f5e3500f767746db69e9c72aa7d43#197900dbde8f5e3500f767746db69e9c72aa7d43"
+version = "0.2.1"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=3ac89d9de3731486b237d6e0e9f94f44f1484bc8#3ac89d9de3731486b237d6e0e9f94f44f1484bc8"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -627,6 +627,8 @@ dependencies = [
  "unicode-properties",
  "unicode-segmentation",
  "wasm-bindgen",
+ "wayland-backend",
+ "wayland-client",
  "web-sys",
  "web-time",
  "windows-sys 0.59.0",
@@ -3336,7 +3338,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zrust-notify-cpui"
-version = "0.1.11"
+version = "0.1.14"
 dependencies = [
  "base64",
  "cpui",
