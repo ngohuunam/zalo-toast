@@ -3396,7 +3396,6 @@ struct AnimatedCards {
 
 impl App for AnimatedCards {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        hf_f_log(self.now, format_args!("pass.begin stack_retained={}", self.height));
         let cards = self.app.popup_mgr.snapshot();
         self.app.toasts.sync(&cards, self.now, self.motion);
         let (_, content) = ui
@@ -3411,7 +3410,6 @@ impl App for AnimatedCards {
                 }
             });
         self.height = content.rect().h;
-        hf_f_log(self.now, format_args!("pass.end stack_retained={} outer_padding_each=6 outer_gap=6", self.height));
     }
 }
 
@@ -3424,44 +3422,7 @@ fn animated_frame(
 ) -> bool {
     app.now = start + Duration::from_millis(millis);
     context.input.time = Some(app.now);
-    hf_f_log(app.now, format_args!("frame.begin stack_retained={}", app.height));
-    let repaint = context.frame(target, app).repaint;
-    hf_f_log(app.now, format_args!("frame.end stack_retained={} repaint={repaint}", app.height));
-    if HF_F_TRACE.with(|trace| trace.get().is_some()) {
-        for (id, node) in &context.accessibility().nodes {
-            let text: String = node.value().or(node.label()).unwrap_or("").chars().take(96).collect();
-            hf_f_log(app.now, format_args!("frame.ax id={id:?} role={:?} text={text:?} bounds={:?}", node.role(), node.bounds()));
-        }
-    }
-    repaint
-}
-
-// HF-F: opt-in, thread-local diagnostics; no extra frames or animation samples.
-thread_local! {
-    static HF_F_TRACE: std::cell::Cell<Option<(Instant, u64)>> = const { std::cell::Cell::new(None) };
-}
-
-struct HfFTrace;
-impl HfFTrace {
-    fn begin(start: Instant) -> Self {
-        HF_F_TRACE.with(|trace| trace.set(Some((start, 0))));
-        Self
-    }
-}
-impl Drop for HfFTrace {
-    fn drop(&mut self) {
-        HF_F_TRACE.with(|trace| trace.set(None));
-    }
-}
-
-pub(super) fn hf_f_log(now: Instant, args: std::fmt::Arguments<'_>) {
-    HF_F_TRACE.with(|trace| {
-        if let Some((start, sequence)) = trace.get() {
-            trace.set(Some((start, sequence + 1)));
-            eprintln!("[HF-F seq={sequence} t_ms={:.3}] {args}",
-                now.saturating_duration_since(start).as_secs_f64() * 1000.0);
-        }
-    });
+    context.frame(target, app).repaint
 }
 
 fn surface_alpha(target: &Offscreen) -> u32 {
@@ -3596,7 +3557,6 @@ fn idle_fade_interpolates_both_ways_reverses_on_hover_and_restores_on_arrival() 
 #[test]
 fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     let start = Instant::now();
-    let _trace = HfFTrace::begin(start);
     let mut app = AnimatedCards {
         app: popup().0,
         now: start,
@@ -3622,7 +3582,6 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     }
     let compact = app.height;
     let compact_card = app.app.toasts.items[0].content_height;
-    hf_f_log(app.now, format_args!("baseline compact={compact} compact_card={compact_card} outer_padding_each=6 outer_gap=6"));
     let following_y = |context: &Context| {
         context
             .accessibility()
