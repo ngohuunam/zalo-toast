@@ -2202,7 +2202,9 @@ impl NotifyApp {
                                             // The send control is an icon button at the
                                             // end of the input's own row; collapse
                                             // lives in the card header ("Thu nhỏ").
-                                            ui.row().gap(6.0).children(|ui| {
+                                            // Fill the card width before sharing the remainder with
+                                            // the input; a fit row reduces its fill child to padding.
+                                            ui.row().w_fill().gap(6.0).children(|ui| {
                                                 ui.column().w_fill().children(|ui| {
                                                     let resp = ui
                                                         .text_input(editor)
