@@ -387,7 +387,6 @@ pub fn cancelled_error() -> Error {
 pub const MAX_JSON: usize = 2 << 20;
 pub const MAX_FRAME: usize = 2 << 20;
 pub const MAX_CURSOR: usize = 64 << 10;
-pub const MAX_RECONNECTS: u32 = 8;
 pub const MAX_SEND_ATTEMPTS: usize = 4;
 
 type WaitFn = Box<dyn Fn(&AtomicBool, Duration) -> Result<(), ()> + Send + Sync>;
@@ -540,6 +539,15 @@ impl Session {
         // like Go's context-bound wait in Run.
         let f = self.wait_fn.lock().unwrap();
         f(&self.run_cancelled, d)
+    }
+
+    /// One shared, unbounded retry policy for startup and stream failures.
+    /// Cap after jitter too, and saturate the counter for long-lived sessions.
+    fn wait_reconnect(&self, failures: &mut u32, status: &dyn Fn(&str)) -> Result<(), ()> {
+        let delay = Duration::from_secs((1u64 << (*failures).min(5)).min(30));
+        *failures = failures.saturating_add(1);
+        status(STATUS_RECONNECTING);
+        self.wait(self.jitter(delay).min(Duration::from_secs(30)))
     }
 
     fn wait_send(&self, d: Duration) -> Result<(), ()> {
@@ -707,19 +715,29 @@ impl Session {
                 f(l);
             }
         };
-        let verdict = match self.preflight_with(&client) {
-            Ok(v) => v,
-            Err(e) => {
-                if self.stopped() {
-                    return Ok(());
+        let mut failures: u32 = 0;
+        let verdict = loop {
+            if self.stopped() {
+                return Ok(());
+            }
+            match self.preflight_with(&client) {
+                Ok(v) => break v,
+                Err(e) => {
+                    if self.stopped() || e.is_cancelled() {
+                        return Ok(());
+                    }
+                    if !e.transient {
+                        return Err(e);
+                    }
+                    if self.wait_reconnect(&mut failures, &status).is_err() {
+                        return if self.stopped() { Ok(()) } else { Err(network_error()) };
+                    }
                 }
-                return Err(e);
             }
         };
         if verdict == "degraded" {
             status("The node reports degraded bus health.");
         }
-        let mut failures: u32 = 0;
         loop {
             if self.stopped() {
                 return Ok(());
@@ -743,22 +761,7 @@ impl Session {
                     failures = 0;
                 }
             }
-            if failures >= MAX_RECONNECTS {
-                return Err(Error {
-                    status: 0,
-                    code: "RECONNECT_LIMIT".to_string(),
-                    transient: true,
-                    message: "The bus connection kept failing. Reconnect after checking the node."
-                        .to_string(),
-                });
-            }
-            let mut delay = Duration::from_secs(1u64 << failures.min(31));
-            if delay > Duration::from_secs(30) {
-                delay = Duration::from_secs(30);
-            }
-            failures += 1;
-            status(STATUS_RECONNECTING);
-            if self.wait(self.jitter(delay)).is_err() {
+            if self.wait_reconnect(&mut failures, &status).is_err() {
                 if self.stopped() {
                     return Ok(());
                 }
@@ -1583,3 +1586,156 @@ pub fn load_state_for_test(path: &Path, token: &str) -> Result<DurableState, Err
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reconnect_regression {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    const MANIFEST: &str = r#"{"ok":true,"data":{"format":"zrust-bus-manifest/1","contracts":{"envelope":1,"cursor":"packaged/1"},"verdict":"fit"}}"#;
+
+    struct Node {
+        url: String,
+        calls: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Node {
+        fn new(reply: impl Fn(usize) -> (u16, &'static str, &'static str) + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (count, done) = (calls.clone(), stop.clone());
+            let worker = std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            let mut request = Vec::new();
+                            let mut byte = [0];
+                            while !request.ends_with(b"\r\n\r\n") {
+                                if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                                request.push(byte[0]);
+                            }
+                            let (status, kind, body) = reply(count.fetch_add(1, Ordering::SeqCst));
+                            let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("test listener: {e}"),
+                    }
+                }
+            });
+            Self { url, calls, stop, worker: Some(worker) }
+        }
+    }
+
+    impl Drop for Node {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn session(node: &Node) -> Session {
+        let dir = std::env::temp_dir().join(format!("rb-b-{}-{}", std::process::id(), node.url.rsplit(':').next().unwrap()));
+        let s = Session::new(Options {
+            node_url: node.url.clone(), token: "synthetic-rb-b-token".into(),
+            ..Options::default()
+        }, &dir).unwrap();
+        *s.wait_fn.lock().unwrap() = Box::new(|_, _| Ok(()));
+        *s.jitter_fn.lock().unwrap() = Box::new(|d| d);
+        s
+    }
+
+    #[test]
+    fn preflight_recovers_after_twelve_transient_failures() {
+        let node = Node::new(|n| match n {
+            0..=11 => (503, "application/json", "{}"),
+            12 => (200, "application/json", MANIFEST),
+            _ => (200, "text/event-stream", ""),
+        });
+        let s = session(&node);
+        s.run(&mut |_| Ok(()), Some(&|status| {
+            if status == STATUS_CONNECTED { s.cancel_run(); }
+        }), None, None).unwrap();
+        assert_eq!(node.calls.load(Ordering::SeqCst), 14);
+    }
+
+    #[test]
+    fn receive_recovers_after_twelve_transient_failures() {
+        let node = Node::new(|n| match n {
+            0 => (200, "application/json", MANIFEST),
+            1..=12 => (503, "application/json", "{}"),
+            _ => (200, "text/event-stream", ""),
+        });
+        let s = session(&node);
+        s.run(&mut |_| Ok(()), Some(&|status| {
+            if status == STATUS_CONNECTED { s.cancel_run(); }
+        }), None, None).unwrap();
+        assert_eq!(node.calls.load(Ordering::SeqCst), 14);
+    }
+
+    #[test]
+    fn fatal_preflight_auth_and_contract_are_terminal() {
+        for status in [401, 200] {
+            let node = Node::new(move |_| (status, "application/json", r#"{"ok":true,"data":{}}"#));
+            let s = session(&node);
+            assert!(!s.run(&mut |_| Ok(()), None, None, None).unwrap_err().transient);
+            assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn fatal_receive_auth_is_terminal() {
+        let node = Node::new(|n| if n == 0 {
+            (200, "application/json", MANIFEST)
+        } else { (403, "application/json", "{}") });
+        let s = session(&node);
+        assert!(!s.run(&mut |_| Ok(()), None, None, None).unwrap_err().transient);
+        assert_eq!(node.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancel_and_close_interrupt_real_preflight_backoff() {
+        for close in [false, true] {
+            let node = Node::new(|_| (503, "application/json", "{}"));
+            let s = Arc::new(session(&node));
+            *s.wait_fn.lock().unwrap() = Box::new(default_wait);
+            let cancel = s.clone();
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                if close { cancel.close(); } else { cancel.cancel_run(); }
+            });
+            let started = Instant::now();
+            s.run(&mut |_| Ok(()), None, None, None).unwrap();
+            trigger.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn backoff_caps_jitter_and_saturates_counter() {
+        let node = Node::new(|_| unreachable!());
+        let s = session(&node);
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_, d| { seen.lock().unwrap().push(d); Ok(()) });
+        *s.jitter_fn.lock().unwrap() = Box::new(|d| d + d / 4);
+        let mut failures = 0;
+        for _ in 0..8 { s.wait_reconnect(&mut failures, &|_| {}).unwrap(); }
+        let expected = [1250, 2500, 5000, 10000, 20000, 30000, 30000, 30000];
+        assert_eq!(*delays.lock().unwrap(), expected.map(Duration::from_millis));
+        failures = u32::MAX;
+        s.wait_reconnect(&mut failures, &|_| {}).unwrap();
+        assert_eq!(failures, u32::MAX);
+        assert_eq!(*delays.lock().unwrap().last().unwrap(), Duration::from_secs(30));
+    }
+}
