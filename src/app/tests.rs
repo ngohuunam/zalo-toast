@@ -44,6 +44,70 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
 // Compare the actual retained text bounds and row geometry through all
 // four hover states, at both popup widths and in expanded/compact mode.
 #[test]
+fn compact_layout_budget_includes_action_edges() {
+    assert_eq!(CONTROL_REST_SIZE, 30.0);
+    assert_eq!(CONTROL_HOVER_SIZE, 40.0);
+    assert_eq!(HISTORY_ROW_GAP, 10.0);
+    assert_eq!(HISTORY_ACTION_EDGE, 5.0);
+    assert_eq!(COMPACT_HISTORY_HEIGHT, 200.0);
+}
+
+#[test]
+fn compact_layout_hover_owns_only_its_protruding_action_lane() {
+    let row = (10.0, 20.0, 300.0, 30.0);
+    for y in [15.0, 19.0, 50.0, 54.9] {
+        assert!(message_row_hovered(row, Some((300.0, y)), true));
+        assert!(!message_row_hovered(row, Some((300.0, y)), false));
+        assert!(!message_row_hovered(row, Some((20.0, y)), true));
+    }
+    for y in [14.9, 55.0, 80.0] {
+        assert!(!message_row_hovered(row, Some((300.0, y)), true));
+    }
+    assert!(message_row_hovered(row, Some((20.0, 20.0)), false));
+    assert!(!message_row_hovered(row, None, true));
+    assert!(!message_row_hovered(row, Some((310.0, 30.0)), true));
+}
+
+#[test]
+fn compact_layout_adjacent_action_envelopes_do_not_overlap() {
+    let upper = (0.0, 5.0, 300.0, 30.0);
+    let lower = (0.0, 45.0, 300.0, 30.0);
+    for y in [0.0, 34.0, 39.9, 40.0, 44.0, 79.9] {
+        let a = message_row_hovered(upper, Some((290.0, y)), true);
+        let b = message_row_hovered(lower, Some((290.0, y)), true);
+        assert_ne!(a, b, "each action-edge point belongs to exactly one row");
+    }
+}
+
+#[test]
+fn compact_layout_five_short_rows_use_200px_and_keep_edge_hover() {
+    let mut app = popup();
+    let mut id = 0;
+    for index in 0..5 {
+        id = app.0.popup_mgr.add(Message::display_only(
+            "acct", "room", "Chat", "Alice", "short", &format!("row-{index}"), true, 0,
+        ));
+    }
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert!((app.0.toasts.items[0].compact_history_height - 200.0).abs() < 1.0);
+    let rows = (0..5).map(|i| app.0.message_rows[&(id, i)]).collect::<Vec<_>>();
+    for row in &rows { assert!((row.3 - 30.0).abs() < 1.0); }
+    for pair in rows.windows(2) {
+        assert!((pair[1].1 - pair[0].1 - pair[0].3 - 10.0).abs() < 1.0);
+    }
+    for index in [0, 4] {
+        hover_message_row(&mut app, &mut context, &mut target, id, index);
+        hover_label(&mut app, &mut context, &mut target, "☺");
+        let (x, y, w, h) = app.0.message_rows[&(id, index)];
+        context.input.pointer = Some((x + w - 20.0, if index == 0 { y - 4.0 } else { y + h + 4.0 }));
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        assert_eq!(app.0.frame_hover_row, Some((id, index)));
+        assert!(context.accessibility().nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    }
+}
+
+#[test]
 fn hover_layout_keeps_text_geometry_and_first_line_anchor() {
     for width in [190.0, 380.0] {
         for expanded in [false, true] {

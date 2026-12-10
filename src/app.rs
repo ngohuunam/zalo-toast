@@ -527,23 +527,8 @@ impl NotifyApp {
         self.status = "Đang kiểm tra hợp đồng và quyền truy cập node…".to_string();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            match session.preflight() {
-                Ok(verdict) => {
-                    let text = if verdict == "degraded" {
-                        "node đang degraded — vẫn kết nối"
-                    } else {
-                        "node sẵn sàng"
-                    };
-                    bus.push(AppMsg::Status(
-                        epoch,
-                        format!("Đã kết nối — {}. Đang nhận tin nhắn…", text),
-                    ));
-                }
-                Err(e) => {
-                    bus.push(AppMsg::RunEnded(epoch, Some(e)));
-                    return;
-                }
-            }
+            // The engine owns preflight and transient retries. A separate
+            // one-shot preflight here would strand an offline startup.
             let bus2 = bus.clone();
             let mut on_msg = move |m: Message| -> Result<(), Error> {
                 let (tx, rx) = mpsc::channel::<Result<(), Error>>();
@@ -1731,10 +1716,10 @@ impl NotifyApp {
         // outside its scroll. Use the desktop, never the resized popup height.
         let history_max_height = winutil::work_area(&self.monitor)
             .map_or(240.0, |(_, top, _, bottom)| {
-                // Five fixed 40px action lanes plus their four 6px gaps.
+                // Five stable 30px text rows, four 10px gaps and two 5px edges.
                 // The old desktop fraction could be smaller than that baseline.
                 240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
-                    .max(CONTROL_HOVER_SIZE * 5.0 + 6.0 * 4.0)
+                    .max(COMPACT_HISTORY_HEIGHT)
             });
         let editor = self
             .editors
@@ -1757,7 +1742,7 @@ impl NotifyApp {
         let control_hover = &mut self.control_hover;
         let press_active = self.press_active;
         let press_frozen_row = self.press_frozen_row;
-        let committed_hover_row = self.hover_row;
+
         let frame_hover_row = &mut self.frame_hover_row;
         let mut reaction = None;
         // Set when a react control (picker toggle or a picker icon) is
@@ -1788,7 +1773,7 @@ impl NotifyApp {
         let compact_height = toast.map_or(0.0, |t| t.compact_history_height);
         // Compact history is a five-lane viewport, not five arbitrarily tall
         // wrapped messages. Keep the next toast and footer outside that budget.
-        let compact_max_height = history_max_height.min(CONTROL_HOVER_SIZE * 5.0 + 6.0 * 4.0);
+        let compact_max_height = history_max_height.min(COMPACT_HISTORY_HEIGHT);
         let history_height = if !expanded && compact_height > 0.0 {
             compact_height.min(compact_max_height)
         } else if !expanded {
@@ -1796,7 +1781,7 @@ impl NotifyApp {
         } else {
             history_max_height
         };
-        let mut newest_height = 0.0;
+        let mut newest_height = HISTORY_ACTION_EDGE * 2.0;
         let mut previews_measured = true;
         let mut expand = false;
         let mut collapse = false;
@@ -1894,7 +1879,8 @@ impl NotifyApp {
                                             let (_, content) = ui
                                                 .column()
                                                 .w_fill()
-                                                .gap(6.0)
+                                                .py(HISTORY_ACTION_EDGE)
+                                                .gap(HISTORY_ROW_GAP)
                                                 .children_with_response(|ui| {
                                                     for (index, message) in
                                                         card.messages.iter().enumerate()
@@ -1919,29 +1905,14 @@ impl NotifyApp {
                                                                         press_frozen_row == Some((card.id, index))
                                                                     } else {
                                                                         let rect = message_rows.get(&(card.id, index)).copied();
-                                                                        let hovered = rect.is_some_and(|(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
-                                                                            px >= x && px < x + w && py >= y && py < y + h));
+                                                                        let hovered = rect.is_some_and(|rect|
+                                                                            message_row_hovered(rect, ui.pointer(), message.can_reply()));
                                                                         if hovered {
                                                                             *frame_hover_row = Some((card.id, index));
                                                                         }
-                                                                        // The row that was hovered last frame
-                                                                        // also counts while the pointer is still
-                                                                        // within its rect expanded by the
-                                                                        // re-pinning bounce (~25px): the live
-                                                                        // test flickers as the stack re-pins,
-                                                                        // and keying the open row, its buttons
-                                                                        // and their hover cleanup on the
-                                                                        // flickering signal alone made the
-                                                                        // whole row oscillate — the buttons
-                                                                        // vanished in most passes and the react
-                                                                        // dwell never saw a stable hover. The
-                                                                        // expanded test keeps the term honest:
-                                                                        // a pointer that truly left (a scroll
-                                                                        // jump, or no pointer at all) closes
-                                                                        // the row at once.
-                                                                        hovered || (committed_hover_row == Some((card.id, index))
-                                                                            && rect.is_some_and(|(x, y, w, h)| ui.pointer().is_some_and(|(px, py)|
-                                                                                px >= x && px < x + w && py >= y - 30.0 && py < y + h + 30.0)))
+                                                                        // Own the actual out-of-flow action edge, not a
+                                                                        // broad +/-30px band shared with adjacent rows.
+                                                                        hovered
                                                                     };
                                                                     let sending_reaction = card.reaction_for(message)
                                                                         .is_some_and(|state| state.status == CardStatus::Sending);
@@ -2045,7 +2016,7 @@ impl NotifyApp {
                                                                     let first_line = (regular.ascent + regular.descent)
                                                                         .max(bold.ascent + bold.descent).ceil();
                                                                     let line_height = first_line / ui.theme().text_scale;
-                                                                    let text_top = ((CONTROL_HOVER_SIZE - first_line) / 2.0).max(0.0);
+                                                                    let text_top = ((CONTROL_REST_SIZE - first_line) / 2.0).max(0.0);
                                                                     let action_top = text_top + first_line / 2.0 - CONTROL_HOVER_SIZE / 2.0;
                                                                     let actions_shown = ui.animate_with(
                                                                         "message-actions", if row_open && message.can_reply() { 1.0 } else { 0.0 },
@@ -2080,7 +2051,7 @@ impl NotifyApp {
                                                                     };
                                                                     // Fixed slots eliminate hover-driven row height changes.
                                                                     // The card viewport is the sole owner of intrinsic height easing.
-                                                                    let (_, row) = ui.column().w_fill().min_h(CONTROL_HOVER_SIZE)
+                                                                    let (_, row) = ui.column().w_fill().min_h(CONTROL_REST_SIZE)
                                                                         .pr(actions_w + 4.0).pt(text_top)
                                                                         .line_height(line_height)
                                                                         .children_with_response(|ui| {
@@ -2106,11 +2077,11 @@ impl NotifyApp {
                                                                     expand |= row.clicked() && !react_used;
                                                                     let rect = row.rect();
                                                                     let previous_rect = message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
-                                                                    let hovered_now = ui.pointer().is_some_and(|(px, py)|
-                                                                        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
+                                                                    let hovered_now = message_row_hovered(
+                                                                        (rect.x, rect.y, rect.w, rect.h), ui.pointer(), message.can_reply());
                                                                     // Compare exact hit tests, not the retained hover grace zone.
-                                                                    let was_hovered = previous_rect.is_some_and(|(x, y, w, h)|
-                                                                        ui.pointer().is_some_and(|(px, py)| px >= x && px < x + w && py >= y && py < y + h));
+                                                                    let was_hovered = previous_rect.is_some_and(|rect|
+                                                                        message_row_hovered(rect, ui.pointer(), message.can_reply()));
                                                                     if was_hovered != hovered_now { ui.request_repaint(); }
                                                                     if row_open && picker_target.as_ref() == Some(message) {
                                                                         let mut picker_theme = ui.theme();
@@ -2141,21 +2112,14 @@ impl NotifyApp {
                                                                     }
                                                                 });
                                                             expand |= response.clicked() && !react_used;
-                                                            if !expanded {
-                                                                let rect = response.rect();
-                                                                let hovered_now = ui.pointer().is_some_and(|(px, py)|
-                                                                    px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
-                                                                let previous = message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
-                                                                if hovered_now && previous != Some((rect.x, rect.y, rect.w, rect.h)) {
-                                                                    ui.request_repaint();
-                                                                }
-                                                            }
+                                                            // Keep the text-row rect retained above: the outer
+                                                            // response may also include an open reaction picker.
                                                             if !expanded && index >= newest_start {
                                                                 let height = response.rect().h;
                                                                 previews_measured &= height > 0.0;
                                                                 newest_height += height
                                                                     + if index > newest_start {
-                                                                        6.0
+                                                                        HISTORY_ROW_GAP
                                                                     } else {
                                                                         0.0
                                                                     };
@@ -2409,6 +2373,28 @@ impl cpui::Widget for AccessiblePreview<'_> {
 
 const CONTROL_REST_SIZE: f32 = 30.0;
 const CONTROL_HOVER_SIZE: f32 = 40.0;
+const HISTORY_ROW_GAP: f32 = 10.0;
+const HISTORY_ACTION_EDGE: f32 = (CONTROL_HOVER_SIZE - CONTROL_REST_SIZE) / 2.0;
+const COMPACT_HISTORY_HEIGHT: f32 =
+    CONTROL_REST_SIZE * 5.0 + HISTORY_ROW_GAP * 4.0 + HISTORY_ACTION_EDGE * 2.0;
+
+fn message_row_hovered(
+    (x, y, w, h): (f32, f32, f32, f32),
+    pointer: Option<(f32, f32)>,
+    can_reply: bool,
+) -> bool {
+    pointer.is_some_and(|(px, py)| {
+        let in_row = px >= x && px < x + w && py >= y && py < y + h;
+        // Only the reserved action lane owns the 5px protrusions. Adjacent
+        // 30px rows have a 10px gap, so their 40px targets never overlap.
+        let in_actions = can_reply
+            && px >= (x + w - (CONTROL_HOVER_SIZE * 2.0 + 2.0)).max(x)
+            && px < x + w
+            && py >= y - HISTORY_ACTION_EDGE
+            && py < y + h + HISTORY_ACTION_EDGE;
+        in_row || in_actions
+    })
+}
 
 fn animated_control_size(
     ui: &mut Ui<'_>,
