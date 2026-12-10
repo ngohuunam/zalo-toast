@@ -41,6 +41,70 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
     }
 }
 
+// Compare the actual retained text bounds and row geometry through all
+// four hover states, at both popup widths and in expanded/compact mode.
+#[test]
+fn hover_layout_keeps_text_geometry_and_first_line_anchor() {
+    for width in [190.0, 380.0] {
+        for expanded in [false, true] {
+            let mut app = popup();
+            let id = app.0.popup_mgr.add(message("First line\nsecond line\nthird line\nfourth line"));
+            app.0.toasts.sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
+            app.0.toasts.items[0].expanded = expanded;
+            let mut context = static_context();
+            let mut target = Offscreen::new_transparent(width, 1600.0, 1.0).unwrap();
+            for _ in 0..8 { context.frame(&mut target, &mut app); }
+            let text_bounds = |context: &Context| {
+                let tree = context.accessibility();
+                tree.nodes.iter().filter_map(|(_, n)| {
+                    let value = n.value().or(n.label())?;
+                    if n.role() == cpui::accesskit::Role::Label && value.contains("First") {
+                        Some((value.to_owned(), n.bounds().unwrap()))
+                    } else { None }
+                }).collect::<Vec<_>>()
+            };
+            let before = text_bounds(&context);
+            assert!(!before.is_empty(), "message text must be observed");
+            let row = app.0.message_rows[&(id, 0)];
+            hover_message_row(&mut app, &mut context, &mut target, id, 0);
+            assert_eq!(before, text_bounds(&context));
+            assert_eq!(row, app.0.message_rows[&(id, 0)]);
+            let button_bounds = |context: &Context| {
+                context.accessibility().nodes.iter()
+                    .find(|(_, n)| n.label() == Some("☺"))
+                    .and_then(|(_, n)| n.bounds()).unwrap()
+            };
+            let rest = button_bounds(&context);
+            assert_eq!(rest.y1 - rest.y0, 30.0);
+            let text = before[0].1;
+            // Explicit line height uses the maximum regular/bold font metrics.
+            struct FirstLine(f32);
+            impl App for FirstLine {
+                fn ui(&mut self, ui: &mut Ui<'_>) {
+                    let font = cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale);
+                    let regular = ui.font_system().metrics(font);
+                    let bold = ui.font_system().metrics(font.bold());
+                    self.0 = (regular.ascent + regular.descent).max(bold.ascent + bold.descent).ceil();
+                }
+            }
+            let mut probe = FirstLine(0.0);
+            static_context().frame(&mut target, &mut probe);
+            let line = probe.0;
+            assert!(((rest.y0 + rest.y1) / 2.0 - (text.y0 + line as f64 / 2.0)).abs() < 1.0);
+            hover_label(&mut app, &mut context, &mut target, "☺");
+            assert_eq!(before, text_bounds(&context));
+            assert_eq!(row, app.0.message_rows[&(id, 0)]);
+            let grown = button_bounds(&context);
+            assert_eq!(grown.y1 - grown.y0, 40.0);
+            assert_eq!(rest.y0 + rest.y1, grown.y0 + grown.y1);
+            context.input.pointer = None;
+            for _ in 0..4 { context.frame(&mut target, &mut app); }
+            assert_eq!(before, text_bounds(&context));
+            assert_eq!(row, app.0.message_rows[&(id, 0)]);
+        }
+    }
+}
+
 #[test]
 fn media_rows_expose_react_and_reply_on_hover() {
     let mut app = popup();

@@ -225,6 +225,20 @@ impl MessageBody {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hover_layout_small_height_eases_and_reverses_without_snap() {
+        let now = Instant::now();
+        let mut height = Transition::new(100.0, now);
+        assert_eq!(height.step(110.0, now, true, 200.0), 100.0);
+        let midway = now + Duration::from_millis(90);
+        let shown = height.step(110.0, midway, true, 200.0);
+        assert!(shown > 100.0 && shown < 110.0);
+        assert_eq!(height.step(100.0, midway, true, 200.0), shown);
+        let reversed = height.step(100.0, midway + Duration::from_millis(90), true, 200.0);
+        assert!(reversed > 100.0 && reversed < shown);
+        assert_eq!(height.step(100.0, midway + Duration::from_millis(180), true, 200.0), 100.0);
+    }
+
     fn width_stack(now: Instant) -> ToastStack {
         let manager = zrust_notify_cpui::cards::Manager::new(None);
         manager.show_demo();
@@ -401,7 +415,13 @@ impl Transition {
             self.progress = 0.0;
             self.last = now;
         }
-        let duration = 0.18 * (self.to - self.from).abs() / range;
+        // The card viewport owns height easing. Small height deltas must
+        // still produce intermediate frames; leave the dim clock unchanged.
+        let duration = if range > 1.0 {
+            0.18
+        } else {
+            0.18 * (self.to - self.from).abs() / range
+        };
         self.progress = if motion && duration > 0.0 {
             (self.progress + now.saturating_duration_since(self.last).as_secs_f32() / duration)
                 .min(1.0)

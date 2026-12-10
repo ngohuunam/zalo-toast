@@ -1882,9 +1882,9 @@ impl NotifyApp {
                                                                 .w_fill()
                                                                 .children_with_response(|ui| {
                                                                     // Retain row geometry: parent responses arrive after
-                                                                    // their children. Hover opens the row in place —
-                                                                    // full text plus the small action column, in
-                                                                    // flow — so no overlay can spill onto neighbours.
+                                                                    // their children. Hover reveals actions inside a
+                                                                    // permanently reserved lane, keeping text geometry
+                                                                    // identical before, during and after hover.
                                                                     // While a press is held, the open row is
                                                                     // the pre-press snapshot, not the live
                                                                     // pointer position (see popup_ui_at).
@@ -2004,12 +2004,27 @@ impl NotifyApp {
                                                                         || row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
-                                                                    let react_size = control_size(control_hover, react_key);
-                                                                    let reply_size = control_size(control_hover, reply_key);
+                                                                    // Hover only reveals actions; it never changes text mode or width.
+                                                                    // Reserve the maximum footprint even while actions are hidden.
+                                                                    let actions_w = CONTROL_HOVER_SIZE
+                                                                        + if message.can_reply() { 2.0 + CONTROL_HOVER_SIZE } else { 0.0 };
+                                                                    let font = cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale);
+                                                                    let regular = ui.font_system().metrics(font);
+                                                                    let bold = ui.font_system().metrics(font.bold());
+                                                                    let first_line = (regular.ascent + regular.descent)
+                                                                        .max(bold.ascent + bold.descent).ceil();
+                                                                    let line_height = first_line / ui.theme().text_scale;
+                                                                    let text_top = ((CONTROL_HOVER_SIZE - first_line) / 2.0).max(0.0);
+                                                                    let action_top = text_top + first_line / 2.0 - CONTROL_HOVER_SIZE / 2.0;
+                                                                    let actions_shown = ui.animate_with(
+                                                                        "message-actions", if row_open { 1.0 } else { 0.0 },
+                                                                        cpui::Motion::new(0.18).ease_out(),
+                                                                    );
                                                                     let mut render_actions = |ui: &mut Ui<'_>| {
                                                                         if sending_reaction {
                                                                             loading_icon(ui, spinner_elapsed, motion);
-                                                                        } else if row_hovered {
+                                                                        } else {
+                                                                            ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
                                                                             if grow_icon_button(ui, control_hover, react_key, "☺", false, false) {
                                                                                 // A plain click sends the
                                                                                 // default reaction at once:
@@ -2019,38 +2034,45 @@ impl NotifyApp {
                                                                                 picker_target = None;
                                                                                 picker_left_at.remove(&(card.id, index));
                                                                             }
-                                                                            if message.can_reply() && grow_icon_button(ui, control_hover, reply_key, "↶", false, false) {
-                                                                                quote_target = Some(message.clone());
-                                                                                expand = true;
+                                                                            });
+                                                                            if message.can_reply() {
+                                                                                ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
+                                                                                    if grow_icon_button(ui, control_hover, reply_key, "↶", false, false) {
+                                                                                        quote_target = Some(message.clone());
+                                                                                        expand = true;
+                                                                                    }
+                                                                                });
                                                                             }
                                                                         }
                                                                     };
-                                                                    if row_open {
-                                                                        let actions_w = react_size
-                                                                            + if message.can_reply() { 2.0 + reply_size } else { 0.0 };
-                                                                        let actions_h = if message.can_reply() {
-                                                                            react_size.max(reply_size)
-                                                                        } else {
-                                                                            react_size
-                                                                        };
-                                                                        let (_, row) = ui.row().w_fill().gap(4.0).children_with_response(|ui| {
-                                                                            ui.column().w_fill().children(|ui| body.render(ui, true));
-                                                                            ui.row().w(actions_w).h(actions_h).gap(2.0).disabled(busy).children(&mut render_actions);
+                                                                    // Fixed slots eliminate hover-driven row height changes.
+                                                                    // The card viewport is the sole owner of intrinsic height easing.
+                                                                    let (_, row) = ui.column().w_fill().min_h(CONTROL_HOVER_SIZE)
+                                                                        .pr(actions_w + 4.0).pt(text_top)
+                                                                        .line_height(line_height)
+                                                                        .children_with_response(|ui| {
+                                                                            if expanded {
+                                                                                body.render(ui, true);
+                                                                            } else {
+                                                                                let preview = body.compact(
+                                                                                    ui.available_width(), ui.font_system(),
+                                                                                    cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
+                                                                                );
+                                                                                preview.render(ui, false);
+                                                                            }
+                                                                            if actions_shown > 0.0 {
+                                                                                ui.row().absolute().right(0.0).top(action_top)
+                                                                                    .w(actions_w).h(CONTROL_HOVER_SIZE).gap(2.0)
+                                                                                    .opacity(actions_shown).disabled(busy || !row_open)
+                                                                                    .children(&mut render_actions);
+                                                                            }
                                                                         });
-                                                                        expand |= row.clicked() && !react_used;
-                                                                        let rect = row.rect();
-                                                                        message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
-                                                                        let hovered_now = ui.pointer().is_some_and(|(px, py)|
-                                                                            px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
-                                                                        if row_hovered != hovered_now { ui.request_repaint(); }
-                                                                    } else {
-                                                                        let preview = body.compact(
-                                                                            ui.available_width(),
-                                                                            ui.font_system(),
-                                                                            cpui::Font::ui(ui.theme().font_size),
-                                                                        );
-                                                                        preview.render(ui, false);
-                                                                    }
+                                                                    expand |= row.clicked() && !react_used;
+                                                                    let rect = row.rect();
+                                                                    message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
+                                                                    let hovered_now = ui.pointer().is_some_and(|(px, py)|
+                                                                        px >= rect.x && px < rect.x + rect.w && py >= rect.y && py < rect.y + rect.h);
+                                                                    if row_hovered != hovered_now { ui.request_repaint(); }
                                                                     if row_open && picker_target.as_ref() == Some(message) {
                                                                         let mut picker_theme = ui.theme();
                                                                         picker_theme.control_height = 30.0;
@@ -2329,18 +2351,29 @@ impl NotifyApp {
 // presentation clock, so bulk-hover freezes it alongside the other transitions.
 /// The toast's small controls rest at 30px so they stay out of the
 /// way, and grow to 40px while hovered so they stay easy to hit.
-/// The size comes from last frame's hover state, so it is stable
-/// within a frame; a hover change requests a repaint so the resize
-/// lands on the next one.
+/// Last frame's hover state supplies the target. Animate a normalized
+/// 0..1 value so the entire 30..40px transition takes 180ms, not 1.8s.
+/// Only the control bounds grow; labels retain their resting font size.
 const CONTROL_REST_SIZE: f32 = 30.0;
 const CONTROL_HOVER_SIZE: f32 = 40.0;
 
-fn control_size(hover: &HashMap<(u64, usize, u8), bool>, key: (u64, usize, u8)) -> f32 {
-    if hover.get(&key).copied().unwrap_or(false) {
-        CONTROL_HOVER_SIZE
+fn animated_control_size(
+    ui: &mut Ui<'_>,
+    hover: &HashMap<(u64, usize, u8), bool>,
+    key: (u64, usize, u8),
+    kind: &'static str,
+) -> f32 {
+    let target = if hover.get(&key).copied().unwrap_or(false) {
+        1.0
     } else {
-        CONTROL_REST_SIZE
-    }
+        0.0
+    };
+    let progress = ui.animate_with(
+        ("toast-control-grow", kind, key),
+        target,
+        cpui::Motion::new(0.18).ease_out(),
+    );
+    CONTROL_REST_SIZE + (CONTROL_HOVER_SIZE - CONTROL_REST_SIZE) * progress
 }
 
 fn grow_icon_button(
@@ -2351,10 +2384,10 @@ fn grow_icon_button(
     primary: bool,
     disabled: bool,
 ) -> bool {
-    let size = control_size(hover, key);
+    let size = animated_control_size(ui, hover, key, "icon");
     let mut theme = ui.theme();
     theme.control_height_sm = size;
-    theme.font_size_sm = if size > CONTROL_REST_SIZE { 24.0 } else { 17.0 };
+    theme.font_size_sm = 17.0;
     theme.spacing = 0.0;
     let resp = ui.with_theme(theme, |ui| {
         let button = ui.button(label).small().w(size).disabled(disabled);
@@ -2401,12 +2434,9 @@ fn grow_text_button(
     primary: bool,
     disabled: bool,
 ) -> bool {
-    let size = control_size(hover, key);
+    let size = animated_control_size(ui, hover, key, "text");
     let mut theme = ui.theme();
     theme.control_height_sm = size;
-    if size > CONTROL_REST_SIZE {
-        theme.font_size_sm = 18.0;
-    }
     theme.spacing = 0.0;
     let resp = ui.with_theme(theme, |ui| {
         let button = ui.button(label).small().disabled(disabled);
