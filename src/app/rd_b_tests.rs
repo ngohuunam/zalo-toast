@@ -16,7 +16,7 @@ fn rd_b_bounds(
 
 fn rd_b_input(context: &Context) -> cpui::accesskit::Rect {
     rd_b_bounds(context, |node| {
-        node.role() == cpui::accesskit::Role::TextInput
+        node.role() == cpui::accesskit::Role::MultilineTextInput
     })
 }
 

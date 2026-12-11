@@ -25,7 +25,10 @@ fn rd_a_assert_composer(app: &Popup, context: &Context, id: u64, expected: bool)
             .accessibility()
             .nodes
             .iter()
-            .any(|(_, node)| { node.role() == cpui::accesskit::Role::TextInput }),
+            .any(|(_, node)| matches!(node.role(),
+                cpui::accesskit::Role::TextInput
+                    | cpui::accesskit::Role::MultilineTextInput
+                    | cpui::accesskit::Role::PasswordInput)),
         expected,
         "body reading must never create a reply input"
     );

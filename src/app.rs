@@ -2376,14 +2376,17 @@ impl NotifyApp {
                                                         } else {
                                                             "Trả lời".to_owned()
                                                         };
-                                                        let quote = if card.err.is_empty() {
-                                                            quote
-                                                        } else {
-                                                            format!("Không gửi được: {} — Bản nháp vẫn giữ; {}", card.err, quote)
-                                                        };
-                                                        // Source quotes/errors may contain hard breaks;
-                                                        // chip presentation is always one line, metadata is not edited.
-                                                        ui.text(quote.replace(['\r', '\n'], " ")).muted().truncate();
+                                                        // Keep raw errors separately accessible: combining and
+                                                        // flattening them with the quote loses upstream detail.
+                                                        // Both native labels share the existing single chip lane.
+                                                        ui.row().w_fill().h(24.0).gap(4.0).children(|ui| {
+                                                            if !card.err.is_empty() {
+                                                                ui.text(&card.err).text_color(theme.danger)
+                                                                    .line_clamp(1).truncate().w_fill();
+                                                            }
+                                                            ui.text(quote.replace(['\r', '\n'], " "))
+                                                                .muted().truncate().w_fill();
+                                                        });
                                                     });
                                                     let mut chip_theme = ui.theme();
                                                     chip_theme.control_height = 24.0;

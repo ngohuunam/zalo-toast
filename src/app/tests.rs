@@ -540,9 +540,10 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         .iter()
         .find(|(node_id, _)| *node_id == reacted_tree.focus)
         .map(|(_, n)| n.role());
-    assert_ne!(
-        focused_role,
-        Some(cpui::accesskit::Role::TextInput),
+    assert!(
+        !matches!(focused_role, Some(cpui::accesskit::Role::TextInput
+            | cpui::accesskit::Role::MultilineTextInput
+            | cpui::accesskit::Role::PasswordInput)),
         "reacting must not focus the composer"
     );
     click_label(&mut app, &mut context, &mut target, "Alice: first body");
@@ -594,7 +595,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     let editor_before_reply = tree.nodes.iter()
-        .find(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
+        .find(|(_, n)| n.role() == cpui::accesskit::Role::MultilineTextInput)
         .map(|(node_id, _)| *node_id)
         .expect("reply composer must remain accessible beneath row actions");
     click_label(&mut app, &mut context, &mut target, "↶");
@@ -612,7 +613,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         .iter()
         .find(|(node_id, _)| *node_id == replied_tree.focus)
         .expect("reply action should focus the composer");
-    assert_eq!(focused.1.role(), cpui::accesskit::Role::TextInput);
+    assert_eq!(focused.1.role(), cpui::accesskit::Role::MultilineTextInput);
     assert_eq!(focused.0, editor_before_reply, "quoting must retain the editor identity");
     let composer_bounds = focused.1.bounds().expect("composer bounds");
     let composer_width = composer_bounds.x1 - composer_bounds.x0;
@@ -760,7 +761,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_legacy_card() {
     }
     assert!(!tree.nodes.iter().any(|(_, n)| matches!(
         n.role(),
-        cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
+        cpui::accesskit::Role::TextInput | cpui::accesskit::Role::MultilineTextInput | cpui::accesskit::Role::PasswordInput
     )));
     for label in ["✕"] {
         assert!(
@@ -802,7 +803,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_legacy_card() {
             .iter()
             .filter(|(_, n)| matches!(
                 n.role(),
-                cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
+                cpui::accesskit::Role::TextInput | cpui::accesskit::Role::MultilineTextInput | cpui::accesskit::Role::PasswordInput
             ))
             .count(),
         1
@@ -853,7 +854,7 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         let inputs = tree
             .nodes
             .iter()
-            .filter(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
+            .filter(|(_, n)| n.role() == cpui::accesskit::Role::MultilineTextInput)
             .count();
         assert_eq!(
             app.0.reaction_pickers.contains_key(&id), allowed,
@@ -2397,8 +2398,15 @@ fn open_popup_reply(
     click_label(app, context, target, "↶");
     for _ in 0..3 { context.frame(target, app); }
     assert!(app.0.composer_open.contains(&id));
-    assert!(context.accessibility().nodes.iter()
-        .any(|(_, node)| node.placeholder() == Some("Trả lời…")));
+    let draft = &app.0.popup_mgr.snapshot()[0].draft;
+    assert!(context.accessibility().nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::MultilineTextInput
+            && if draft.is_empty() {
+                node.placeholder() == Some("Trả lời…")
+            } else {
+                node.value() == Some(draft.as_str())
+            }
+    }), "reply must expose its native multiline editor and exact draft/placeholder");
 }
 
 #[test]
@@ -3485,7 +3493,7 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             "typography sample must be fully inside the render target: {bounds:?}");
         if expanded {
             let &(x, y, w, h) = app.0.composer_overlay_rects.get(&id)
-                .expect("expanded history must retain its floating composer");
+                .expect("explicit reply must retain its footer composer");
             assert!(bounds.x1 <= x as f64 || bounds.x0 >= (x + w) as f64
                 || bounds.y1 <= y as f64 || bounds.y0 >= (y + h) as f64,
                 "typography sample must not be occluded by composer: {bounds:?}, {:?}",
@@ -3553,6 +3561,13 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             );
             target = settle(&mut app, &mut context);
             assert!(!app.0.composer_open.contains(&id));
+            // Reading changes the retained scroll viewport and may anchor at
+            // newest. Re-expose the typography source before replying to it.
+            let (hx, hy, hw, hh) = app.0.history_viewports[&id];
+            context.input.pointer = Some((hx + hw / 2.0, hy + hh - 2.0));
+            context.input.scroll_began = true;
+            context.input.scroll = -100_000.0;
+            for _ in 0..3 { context.frame(&mut target, &mut app); }
             open_popup_reply(&mut app, &mut context, &mut target, id, 0);
             context.input.pointer = None;
             target = settle(&mut app, &mut context);
@@ -4065,7 +4080,7 @@ fn rendered_card_control_labels(context: &Context, app: &AnimatedCards, id: u64)
     let &(x, y, w, h) = app.app.picker_card_rects.get(&id).expect("card surface");
     context.accessibility().nodes.iter().filter_map(|(_, node)| {
         let is_input = matches!(node.role(),
-            cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput);
+            cpui::accesskit::Role::TextInput | cpui::accesskit::Role::MultilineTextInput | cpui::accesskit::Role::PasswordInput);
         let label = node.label().unwrap_or("");
         if !is_input && ![">", "↶", "☺", "Trích dẫn", "Cảm xúc…",
             "❤️", "👍", "😆", "😮", "😢", "😡"].contains(&label) {
@@ -4439,6 +4454,7 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     };
     let compact_next = following_y(&context);
     app.app.toasts.items[0].expanded = true;
+    app.app.toasts.items[0].read_messages = app.app.popup_mgr.snapshot()[0].messages.to_vec();
     app.app.toasts.items[0].focus_editor = true;
     for ms in (16..=64).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
@@ -4449,6 +4465,7 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     assert!(opening > compact && opening < expanded_target, "height snapped on expansion: compact={compact}, opening={opening}, target={expanded_target}");
     assert!(opening_next > compact_next);
     app.app.toasts.items[0].expanded = false;
+    app.app.toasts.items[0].read_messages.clear();
     let mut closing = Vec::new();
     for ms in (80..=192).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
@@ -4465,6 +4482,7 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     );
 
     app.app.toasts.items[0].expanded = true;
+    app.app.toasts.items[0].read_messages = app.app.popup_mgr.snapshot()[0].messages.to_vec();
     app.app.toasts.items[0].focus_editor = true;
     for ms in (208..=704).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
@@ -4474,6 +4492,13 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     assert!(
         (following_y(&context) - compact_next - f64::from(expanded_target - compact)).abs() < 1.0
     );
+    // Reading and reply are separate layers. Seed the editor explicitly
+    // here; real reply-action behavior has dedicated renderer tests.
+    app.app.composer_open.insert(id);
+    app.app.toasts.items[0].focus_editor = true;
+    for _ in 0..8 {
+        animated_frame(&mut app, &mut context, &mut target, start, 704);
+    }
     let focus = context.accessibility().focus;
     context.input.text.push_str("animation draft");
     animated_frame(&mut app, &mut context, &mut target, start, 720);
@@ -4498,6 +4523,7 @@ fn card_height_animates_layout_reversals_and_keeps_following_toast_and_draft() {
     let expanded = app.height;
     let expanded_next = following_y(&context);
     app.app.toasts.items[0].expanded = false;
+    app.app.toasts.items[0].read_messages.clear();
     for ms in (1120..=1184).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
     }
@@ -4544,12 +4570,14 @@ fn reduced_motion_snaps_card_fade_and_height_without_waiting_for_time() {
         animated_frame(&mut app, &mut context, &mut target, start, 7000);
         assert!((25..=27).contains(&surface_alpha(&target)));
         app.app.toasts.items[0].expanded = true;
+        app.app.toasts.items[0].read_messages = app.app.popup_mgr.snapshot()[0].messages.to_vec();
         for _ in 0..8 {
             animated_frame(&mut app, &mut context, &mut target, start, 7000);
         }
         assert_eq!(surface_alpha(&target), 255);
         assert!(app.height > compact + 40.0);
         app.app.toasts.items[0].expanded = false;
+        app.app.toasts.items[0].read_messages.clear();
         for _ in 0..8 {
             animated_frame(&mut app, &mut context, &mut target, start, 7000);
         }
@@ -5028,7 +5056,7 @@ fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_mes
             .filter(|(_, node)| {
                 matches!(
                     node.role(),
-                    cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput
+                    cpui::accesskit::Role::TextInput | cpui::accesskit::Role::MultilineTextInput | cpui::accesskit::Role::PasswordInput
                 )
             })
             .map(|(_, node)| node)
