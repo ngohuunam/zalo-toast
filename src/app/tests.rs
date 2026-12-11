@@ -448,6 +448,22 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
     hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    // The row's left edge can overlap a left-clamped floating action. A
+    // resting-size assertion needs row hover without actual button hover.
+    let action_bounds: Vec<_> = context.accessibility().nodes.iter()
+        .filter(|(_, n)| matches!(n.label(), Some("☺" | "↶")))
+        .filter_map(|(_, n)| n.bounds())
+        .collect();
+    let &(x, y, w, h) = app.0.message_rows.get(&(id, 1)).unwrap();
+    let resting_pointer = (1..20).map(|step| (x + w * step as f32 / 20.0, y + h / 2.0))
+        .find(|&(px, py)| action_bounds.iter().all(|b|
+            (px as f64) < b.x0 - 6.0 || (px as f64) > b.x1 + 6.0
+                || (py as f64) < b.y0 - 6.0 || (py as f64) > b.y1 + 6.0))
+        .expect("row must have a non-action hover point");
+    context.input.pointer = Some(resting_pointer);
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
     let tree = context.accessibility();
     for label in ["☺", "↶"] {
         let actions: Vec<_> = tree
@@ -2665,8 +2681,12 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         let mgr = Arc::new(Manager::with_actions(Some(reply), None));
         let mut app = popup();
         app.0.popup_mgr = mgr.clone();
+        // The send indicator is a 30px paint-only overlay, not an extra row.
+        // Give it a real two-line history viewport: a one-line viewport may
+        // legitimately omit it rather than cover the header or grow the card.
+        let quote_body = "quote body\nsecond quote line";
         let mut original =
-            Message::display_only("acct", "conv", "Chat", "Alice", "quote body", "1", false, 0);
+            Message::display_only("acct", "conv", "Chat", "Alice", quote_body, "1", false, 0);
         original.cli_msg_id = "cli-original".into();
         original.owner_uid = "sender".into();
         original.quote_msg_type = Some(1);
@@ -2688,8 +2708,17 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
         assert_eq!(app.0.popup_size.1, expanded_height,
-            "hiding a zero-footprint composer must not resize a one-line history");
-        assert_loading_icon_without_sending_text(&context.accessibility());
+            "hiding a zero-footprint composer must not resize the history");
+        let loading_tree = context.accessibility();
+        assert_loading_icon_without_sending_text(&loading_tree);
+        let spinner = loading_tree.nodes.iter()
+            .find(|(_, node)| node.value() == Some("◴"))
+            .unwrap().1.bounds().unwrap();
+        let &(x, y, w, h) = app.0.history_viewports.get(&id).unwrap();
+        assert!(spinner.x0 >= x as f64 && spinner.y0 >= y as f64
+            && spinner.x1 <= (x + w) as f64 && spinner.y1 <= (y + h) as f64,
+            "send indicator must stay inside existing history: {spinner:?}, {:?}",
+            (x, y, w, h));
         assert!(!context
             .accessibility()
             .nodes
@@ -2697,7 +2726,7 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
             .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
         // Revisiting/hovering and attempting to open/dismiss cannot expose a
         // second send or discard the manager/editor buffers while in flight.
-        click_label(&mut app, &mut context, &mut target, "quote body");
+        click_label(&mut app, &mut context, &mut target, quote_body);
         assert!(!app.0.toasts.items[0].expanded);
         click_label(&mut app, &mut context, &mut target, "✕");
         assert_eq!(mgr.snapshot()[0].status, CardStatus::Sending);
@@ -2720,7 +2749,7 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         assert_eq!(card.err, error);
         let tree = context.accessibility();
         assert_static_text(&tree, error);
-        assert_static_text(&tree, "Trích dẫn Alice: quote body");
+        assert_static_text(&tree, &format!("Trích dẫn Alice: {quote_body}"));
         assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(">")));
         assert!(!tree.nodes.iter().any(|(_, n)| n.value() == Some("◴")));
     }
@@ -3072,7 +3101,17 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
     let mut msg = Message::display_only("acct", "room", "Nhóm", "Alice", text, "1", true, 0);
     let start = text.find('@').unwrap();
     msg.mentions = vec![start..start + "@Nguyễn Thị An".len()];
-    app.0.popup_mgr.add(msg.clone());
+    let id = app.0.popup_mgr.add(msg.clone());
+    // Expansion opens a floating composer. Keep the typography sample on the
+    // first row of a five-row history, above that overlay, instead of counting
+    // pixels covered by the composer on a single-message card.
+    for index in 2..=5 {
+        let mut following = msg.clone();
+        following.text = format!("following {index}");
+        following.message_id = index.to_string();
+        following.mentions.clear();
+        app.0.popup_mgr.add(following);
+    }
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     for expanded in [false, true] {
@@ -3085,6 +3124,18 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             .unwrap();
         let bounds = node.1.bounds().unwrap();
         let image = target.snapshot();
+        assert!(bounds.x0 >= 0.0 && bounds.y0 >= 0.0
+            && bounds.x1 <= image.width as f64
+            && bounds.y1 <= image.height as f64,
+            "typography sample must be fully inside the render target: {bounds:?}");
+        if expanded {
+            let &(x, y, w, h) = app.0.composer_overlay_rects.get(&id)
+                .expect("expanded history must retain its floating composer");
+            assert!(bounds.x1 <= x as f64 || bounds.x0 >= (x + w) as f64
+                || bounds.y1 <= y as f64 || bounds.y0 >= (y + h) as f64,
+                "typography sample must not be occluded by composer: {bounds:?}, {:?}",
+                (x, y, w, h));
+        }
         let theme = dark_theme();
         let accent = image
             .pixels
@@ -3145,6 +3196,7 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
                 &mut target,
                 "Alice: Chào @Nguyễn Thị An!",
             );
+            context.input.pointer = None;
             target = settle(&mut app, &mut context);
         }
     }

@@ -1420,7 +1420,7 @@ impl NotifyApp {
                 // The viewport is bounded by the actual window; its CONTENT is
                 // intrinsic/unbounded vertically, so CPUI measures wrapped text,
                 // newlines, editor and error controls instead of guessing lines.
-                ui.scroll().w_fill().h_fill().children(|ui| {
+                let (_, stack_scroll) = ui.scroll().w_fill().h_fill().children_with_response(|ui| {
                     let (_, content) = ui.column().w_fill().gap(6.0).children_with_response(|ui| {
                         for toast in &toasts {
                             let progress = if highlighted {
@@ -1451,6 +1451,13 @@ impl NotifyApp {
                     });
                     stack_height = content.rect().h;
                 });
+                // Expanding installs a fresh, mode-keyed history scroller.
+                // Retire the compact stack's wheel offset at that handoff;
+                // otherwise it can leave the new history's first row above
+                // the window even when its own scroll offset is zero.
+                if toasts.len() == 1 && toasts[0].expanded && toasts[0].focus_editor {
+                    ui.set_scroll_offset(&stack_scroll, 0.0);
+                }
                 // Reserve the footer slot even with no actions so a single
                 // toast stays at the same desktop anchor as the bottom of a stack.
                 let (_, footer) = ui
@@ -1777,6 +1784,16 @@ impl NotifyApp {
         }
         let composer_visible = self.composer_open.contains(&card.id);
         let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
+        // A floating picker owns the pointer above the history beneath it.
+        // Otherwise a later row can reveal an action overlay on release and
+        // steal the picker click after an arrival adds that row.
+        let picker_pointer_owner = picker_target.as_ref().and_then(|target| {
+            card.messages.iter().position(|message| message == target)
+                .filter(|index| ui.pointer().is_some_and(|pointer| {
+                    self.picker_overlay_rects.get(&(card.id, *index))
+                        .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                }))
+        });
         let message_rows = &mut self.message_rows;
         let action_overlay_rects = &mut self.action_overlay_rects;
         let picker_overlay_rects = &mut self.picker_overlay_rects;
@@ -1952,7 +1969,9 @@ impl NotifyApp {
                                                                     // While a press is held, the open row is
                                                                     // the pre-press snapshot, not the live
                                                                     // pointer position (see popup_ui_at).
-                                                                    let row_hovered = if press_active {
+                                                                    let row_hovered = if picker_pointer_owner.is_some_and(|owner| owner != index) {
+                                                                        false
+                                                                    } else if press_active {
                                                                         press_frozen_row == Some((card.id, index))
                                                                     } else {
                                                                         let rect = message_rows.get(&(card.id, index)).copied();
@@ -2144,7 +2163,7 @@ impl NotifyApp {
                                                                                         });
                                                                                     } else {
                                                                                         ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
-                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, react_key, "☺", false, false);
+                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, react_key, "☺", false, busy || !action_enabled);
                                                                                             if hit_rect.2 > 0.0 && hit_rect.3 > 0.0 { action_button_rects.push(hit_rect); }
                                                                                             if clicked {
                                                                                                 react_used = true;
@@ -2156,7 +2175,7 @@ impl NotifyApp {
                                                                                             }
                                                                                         });
                                                                                         ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
-                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, reply_key, "↶", false, false);
+                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, reply_key, "↶", false, busy || !action_enabled);
                                                                                             if hit_rect.2 > 0.0 && hit_rect.3 > 0.0 { action_button_rects.push(hit_rect); }
                                                                                             if clicked {
                                                                                                 quote_target = Some(message.clone());
@@ -2321,7 +2340,10 @@ impl NotifyApp {
                 }
             }
         }
-        let composer_visible = composer_visible || open_composer;
+        // The picker is modal over the floating editor, not over history.
+        // Keep the draft/editor state, but retire the later-painted editor's
+        // hit targets while choosing a reaction so it cannot consume the click.
+        let composer_visible = (composer_visible || open_composer) && picker_target.is_none();
         let composer_alpha = ui.animate_with(
             ("reply-composer-overlay", card.id),
             if composer_visible { 1.0 } else { 0.0 },
@@ -2345,7 +2367,8 @@ impl NotifyApp {
                 overlay_h,
                 bounds,
             );
-            let (_, response) = ui
+            let (_, response) = ui.key(("composer-overlay", card.id), |ui| {
+            ui
                 .overlay(Place::At(overlay_x, overlay_y))
                 .w(overlay_w)
                 .opacity(composer_alpha)
@@ -2388,6 +2411,10 @@ impl NotifyApp {
                                     }
                                 });
                             }
+                            // Quote chips appear on the pass after opening reply.
+                            // Keep the editor's identity independent of that optional row,
+                            // otherwise the focus request targets the old unquoted input.
+                            ui.key("composer-editor", |ui| {
                             ui.row().w_fill().gap(6.0).children(|ui| {
                                 ui.column().w_fill().children(|ui| {
                                     let input_state = ui.input();
@@ -2430,12 +2457,14 @@ impl NotifyApp {
                                     send = true;
                                 }
                             });
+                            });
                             if !card.err.is_empty() {
                                 ui.text(card.err.clone());
                                 ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
                             }
-                        });
-                });
+                        })
+                })
+            });
             let rect = response.rect();
             self.composer_overlay_rects
                 .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
@@ -2738,7 +2767,7 @@ fn grow_icon_button(
     // clobber the hover state the dwell timer reads, so only a real
     // laid-out rect updates it.
     if rect.w > 0.0 && rect.h > 0.0 {
-        let hovered = ui.pointer().is_some_and(|(px, py)| {
+        let hovered = !disabled && ui.pointer().is_some_and(|(px, py)| {
             px >= rect.x
                 && px < rect.x + rect.w
                 && py >= rect.y
