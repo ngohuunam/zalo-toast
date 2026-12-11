@@ -148,7 +148,7 @@ pub struct Options {
     pub trust_private_http: bool,
 }
 
-/// Per-message delivery advisory, not an app-side permission cache.
+/// Node-supplied delivery advisory; Manager may retain false per conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Interaction {
     pub can_reply: Option<bool>,
@@ -222,13 +222,37 @@ pub struct Message {
     pub is_group: bool,
     pub timestamp: i64,
     pub interaction: Option<Interaction>,
+    /// An advisory-bearing replay updates existing UI metadata only.
+    pub(crate) advisory_update_only: bool,
     route: String,
     route_account: String,
     route_conversation: String,
     namespace: String,
 }
 
+/// Same isolation boundary as card aggregation; includes node/session routing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ConversationKey {
+    account: String,
+    conversation: String,
+    group: bool,
+    namespace: String,
+    route: String,
+    route_account: String,
+    route_conversation: String,
+}
+
 impl Message {
+    pub(crate) fn conversation_key(&self) -> Option<ConversationKey> {
+        if self.account.is_empty() || self.conversation_id.is_empty() { return None; }
+        Some(ConversationKey {
+            account: self.account.clone(), conversation: self.conversation_id.clone(),
+            group: self.is_group, namespace: self.namespace.clone(),
+            route: self.route.clone(), route_account: self.route_account.clone(),
+            route_conversation: self.route_conversation.clone(),
+        })
+    }
+
     /// Unknown or malformed advisory data is fail-open for reply presentation.
     pub fn can_reply(&self) -> bool {
         self.interaction.as_ref().and_then(|i| i.can_reply) != Some(false)
@@ -295,6 +319,7 @@ impl Message {
             timestamp,
             interaction: None,
             route: route.to_string(),
+            advisory_update_only: false,
             route_account,
             route_conversation,
             namespace,
@@ -347,6 +372,7 @@ impl Message {
             timestamp,
             interaction: None,
             route: String::new(),
+            advisory_update_only: false,
             route_account: String::new(),
             route_conversation: String::new(),
             namespace: String::new(),

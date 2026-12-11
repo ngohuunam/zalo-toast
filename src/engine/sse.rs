@@ -435,7 +435,11 @@ impl Session {
             let st = self.state.lock().unwrap();
             st.seen.contains(&key)
         };
-        if exists {
+        // Deliver explicit, granted advisory replays as metadata, not arrivals.
+        let replay_advisory = self.interaction_granted.load(super::Ordering::SeqCst)
+            && env.get("extra").and_then(|v| v.get("interaction"))
+                .and_then(|v| v.get("can_reply")).and_then(Value::as_bool).is_some();
+        if exists && !replay_advisory {
             return self.acknowledge(cursor, "");
         }
         let mut text = string_field(&msg, "content");
@@ -498,6 +502,7 @@ impl Session {
             message.quote_msg_type = Some(1);
         }
         message.mentions = mentions;
+        message.advisory_update_only = exists;
         if on_message(message).is_err() {
             return Err(failure(
                 "DELIVERY",

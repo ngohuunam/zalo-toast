@@ -15,6 +15,151 @@ fn row_message(id: &str) -> Message {
 }
 
 #[test]
+fn cr_b_cold_first_false_next_updates_history_targets_and_future_unknown() {
+    let m = Manager::new(None);
+    let first = row_message("cold-first");
+    let id = m.add(first.clone());
+    m.set_draft(id, "keep exact draft");
+    m.set_quote_message(id, &first);
+    assert!(m.snapshot()[0].message.can_reply());
+    let before = m.snapshot().remove(0);
+    let mut next = row_message("warm-false");
+    next.interaction = Some(interaction(Some(false)));
+    assert_eq!(m.add(next), id);
+    let card = m.snapshot().remove(0);
+    assert!(!card.messages[0].can_reply(), "cold first must inherit conversation false");
+    assert!(!card.quote_message().can_reply());
+    assert_eq!(card.draft, before.draft);
+    assert_eq!(card.draft_revision, before.draft_revision);
+    assert_eq!(card.message_count, 2);
+    assert!(m.begin_send(id).is_none());
+    m.add(row_message("future-unknown"));
+    let card = m.snapshot().remove(0);
+    assert!(card.messages.iter().all(|msg| !msg.can_reply()));
+    assert!(!card.message.can_reply());
+    assert_eq!(card.message_count, 3);
+    assert_eq!(card.draft, before.draft);
+}
+
+#[test]
+fn cr_b_false_isolated_by_account_conversation_and_kind_unknown_fails_open() {
+    let m = Manager::new(None);
+    for (account, room, group) in [("acct", "a", true), ("acct", "b", true),
+        ("other", "a", true), ("acct", "a", false)] {
+        m.add(conversation_message(account, room, group, "Sender"));
+    }
+    assert!(m.snapshot().iter().all(|c| c.message.can_reply()));
+    let mut locked = conversation_message("acct", "a", true, "Sender");
+    locked.message_id = "false-next".into();
+    locked.interaction = Some(interaction(Some(false)));
+    m.add(locked);
+    let cards = m.snapshot();
+    assert!(cards[0].messages.iter().all(|msg| !msg.can_reply()));
+    assert!(cards[1..].iter().all(|c| c.messages.iter().all(Message::can_reply)));
+}
+
+#[test]
+fn cr_b_metadata_replay_keeps_count_draft_and_dismissal_but_seeds_future() {
+    let m = Manager::new(None);
+    let first = row_message("replayed");
+    let id = m.add(first.clone());
+    m.set_draft(id, "retained");
+    let mut update = first;
+    update.advisory_update_only = true;
+    update.interaction = Some(interaction(Some(false)));
+    m.add(update.clone());
+    let card = m.snapshot().remove(0);
+    assert_eq!(card.message_count, 1);
+    assert_eq!(card.draft, "retained");
+    assert!(!card.message.can_reply());
+    m.dismiss(id);
+    assert_eq!(m.add(update), 0);
+    assert!(m.snapshot().is_empty());
+    m.add(row_message("new-after-dismiss"));
+    assert!(!m.snapshot()[0].message.can_reply(), "dismiss must retain session cache");
+    m.clear();
+    m.add(row_message("new-session"));
+    assert!(m.snapshot()[0].message.can_reply(), "disconnect clear resets cache");
+}
+
+#[test]
+fn cr_b_missing_row_metadata_refreshes_retained_card_without_arrival_or_resurrection() {
+    let m = Manager::new(None);
+    let first = row_message("retained");
+    let id = m.add(first.clone());
+    m.set_draft(id, "retained draft");
+    let changes = Arc::new(AtomicU64::new(0));
+    let counter = changes.clone();
+    m.set_on_change(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+    let mut update = row_message("dismissed-row");
+    update.advisory_update_only = true;
+    update.interaction = Some(interaction(Some(false)));
+    assert_eq!(m.add(update), 0);
+    let card = m.snapshot().remove(0);
+    assert!(!card.message.can_reply());
+    assert_eq!(card.message.message_id, first.message_id);
+    assert_eq!(card.message_count, 1);
+    assert_eq!(card.messages.len(), 1);
+    assert_eq!(card.draft, "retained draft");
+    assert_eq!(changes.load(Ordering::SeqCst), 1, "metadata must repaint existing toast");
+    m.dismiss_all_except_sending();
+    assert!(m.snapshot().is_empty());
+    m.add(row_message("after-bulk-dismiss"));
+    assert!(!m.snapshot()[0].message.can_reply());
+}
+
+#[test]
+fn cr_a_late_advisory_updates_existing_message_without_arrival_or_draft_loss() {
+    let m = Manager::new(None);
+    let mut msg = row_message("late");
+    let id = m.add(msg.clone());
+    m.set_draft(id, "keep draft");
+    m.set_quote_message(id, &msg);
+    assert!(m.snapshot()[0].message.can_reply());
+    msg.interaction = Some(interaction(Some(false)));
+    assert_eq!(m.add(msg), id);
+    let card = m.snapshot().remove(0);
+    assert_eq!(card.message_count, 1);
+    assert_eq!(card.messages.len(), 1);
+    assert_eq!(card.draft, "keep draft");
+    assert!(!card.message.can_reply(), "late explicit false must update latest snapshot");
+    assert!(!card.messages[0].can_reply(), "late explicit false must update history");
+    assert!(!card.quote_message().can_reply(), "pinned composer target must update");
+    assert!(m.begin_send(id).is_none());
+}
+
+#[test]
+fn cr_a_advisory_replay_preserves_identity_and_does_not_resurrect_dismissed_cards() {
+    let m = Manager::new(None);
+    let first = row_message("first-advisory");
+    let id = m.add(first.clone());
+    let second = row_message("second-advisory");
+    m.add(second.clone());
+    let mut update = first.clone();
+    update.interaction = Some(interaction(Some(false)));
+    update.advisory_update_only = true;
+    update.text = "must not overwrite content".into();
+    assert_eq!(m.add(update.clone()), id);
+    let card = m.snapshot().remove(0);
+    assert!(!card.messages[0].can_reply());
+    assert_eq!(card.messages[0].text, first.text);
+    // CR-B extends the false to other retained rows of this conversation.
+    assert!(!card.messages[1].can_reply());
+    assert!(!card.message.can_reply());
+    assert_eq!(card.message_count, 2);
+    // Missing advisory in an ordinary duplicate must not erase known false.
+    m.add(first);
+    assert!(!m.snapshot()[0].messages[0].can_reply());
+    m.dismiss(id);
+    assert_eq!(m.add(update.clone()), 0);
+    assert!(m.snapshot().is_empty());
+    let other_id = m.add(second);
+    assert_eq!(m.add(update), 0, "same conversation but missing row stays dismissed");
+    assert_eq!(m.snapshot()[0].id, other_id);
+    assert_eq!(m.snapshot()[0].message_count, 1);
+}
+
+#[test]
 fn row_quote_target_survives_arrivals_preserves_draft_and_changes_retry_identity() {
     let m = Manager::new(None);
     let first = row_message("first");
@@ -94,8 +239,10 @@ fn row_quote_permissions_use_target_and_reject_foreign_or_modified_messages() {
     assert!(!m.snapshot()[0].quoted);
     m.set_quote_message(id, &allowed);
     m.set_quote_message(id, &locked);
-    assert_eq!(m.snapshot()[0].quote_message(), &allowed);
-    assert_eq!(m.begin_send(id).unwrap().0, allowed);
+    // CR-B: an old unknown row cannot bypass the conversation's explicit false.
+    assert!(!m.snapshot()[0].quoted);
+    assert!(!m.snapshot()[0].quote_message().can_reply());
+    assert!(m.begin_send(id).is_none());
     assert_eq!(m.snapshot()[0].draft, "retained");
 }
 

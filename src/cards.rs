@@ -8,11 +8,12 @@
 //! click anywhere can lose a draft — cards leave only through an
 //! explicit dismiss, a successful send, the card cap, or Clear.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::engine::{Error, Message};
+use crate::engine::{ConversationKey, Error, Interaction, Message};
 
 /// MaxCards bounds the visible stack. When a new card would exceed it,
 /// the oldest card is dropped and counted in Overflow.
@@ -215,6 +216,8 @@ pub struct Alert {
 
 struct Inner {
     cards: Vec<Card>,
+    /// False-only delivery advisory, scoped to this connection lifetime.
+    reply_advisories: HashMap<ConversationKey, Interaction>,
     health_alert: Option<Alert>,
     link_alert: Option<Alert>,
     next_id: u64,
@@ -280,6 +283,7 @@ impl Manager {
             defer_completion: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
+                reply_advisories: HashMap::new(),
                 health_alert: None,
                 link_alert: None,
                 next_id: 0,
@@ -522,13 +526,39 @@ impl Manager {
         wakes.into_iter().min()
     }
 
-    fn add_inner(&self, msg: Message, demo: bool) -> u64 {
+    fn add_inner(&self, mut msg: Message, demo: bool) -> u64 {
         let id = {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
                 return 0;
             }
             if !demo {
+                // Cold first arrivals fail open until a node-supplied false.
+                // Update metadata only; count remains the arrival/timer signal.
+                let mut advisory_changed = false;
+                if let Some(key) = msg.conversation_key() {
+                    if !msg.can_reply() {
+                        g.reply_advisories.insert(key.clone(), msg.interaction.clone().unwrap());
+                    }
+                    if let Some(advisory) = g.reply_advisories.get(&key).cloned() {
+                        msg.interaction = Some(advisory.clone());
+                        for card in &mut g.cards {
+                            if card.demo || !card.message.same_conversation(&msg) { continue; }
+                            let mut refresh = |target: &mut Message| {
+                                if target.interaction.as_ref() != Some(&advisory) {
+                                    target.interaction = Some(advisory.clone());
+                                    advisory_changed = true;
+                                }
+                            };
+                            refresh(&mut card.message);
+                            for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                            if let Some(target) = &mut card.quote_target { refresh(target); }
+                            if let Some(target) = &mut card.attempted_quote_message { refresh(target); }
+                            if let Some(target) = &mut card.react_message { refresh(target); }
+                            for reaction in &mut card.reactions { refresh(&mut reaction.message); }
+                        }
+                    }
+                }
                 if let Some(card) = g
                     .cards
                     .iter_mut()
@@ -537,7 +567,32 @@ impl Manager {
                     if !msg.message_id.is_empty()
                         && card.messages.iter().any(|m| m.message_id == msg.message_id)
                     {
-                        return card.id;
+                        // Advisory only: retain original content, counts and drafts.
+                        let explicit = msg.interaction.as_ref().and_then(|i| i.can_reply).is_some();
+                        let mut updated = advisory_changed;
+                        let mut refresh = |target: &mut Message| {
+                            if explicit && target.message_id == msg.message_id
+                                && target.interaction != msg.interaction
+                            {
+                                target.interaction = msg.interaction.clone();
+                                updated = true;
+                            }
+                        };
+                        refresh(&mut card.message);
+                        for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                        if let Some(target) = &mut card.quote_target { refresh(target); }
+                        if let Some(target) = &mut card.attempted_quote_message { refresh(target); }
+                        if let Some(target) = &mut card.react_message { refresh(target); }
+                        for reaction in &mut card.reactions { refresh(&mut reaction.message); }
+                        let id = card.id;
+                        drop(g);
+                        if updated { self.changed(); }
+                        return id;
+                    }
+                    if msg.advisory_update_only {
+                        drop(g);
+                        if advisory_changed { self.changed(); }
+                        return 0;
                     }
                     Arc::make_mut(&mut card.messages).push(msg.clone());
                     card.message = msg;
@@ -548,6 +603,8 @@ impl Manager {
                     return id;
                 }
             }
+            // Metadata replays must not resurrect dismissed cards.
+            if msg.advisory_update_only { return 0; }
             while g.cards.len() >= MAX_CARDS {
                 g.cards.remove(0);
                 g.overflow += 1;
@@ -969,6 +1026,7 @@ impl Manager {
         {
             let mut g = self.inner.lock().unwrap();
             g.cards.clear();
+            g.reply_advisories.clear();
             g.health_alert = None;
             g.link_alert = None;
             g.overflow = 0;
@@ -996,6 +1054,7 @@ impl Manager {
             let mut g = self.inner.lock().unwrap();
             g.closed = true;
             g.cards.clear();
+            g.reply_advisories.clear();
             g.health_alert = None;
             g.link_alert = None;
             g.overflow = 0;

@@ -123,15 +123,17 @@ Khi được cấp, frame message có thể mang trường **ở cấp envelope*
 
 | Dữ liệu | Hành vi app |
 | --- | --- |
-| `interaction` được granted và message có `can_reply=false` | Không dựng ô reply của thẻ/tin đó, áp dụng cả gửi thường và quote. |
-| Không có `extra`/`interaction`, không có dấu false hợp lệ, hoặc `can_reply=true` | Dựng reply bình thường; vắng dữ kiện là chưa biết hoặc bình thường, không suy là bị cấm. |
+| `interaction` được granted và message có `can_reply=false` | Decision A: không dựng react, reply, picker hoặc composer của chính tin đó, áp dụng cả gửi thường và quote. |
+| Không có `extra`/`interaction`, không có dấu false hợp lệ, hoặc `can_reply=true` | Fail-open nếu conversation chưa có false trong cache phiên; unknown không xoá false đã biết. |
 | `interaction` không được granted | Bỏ tín hiệu này cho quyết định reply và giữ hành vi hiện tại. |
 | `reason`: `group_locked`, `not_member`, `counterpart_blocked` | Dùng hiển thị/gỡ lỗi; không tự suy vai hoặc trạng thái hội thoại từ chuỗi lý do. |
 | `basis`: `group_state`, `send_error` | Chỉ phục vụ hiển thị/gỡ lỗi; không đổi hành vi dựa trên basis. |
 
-Đây là dữ liệu **phân phối theo subscription**, không phải payload tin chuẩn hay state nhóm phía client. Giữ advisory cùng tin nhận được; thẻ gom không được lấy dấu của một entry làm state cấm cho mọi entry khác. Khi chọn tin cũ cho quote phải dùng đúng advisory của tin đó; không đổi target hoặc vứt draft đang soạn khi có incoming. Chi tiết chuyển layout khi thẻ đang có draft cần được kiểm GUI, bảo toàn text/chip ngay cả khi ô reply tạm không dựng.
+Đây là dữ liệu **phân phối theo subscription**, không phải payload tin chuẩn hay state nhóm tự suy phía client. CR-B: false hợp lệ từ node áp cho mọi entry hiện có và tương lai của đúng conversation (account + conversation + kind + namespace/route); không lan sang conversation/account/node khác. Không đổi target hoặc vứt draft đang soạn khi có incoming. Chi tiết chuyển layout khi thẻ đang có draft cần được kiểm GUI, bảo toàn text/chip ngay cả khi ô reply tạm không dựng.
 
-**Tuyệt đối không tự duy trì state nhóm:** không theo dõi `update_setting`, không suy role, không học/cache/persist group lock hoặc lỗi 119, không thêm API group-state hay vòng đồng bộ. Không gọi API tiền kiểm phía app. `extra` chỉ là advisory hiển thị; preflight lúc gửi của node vẫn có thẩm quyền.
+**Không tự suy state nhóm:** không theo dõi `update_setting`, không suy role, không học/cache lỗi 119, không persist group lock, không thêm API group-state hay vòng đồng bộ. Ngoại lệ CR-B chỉ cache false advisory do node phân phối trong phiên; không tạo true. Không gọi API tiền kiểm phía app. `extra` chỉ là advisory hiển thị; preflight lúc gửi của node vẫn có thẩm quyền.
+
+CR-A giữ đường replay **cùng identity tin** với advisory boolean hợp lệ đã granted. CR-B bổ sung cache false theo conversation trước bước dedupe; false từ tin tiếp theo cũng cập nhật tin cold-first và mọi bản sao target. Không thay nội dung, tăng count hoặc reset timer cho metadata replay, không xoá draft hay hồi sinh card đã dismiss. Unknown không xoá false. Cache giữ qua dismiss/cap/Tắt hết (`dismiss_all_except_sending`), xoá bởi `Manager.clear` khi disconnect/session-ended hoặc user đóng cửa sổ popup, và `close`; không persist. Giữ false đến hết phiên vì contract node hiện chỉ phát false, không có tín hiệu mở lại đáng tin: nếu quyền mở lại trong cùng phiên, app vẫn ẩn đến khi kết nối lại. Chưa từng có false vẫn fail-open, kể cả tin khoá duy nhất cold-miss. Expand/history chỉ đọc snapshot, không có API refresh; tất cả advisory đi qua cùng cache `Manager.add`.
 
 ### 4.2. Lỗi 119 và ranh giới với advisory
 
@@ -139,7 +141,7 @@ Khi được cấp, frame message có thể mang trường **ở cấp envelope*
 - Khi gửi thật, Zalo từ chối **đồng bộ ngay tại lượt gửi** bằng mã **119**: **“Xin lỗi! Hiện tại tôi không muốn nhận tin nhắn.”** Node bọc thành **502 `API_ERROR`** với nguyên văn câu đó.
 - Không chờ SSE lỗi hoặc self-echo để kết luận: theo thí nghiệm ghi trong issue, tin không giao, không self-echo và không có frame về hai phía.
 - Thẻ giữ text đã gõ và quote nếu có, hiện nguyên văn lỗi, có nút **Gửi lại**. Retry dùng cùng operation/idem nếu ý định chưa đổi; không cache lỗi 119, nên sau khi được gỡ chặn, retry phải có thể đi được.
-- Node chỉ học `counterpart_blocked` sau lượt gửi 119 của thread và có thể đóng `can_reply=false` lên các frame sau. App tiêu thụ dấu đó theo §4.1, không tự sửa advisory của các tin trước và không xoá draft/lối gửi lại của thao tác lỗi đã giữ.
+- Node chỉ học `counterpart_blocked` sau lượt gửi 119 của thread và có thể đóng `can_reply=false` lên các frame sau. App chỉ cache khi nhận false từ node theo §4.1, không học từ lỗi gửi. Draft/operation giữ nguyên dù composer tạm ẩn.
 - Mô tả bong bóng lỗi/dấu chấm than trên client Zalo chính thức trong issue là tin cộng đồng chưa kiểm chứng; không dùng làm bằng chứng nghiệm thu GUI. Thiết kế app dựa trên hành vi API đã ghi nhận.
 
 ### 4.3. Ánh xạ lỗi trên thẻ
@@ -165,7 +167,7 @@ Không thay nguyên văn `message` bằng lời giải thích chung làm mất n
 | Bỏ/đổi target | Đóng palette không đổi composer. | Bỏ/đổi quote giữ text; ý định khác tạo operation mới khi gửi. |
 | Thành công/lỗi | Pending/success/error tại entry; không clear card/draft/quote. | Chỉ clear snapshot gửi thành công chưa bị sửa; lỗi giữ nháp/quote và retry theo §4. |
 | Thiếu metadata | Giải thích action không khả dụng, không đổi sang tin khác. | Giữ message và draft, không gửi quote thiếu ID hoặc âm thầm gửi thường. |
-| Advisory `can_reply=false` hợp lệ | Không suy rằng react cũng bị cấm; issue chỉ quy định ẩn reply. | Không dựng ô reply cho tin đó; giữ dữ liệu đang soạn, không tạo cache cấm hội thoại. |
+| Advisory `can_reply=false` hợp lệ | Decision A: không dựng react/picker của mọi entry cùng conversation đã có false. | Không dựng reply/composer; giữ dữ liệu đang soạn, cache chỉ trong phiên theo §4.1. |
 | Dismiss/Tắt hết/cap/reconnect trong flight | Bỏ completion stale, không làm sống lại card. | Bỏ completion stale; không xoá/khôi phục draft hoặc selection của session mới. |
 
 Quy tắc layout/input:

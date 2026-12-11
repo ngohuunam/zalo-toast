@@ -450,6 +450,51 @@ fn fields_control_preserves_cursor_seen_and_replay_bytes() {
 }
 
 #[test]
+fn cr_b_advisory_cache_does_not_cross_node_namespace_or_route() {
+    let s = test_session("https://example.test", &temp_dir("cr-b-isolation"));
+    let base = act_message(&s, act_event("group"));
+    let manager = crate::cards::Manager::new(None);
+    let mut other_node = base.clone();
+    other_node.namespace.push_str("-other-node");
+    let mut other_route = base.clone();
+    other_route.route_conversation.push_str("-other-route");
+    manager.add(base.clone());
+    manager.add(other_node);
+    manager.add(other_route);
+    let mut locked = base;
+    locked.interaction = Some(Interaction { can_reply: Some(false),
+        reason: String::new(), basis: String::new() });
+    manager.add(locked);
+    let cards = manager.snapshot();
+    assert_eq!(cards.len(), 3);
+    assert!(!cards[0].message.can_reply());
+    assert!(cards[1..].iter().all(|card| card.message.can_reply()));
+}
+
+#[test]
+fn cr_a_replayed_explicit_advisory_reaches_existing_card_without_new_arrival() {
+    let s = test_session("https://example.test", &temp_dir("cr-a-replay"));
+    provide(&s, serde_json::json!(["interaction"]));
+    let manager = crate::cards::Manager::new(None);
+    let mut event = act_event("group");
+    let mut deliveries = 0;
+    for locked in [false, true] {
+        if locked {
+            event["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
+        }
+        s.handle_frame("cr-a-cursor", &serde_json::to_vec(&event).unwrap(),
+            &mut |message| { deliveries += 1; manager.add(message); Ok(()) },
+            &no_status, &no_health, &no_login).unwrap();
+    }
+    assert_eq!(deliveries, 2, "explicit late advisory must reach existing message");
+    let cards = manager.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].message_count, 1);
+    assert!(!cards[0].messages[0].can_reply());
+    assert_eq!(s.seen_len(), 1);
+}
+
+#[test]
 fn fields_grant_required_and_malformed_negotiation_fails_open() {
     for granted in [
         None,

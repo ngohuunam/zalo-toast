@@ -3952,6 +3952,163 @@ fn animated_frame(
     context.frame(target, app).repaint
 }
 
+// Attribute controls by their rendered center to a card's actual surface;
+// another card is deliberately allowed to keep its controls visible.
+fn rendered_card_control_labels(context: &Context, app: &AnimatedCards, id: u64) -> Vec<String> {
+    let &(x, y, w, h) = app.app.picker_card_rects.get(&id).expect("card surface");
+    context.accessibility().nodes.iter().filter_map(|(_, node)| {
+        let is_input = matches!(node.role(),
+            cpui::accesskit::Role::TextInput | cpui::accesskit::Role::PasswordInput);
+        let label = node.label().unwrap_or("");
+        if !is_input && ![">", "↶", "☺", "Trích dẫn", "Cảm xúc…",
+            "❤️", "👍", "😆", "😮", "😢", "😡"].contains(&label) {
+            return None;
+        }
+        let bounds = node.bounds().expect("control bounds");
+        let center = (((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        rect_contains((x, y, w, h), center)
+            .then(|| if is_input { "composer".into() } else { label.into() })
+    }).collect()
+}
+
+#[test]
+fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace() {
+    for locked_first in [false, true] {
+        let start = Instant::now();
+        let mut app = AnimatedCards { app: popup().0, now: start, motion: true, height: 0.0 };
+        let allowed = Message::display_only("acct", "allowed", "Allowed A", "Alice",
+            "allowed body", "a", true, 0);
+        let mut locked = Message::display_only("acct", "locked", "Locked B", "Bob",
+            "locked body", "b", true, 0);
+        locked.interaction = Some(advisory(Some(false)));
+        let (allowed_id, locked_id) = if locked_first {
+            let b = app.app.popup_mgr.add(locked);
+            (app.app.popup_mgr.add(allowed), b)
+        } else {
+            let a = app.app.popup_mgr.add(allowed);
+            (a, app.app.popup_mgr.add(locked))
+        };
+        let mut context = Context::new(dark_theme());
+        let mut target = Offscreen::new_transparent(380.0, 720.0, 1.0).unwrap();
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+        // Reach idle first, then activate only A. Force retained expanded/composer
+        // state on B too: a permission gate must dominate stale UI state.
+        for ms in [7000, 7300] {
+            animated_frame(&mut app, &mut context, &mut target, start, ms);
+        }
+        for toast in &mut app.app.toasts.items { toast.expanded = true; }
+        app.app.composer_open.insert(allowed_id);
+        app.app.composer_open.insert(locked_id);
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 7350); }
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 7700); }
+        let &(x, y, _, h) = app.app.message_rows.get(&(allowed_id, 0)).unwrap();
+        context.input.pointer = Some((x + 2.0, y + h / 2.0));
+        app.app.toasts.bulk_hover(true, start + Duration::from_millis(7800));
+        for ms in (7800..=8200).step_by(16) {
+            animated_frame(&mut app, &mut context, &mut target, start, ms);
+        }
+        let allowed_controls = rendered_card_control_labels(&context, &app, allowed_id);
+        for expected in ["↶", "☺", "composer"] {
+            assert!(allowed_controls.iter().any(|label| label == expected),
+                "positive control {expected}: {allowed_controls:?}");
+        }
+        assert!(rendered_card_control_labels(&context, &app, locked_id).is_empty());
+        context.input.pointer = None;
+        app.app.toasts.bulk_hover(false, start + Duration::from_millis(8400));
+        assert_eq!(app.app.toasts.restore_at(), Some(start + Duration::from_millis(10400)));
+        for ms in [8400, 8900, 10399, 10400, 10700] {
+            for _ in 0..4 { animated_frame(&mut app, &mut context, &mut target, start, ms); }
+            assert_eq!(app.app.toasts.highlighted(), ms < 10400);
+            let controls = rendered_card_control_labels(&context, &app, locked_id);
+            assert!(controls.is_empty(),
+                "locked B borrowed controls at {ms}ms, locked_first={locked_first}: {controls:?}");
+            assert_static_text(&context.accessibility(), "locked body");
+        }
+    }
+}
+
+#[test]
+fn late_same_id_advisory_readd_hides_real_renderer_controls_without_new_message() {
+    let start = Instant::now();
+    let mut app = AnimatedCards { app: popup().0, now: start, motion: true, height: 0.0 };
+    let mut msg = Message::display_only("acct", "room", "Chat", "Alice",
+        "late advisory body", "same-id", true, 0);
+    let id = app.app.popup_mgr.add(msg.clone());
+    app.app.popup_mgr.set_draft(id, "retained draft");
+    let mut context = Context::new(dark_theme());
+    let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
+    for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+    app.app.toasts.items[0].expanded = true;
+    app.app.composer_open.insert(id);
+    let &(x, y, _, h) = app.app.message_rows.get(&(id, 0)).unwrap();
+    context.input.pointer = Some((x + 2.0, y + h / 2.0));
+    for ms in (16..=416).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+    }
+    let controls = rendered_card_control_labels(&context, &app, id);
+    for expected in ["↶", "☺", "composer"] {
+        assert!(controls.iter().any(|label| label == expected),
+            "unknown advisory must fail open: missing {expected} in {controls:?}");
+    }
+    msg.interaction = Some(advisory(Some(false)));
+    assert_eq!(app.app.popup_mgr.add(msg), id);
+    for ms in (432..=832).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+        let controls = rendered_card_control_labels(&context, &app, id);
+        assert!(controls.is_empty(), "late advisory leaked controls at {ms}: {controls:?}");
+    }
+    let cards = app.app.popup_mgr.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].messages.len(), 1);
+    assert_eq!(cards[0].message_count, 1);
+    assert_eq!(cards[0].draft, "retained draft");
+    assert_static_text(&context.accessibility(), "late advisory body");
+}
+
+#[test]
+fn cr_b_cold_first_hidden_after_second_false_during_expanded_stack_leave_grace() {
+    for expanded in [false, true] {
+        let start = Instant::now();
+        let mut app = AnimatedCards { app: popup().0, now: start, motion: true, height: 0.0 };
+        let allowed = Message::display_only("acct", "other", "Other", "Alice",
+            "allowed body", "other", true, 0);
+        let first = Message::display_only("acct", "cold", "Cold", "Bob",
+            "cold first body", "first", true, 0);
+        let allowed_id = app.app.popup_mgr.add(allowed);
+        let id = app.app.popup_mgr.add(first.clone());
+        app.app.popup_mgr.set_draft(id, "retained cold draft");
+        app.app.popup_mgr.set_quote_message(id, &first);
+        let mut context = Context::new(dark_theme());
+        let mut target = Offscreen::new_transparent(380.0, 900.0, 1.0).unwrap();
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+        for toast in &mut app.app.toasts.items { toast.expanded = expanded; }
+        app.app.composer_open.insert(id);
+        app.app.composer_open.insert(allowed_id);
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 400); }
+        assert!(!rendered_card_control_labels(&context, &app, id).is_empty(),
+            "cold unknown must fail open");
+        app.app.toasts.bulk_hover(true, start + Duration::from_millis(500));
+        app.app.toasts.bulk_hover(false, start + Duration::from_millis(600));
+        let mut second = first.clone();
+        second.message_id = "second".into();
+        second.interaction = Some(advisory(Some(false)));
+        app.app.popup_mgr.add(second);
+        for ms in [600, 1000, 2599, 2600, 2900] {
+            for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, ms); }
+            assert!(rendered_card_control_labels(&context, &app, id).is_empty(),
+                "conversation false leaked at {ms}, expanded={expanded}");
+            assert!(app.app.toasts.items.iter().find(|t| t.card.id == id).unwrap()
+                .card.messages.iter().all(|msg| !msg.can_reply()));
+        }
+        let card = app.app.popup_mgr.snapshot().into_iter().find(|c| c.id == id).unwrap();
+        assert_eq!(card.draft, "retained cold draft");
+        assert_eq!(card.message_count, 2);
+        assert!(app.app.popup_mgr.snapshot().iter().find(|c| c.id == allowed_id).unwrap()
+            .message.can_reply());
+    }
+}
+
 fn surface_alpha(target: &Offscreen) -> u32 {
     let image = target.snapshot();
     image.pixels[12 * image.width as usize + image.width as usize / 2] >> 24
