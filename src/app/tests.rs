@@ -2336,8 +2336,11 @@ fn composer_overlay_preserves_card_history_and_text_geometry() {
         let text_bounds = |context: &Context| {
             context.accessibility().nodes.iter().filter_map(|(_, node)| {
                 let value = node.value()?;
+                // Quote-chip text repeats the message but is overlay content,
+                // not a history label whose geometry must remain unchanged.
                 (node.role() == cpui::accesskit::Role::Label
-                    && (value.contains("first wrapped body") || value.contains("neighbour body")))
+                    && (value.starts_with("Alice: first wrapped body")
+                        || value == "Bob: neighbour body"))
                     .then(|| (value.to_owned(), node.bounds().unwrap()))
             }).collect::<Vec<_>>()
         };
@@ -2684,7 +2687,8 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         );
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
-        assert!(app.0.popup_size.1 < expanded_height);
+        assert_eq!(app.0.popup_size.1, expanded_height,
+            "hiding a zero-footprint composer must not resize a one-line history");
         assert_loading_icon_without_sending_text(&context.accessibility());
         assert!(!context
             .accessibility()

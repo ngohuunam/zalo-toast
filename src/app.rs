@@ -1807,7 +1807,7 @@ impl NotifyApp {
         let expanded = toast.is_some_and(|t| t.expanded);
         // History expansion and send failure also open the editor. Its surface
         // remains floating: this changes visibility, never the card's layout.
-        let composer_visible = composer_visible || expanded;
+        let composer_visible = (composer_visible || expanded) && card.status != CardStatus::Sending;
         let dimmed = toast.is_some_and(|t| t.dimmed(presentation_now));
         // The same seven-second deadline starts fade, width easing and the
         // one-line preview together, never after the fade has finished.
@@ -1836,6 +1836,7 @@ impl NotifyApp {
         let mut hovered = false;
         let mut editor_resp = None;
         let mut measured_height = 0.0;
+        let mut header_bottom = 0.0;
         let mut next_history_rect = None;
         let (dim, height, animating) = self
             .toasts
@@ -1881,7 +1882,7 @@ impl NotifyApp {
                             .p(10.0)
                             .gap(6.0)
                             .children_with_response(|ui| {
-                                ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(6.0).children(|ui| {
+                                let (_, header) = ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(6.0).children_with_response(|ui| {
                                     ui.text(title).font_bold().truncate();
                                     ui.spacer();
                                     if card.message_count > 1 {
@@ -1906,6 +1907,7 @@ impl NotifyApp {
                                         dismiss = true;
                                     }
                                 });
+                                header_bottom = header.rect().y + header.rect().h;
                                 ui.key("history", |ui| {
                                     let newest_start = card.messages.len().saturating_sub(5);
                                     // Once wrapped previews exceed the five-lane budget,
@@ -2038,9 +2040,13 @@ impl NotifyApp {
                                                                     // closes the picker; re-entering the
                                                                     // zone resets the grace timer.
                                                                     if picker_target.as_ref() == Some(message) {
-                                                                        let zone_hovered = ui.pointer().is_some()
-                                                                            && (control_hover.get(&react_key).copied().unwrap_or(false)
-                                                                                || picker_hover.get(&(card.id, index)).copied().unwrap_or(false));
+                                                                        let zone_hovered = ui.pointer().is_some_and(|pointer| {
+                                                                            action_overlay_rects.get(&(card.id, index))
+                                                                                .and_then(|rects| rects.first())
+                                                                                .is_some_and(|rect| rect_contains(*rect, pointer))
+                                                                                || picker_overlay_rects.get(&(card.id, index))
+                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                                                                        });
                                                                         if zone_hovered {
                                                                             picker_left_at.remove(&(card.id, index));
                                                                         } else {
@@ -2119,17 +2125,23 @@ impl NotifyApp {
                                                                                 .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
                                                                         });
                                                                         let action_h = CONTROL_HOVER_SIZE + if failed.is_some() { 20.0 } else { 0.0 };
-                                                                        let (action_x, action_y) = clamp_overlay_position(
+                                                                        let (action_x, _) = clamp_overlay_position(
                                                                             desired_x, desired_y, actions_w, action_h, bounds,
                                                                         );
+                                                                        // Vertical history clamping shifts the first-line anchor
+                                                                        // on wrapped rows and while the history animates.
+                                                                        // This layer is out of flow and may cross that clip edge.
+                                                                        let action_y = desired_y;
                                                                         let mut action_button_rects = Vec::new();
-                                                                        ui.overlay(Place::At(action_x, action_y))
+                                                                        ui.key("row-action-overlay", |ui| { ui.overlay(Place::At(action_x, action_y))
                                                                             .w(actions_w).opacity(actions_shown)
                                                                             .disabled(busy || !action_enabled)
                                                                             .children(|ui| {
                                                                                 ui.row().w(actions_w).h(CONTROL_HOVER_SIZE).gap(2.0).children(|ui| {
                                                                                     if sending_reaction {
-                                                                                        loading_icon(ui, spinner_elapsed, motion);
+                                                                                        ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
+                                                                                            loading_icon(ui, spinner_elapsed, motion);
+                                                                                        });
                                                                                     } else {
                                                                                         ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
                                                                                             let (clicked, hit_rect) = grow_icon_button(ui, control_hover, react_key, "☺", false, false);
@@ -2158,6 +2170,7 @@ impl NotifyApp {
                                                                                     ui.text(text).muted().truncate();
                                                                                 }
                                                                             });
+                                                                        });
                                                                         if action_enabled && !busy && !action_button_rects.is_empty() {
                                                                             action_overlay_rects.insert((card.id, index), action_button_rects);
                                                                         }
@@ -2172,18 +2185,22 @@ impl NotifyApp {
                                                                     if picker_alpha > 0.0 && message.can_reply() {
                                                                         const PICKER_WIDTH: f32 = 200.0;
                                                                         const PICKER_HEIGHT: f32 = 30.0;
-                                                                        let picker_width = bounds.2.min(PICKER_WIDTH);
+                                                                        // A short history cannot fit both layers: the picker may
+                                                                        // float over the header, never over its react button.
+                                                                        let (window_w, window_h) = ui.window_size();
+                                                                        let picker_bounds = (8.0, 8.0, (window_w - 16.0).max(0.0), (window_h - 16.0).max(0.0));
+                                                                        let picker_width = picker_bounds.2.min(PICKER_WIDTH);
                                                                         let picker_button_width = (picker_width - 20.0) / 6.0;
                                                                         let desired_x = rect.x + rect.w - actions_w;
                                                                         let desired_y = picker_overlay_y(
                                                                             rect.y, action_top, CONTROL_HOVER_SIZE,
-                                                                            PICKER_HEIGHT, bounds,
+                                                                            PICKER_HEIGHT, picker_bounds,
                                                                         );
                                                                         let (picker_x, picker_y) = clamp_overlay_position(
-                                                                            desired_x, desired_y, picker_width, PICKER_HEIGHT, bounds,
+                                                                            desired_x, desired_y, picker_width, PICKER_HEIGHT, picker_bounds,
                                                                         );
                                                                         let mut picker_button_rects = Vec::new();
-                                                                        let (_, picker_response) = ui.overlay(Place::At(picker_x, picker_y))
+                                                                        let picker_response = ui.key("row-picker-overlay", |ui| { ui.overlay(Place::At(picker_x, picker_y))
                                                                             .w(picker_width).h(PICKER_HEIGHT).opacity(picker_alpha)
                                                                             .disabled(busy || !picker_open)
                                                                             .children_with_response(|ui| {
@@ -2202,6 +2219,10 @@ impl NotifyApp {
                                                                                                 if button.clicked() {
                                                                                                     react_used = true;
                                                                                                     reaction = Some((message.clone(), icon));
+                                                                                                    picker_target = None;
+                                                                                                    picker_left_at.remove(&(card.id, index));
+                                                                                                    picker_hover.remove(&(card.id, index));
+                                                                                                    picker_overlay_rects.remove(&(card.id, index));
                                                                                                     react_hover_since.remove(&(card.id, index));
                                                                                                     react_hover_lost.remove(&(card.id, index));
                                                                                                 }
@@ -2209,9 +2230,16 @@ impl NotifyApp {
                                                                                         });
                                                                                 });
                                                                             });
+                                                                        });
                                                                         let picker_rect = (picker_x, picker_y, picker_width, PICKER_HEIGHT);
-                                                                        if picker_open && !busy && !picker_button_rects.is_empty() {
-                                                                            picker_overlay_rects.insert((card.id, index), picker_button_rects);
+                                                                        if picker_open && !busy {
+                                                                            if picker_button_rects.len() == REACTION_PICKER_ICONS.len() {
+                                                                                picker_overlay_rects.insert((card.id, index), picker_button_rects);
+                                                                            } else {
+                                                                                // Responses describe the previous layout. Keep
+                                                                                // painting until every real icon hit rect exists.
+                                                                                ui.request_repaint();
+                                                                            }
                                                                         }
                                                                         picker_hover.insert((card.id, index), ui.pointer()
                                                                             .is_some_and(|p| rect_contains(picker_rect, p)));
@@ -2251,11 +2279,6 @@ impl NotifyApp {
                                 });
                                 // Reply editing lives in a floating overlay below; it never
                                 // contributes to the card's measured height or text layout.
-                                if card.status == CardStatus::Sending {
-                                    ui.row().h(30.0).children(|ui| {
-                                        loading_icon(ui, spinner_elapsed, motion);
-                                    });
-                                }
                             });
                         measured_height = content.rect().h;
                         });
@@ -2267,6 +2290,37 @@ impl NotifyApp {
                 expand = true;
             }
         });
+        // Send status is paint-only: never add a lane or change preview width.
+        let sending = card.status == CardStatus::Sending;
+        let sending_alpha = ui.animate_with(
+            ("send-status-overlay", card.id),
+            if sending { 1.0 } else { 0.0 },
+            cpui::Motion::new(0.18).ease_out(),
+        );
+        if sending_alpha > 0.0 {
+            if let Some((x, y, w, h)) = next_history_rect {
+                let (window_w, window_h) = ui.window_size();
+                // Intersect history with the window below the header. If there
+                // is no room, omit the glyph rather than obscure header controls.
+                let left = x.max(0.0);
+                let top = y.max(header_bottom + 4.0).max(0.0);
+                let right = (x + w).min(window_w);
+                let bottom = (y + h).min(window_h);
+                if right - left >= 30.0 && bottom - top >= 30.0 {
+                    ui.key(("send-spinner", card.id), |ui| {
+                        ui.overlay(Place::At(right - 30.0, bottom - 30.0))
+                            .w(30.0)
+                            .opacity(sending_alpha * progress * (1.0 - 0.5 * dim))
+                            .disabled(true)
+                            .children(|ui| {
+                                ui.column().w(30.0).h(30.0).overflow_hidden().children(|ui| {
+                                    loading_icon(ui, spinner_elapsed, motion);
+                                });
+                            });
+                    });
+                }
+            }
+        }
         let composer_visible = composer_visible || open_composer;
         let composer_alpha = ui.animate_with(
             ("reply-composer-overlay", card.id),
@@ -2275,9 +2329,12 @@ impl NotifyApp {
         );
         if can_reply && (composer_visible || composer_alpha > 0.0) {
             let (window_w, window_h) = ui.window_size();
-            let bounds = (0.0, 0.0, window_w, window_h);
+            // A short history must never clamp the floating composer over
+            // the card's own close/collapse controls.
+            let composer_top = (header_bottom + 4.0).clamp(0.0, window_h);
+            let bounds = (0.0, composer_top, window_w, (window_h - composer_top).max(0.0));
             let overlay_w = window_w.min(380.0);
-            let overlay_h = 132.0;
+            let overlay_h = 132.0f32.min((window_h - composer_top).max(0.0));
             let desired_y = history_viewport_rect.map_or(window_h - overlay_h - 8.0, |rect| {
                 rect.1 + rect.3 - overlay_h - 4.0
             });
@@ -2382,6 +2439,8 @@ impl NotifyApp {
             let rect = response.rect();
             self.composer_overlay_rects
                 .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
+        } else {
+            self.composer_overlay_rects.remove(&card.id);
         }
         if focus_editor || focus_composer {
             if let Some(resp) = &editor_resp {
@@ -2390,6 +2449,14 @@ impl NotifyApp {
         }
         if collapse {
             self.composer_open.remove(&card.id);
+        }
+        if collapse || dismiss {
+            // Child controls own the release, even if retained row geometry
+            // queued the app-level body fallback before their click arrived.
+            if self.pending_body_expand == Some(card.id) {
+                self.pending_body_expand = None;
+            }
+            expand = false;
         }
         if open_composer {
             self.composer_open.insert(card.id);
@@ -2475,6 +2542,7 @@ impl NotifyApp {
         }
         if send && !busy && !exiting && !dismiss {
             mgr.send(card.id);
+            self.composer_open.remove(&card.id);
             // Collapse in the dispatch frame, not only on the next sync. The
             // callback may already have failed (or a demo completed) by now.
             if let Some(current) = mgr.snapshot().iter().find(|c| c.id == card.id) {
