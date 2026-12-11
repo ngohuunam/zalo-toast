@@ -2237,6 +2237,18 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
         let deadline = app.0.toasts.items[0].dim_at;
         let focus = context.accessibility().focus;
         let label = format!("Mỹ Hạnh: {text}");
+        // An overlay reserves no text width: a three-line compact preview can
+        // now equal the full message. Derive its exact expected value from the
+        // retained text width, rather than requiring compact text to be cut.
+        let fonts = cpui::FontSystem::new(&cpui::FontSet::default()).unwrap();
+        let theme = dark_theme();
+        let compact_label = toast::MessageBody::new(&msg).compact_lines(
+            app.0.message_rows[&(id, 1)].2,
+            &fonts,
+            cpui::Font::ui(theme.font_size * theme.text_scale),
+            3,
+        ).text;
+        let expected_label = if expanded { label.as_str() } else { compact_label.as_str() };
         for replay in [msg.clone(), image, msg.clone()] {
             assert_eq!(app.0.popup_mgr.add(replay), id);
             target = settle(&mut app, &mut context);
@@ -2255,9 +2267,9 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
             assert_eq!(
                 tree.nodes
                     .iter()
-                    .filter(|(_, n)| n.value() == Some(label.as_str()))
+                    .filter(|(_, n)| n.value() == Some(expected_label))
                     .count(),
-                usize::from(expanded)
+                1
             );
             if !expanded {
                 assert_eq!(tree.nodes.iter().filter(|(_, n)| {
@@ -2290,9 +2302,9 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
                 .accessibility()
                 .nodes
                 .iter()
-                .filter(|(_, n)| n.value() == Some(label.as_str()))
+                .filter(|(_, n)| n.value() == Some(expected_label))
                 .count(),
-            if expanded { 2 } else { 0 },
+            2,
             "separate messages with the same text must remain separate"
         );
         if !expanded {
@@ -2376,7 +2388,8 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
     click_label(&mut app, &mut context, &mut target, "Alice: first body");
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
-    assert!(app.0.popup_size.1 > compact_height);
+    assert_eq!(app.0.popup_size.1, compact_height,
+        "opening a composer must not add layout footprint");
     let focus = context.accessibility().focus;
     context.input.text.push_str("nháp tiếng Việt");
     context.frame(&mut target, &mut app);
@@ -2874,10 +2887,17 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     click_label(&mut app, &mut context, &mut target, first);
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
-    // The growth is the composer row alone now: the +40 margin dated
-    // from the hover-zoom era, when the clicked row also rendered at
-    // 1.3x and inflated the expanded height.
-    assert!(app.0.popup_size.1 > compact_height + 20.0);
+    // Both messages already fit their compact previews. Opening the floating
+    // composer must leave the card and both message geometries unchanged.
+    assert_eq!(app.0.popup_size.1, compact_height);
+    let expanded_tree = context.accessibility();
+    for (text, expected) in [(first, first_bounds), (second, second_bounds)] {
+        let actual = expanded_tree.nodes.iter()
+            .find(|(_, node)| node.value() == Some(text))
+            .expect("composer must retain the message")
+            .1.bounds().unwrap();
+        assert_eq!(actual, expected, "composer moved {text}");
+    }
     let tree = context.accessibility();
     for text in [first, second] {
         assert!(

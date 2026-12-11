@@ -1386,10 +1386,10 @@ impl NotifyApp {
                 }
             }
         }
-        // The previous frame's hit rectangles served the click fallback above;
-        // rebuild them from the overlays actually declared in this frame.
-        self.action_overlay_rects.clear();
-        self.picker_overlay_rects.clear();
+        // Keep the last laid-out overlay hits through row hover recognition.
+        // Floating layers can be clamped away from the row's nominal action
+        // edge; dropping their hits here makes entering a button close its row.
+        // Each row removes its hits below once its overlay stops being active.
         let mut stack_height = 0.0;
         let mut alert_height = 0.0;
         let mut footer_height = 0.0;
@@ -1805,6 +1805,9 @@ impl NotifyApp {
         let mut send = false;
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
+        // History expansion and send failure also open the editor. Its surface
+        // remains floating: this changes visibility, never the card's layout.
+        let composer_visible = composer_visible || expanded;
         let dimmed = toast.is_some_and(|t| t.dimmed(presentation_now));
         // The same seven-second deadline starts fade, width easing and the
         // one-line preview together, never after the fade has finished.
@@ -1952,7 +1955,12 @@ impl NotifyApp {
                                                                     } else {
                                                                         let rect = message_rows.get(&(card.id, index)).copied();
                                                                         let hovered = rect.is_some_and(|rect|
-                                                                            message_row_hovered(rect, ui.pointer(), message.can_reply()));
+                                                                            message_row_hovered(rect, ui.pointer(), message.can_reply()))
+                                                                            || (message.can_reply() && ui.pointer().is_some_and(|pointer|
+                                                                                action_overlay_rects.get(&(card.id, index))
+                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                                                                                || picker_overlay_rects.get(&(card.id, index))
+                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))));
                                                                         if hovered {
                                                                             *frame_hover_row = Some((card.id, index));
                                                                         }
@@ -2051,6 +2059,12 @@ impl NotifyApp {
                                                                     let row_open = row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
+                                                                    if !row_open || busy || !message.can_reply() || sending_reaction {
+                                                                        action_overlay_rects.remove(&(card.id, index));
+                                                                    }
+                                                                    if picker_target.as_ref() != Some(message) || busy || !message.can_reply() {
+                                                                        picker_overlay_rects.remove(&(card.id, index));
+                                                                    }
                                                                     let actions_w = if message.can_reply() {
                                                                         CONTROL_HOVER_SIZE * 2.0 + 2.0
                                                                     } else { 0.0 };
