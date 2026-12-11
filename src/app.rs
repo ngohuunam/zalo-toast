@@ -2199,25 +2199,31 @@ impl NotifyApp {
                                                                         message_row_hovered(old, ui.pointer(), message.can_reply()));
                                                                     if was_hovered != hovered_now { ui.request_repaint(); }
 
-                                                                    let bounds = history_viewport_rect.unwrap_or_else(|| {
-                                                                        let (w, h) = ui.window_size();
-                                                                        (0.0, 0.0, w, h)
-                                                                    });
-                                                                    if actions_shown > 0.0 && message.can_reply() {
-                                                                        let desired_x = rect.x + rect.w - actions_w;
-                                                                        let desired_y = rect.y + action_top;
+                                                                    // Floating overlays escape the native scroll clip. Never
+                                                                    // substitute the window/card for the body while measuring.
+                                                                    let body_bounds = picker_card_rect.zip(history_viewport_rect)
+                                                                        .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
+                                                                    let anchor_visible = body_bounds.is_some_and(|body| first_line_visible(row_rect, body));
+                                                                    if !anchor_visible {
+                                                                        action_overlay_rects.remove(&(card.id, index));
+                                                                        picker_overlay_rects.remove(&(card.id, index));
+                                                                        control_hover.insert(react_key, false);
+                                                                        control_hover.insert(reply_key, false);
+                                                                        picker_hover.insert((card.id, index), false);
+                                                                        react_hover_since.remove(&(card.id, index));
+                                                                        react_hover_lost.remove(&(card.id, index));
+                                                                        picker_left_at.remove(&(card.id, index));
+                                                                        if picker_target.as_ref() == Some(message) { picker_target = None; }
+                                                                    }
+                                                                    if anchor_visible && actions_shown > 0.0 && message.can_reply() {
                                                                         let failed = card.reaction_for(message).and_then(|state| {
                                                                             (state.status == CardStatus::Failed)
                                                                                 .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
                                                                         });
                                                                         let action_h = CONTROL_HOVER_SIZE + if failed.is_some() { 20.0 } else { 0.0 };
-                                                                        let (action_x, _) = clamp_overlay_position(
-                                                                            desired_x, desired_y, actions_w, action_h, bounds,
-                                                                        );
-                                                                        // Vertical history clamping shifts the first-line anchor
-                                                                        // on wrapped rows and while the history animates.
-                                                                        // This layer is out of flow and may cross that clip edge.
-                                                                        let action_y = desired_y;
+                                                                        if let Some((action_x, action_y, _, _)) = action_overlay_rect(
+                                                                            row_rect, action_top, actions_w, action_h, body_bounds.unwrap(),
+                                                                        ) {
                                                                         let mut action_button_rects = Vec::new();
                                                                         ui.key("row-action-overlay", |ui| { ui.overlay(Place::At(action_x, action_y))
                                                                             .w(actions_w).opacity(actions_shown)
@@ -2262,18 +2268,20 @@ impl NotifyApp {
                                                                         }
                                                                     }
 
-                                                                    let picker_open = row_open && picker_target.as_ref() == Some(message);
+                                                                    }
+
+                                                                    let picker_open = anchor_visible && row_open && picker_target.as_ref() == Some(message);
                                                                     let picker_alpha = ui.animate_with(
                                                                         ("reaction-picker-overlay", card.id, index),
                                                                         if picker_open { 1.0 } else { 0.0 },
                                                                         cpui::Motion::new(0.18).ease_out(),
                                                                     );
-                                                                    if picker_alpha > 0.0 && message.can_reply() {
-                                                                        // Use the retained card surface, not the window alone.
+                                                                    if anchor_visible && picker_alpha > 0.0 && message.can_reply() {
+                                                                        // Restrict placement to the visible body, below the header.
                                                                         // Until it exists (or when no non-overlapping slot fits),
                                                                         // explicitly hide and retire stale picker hit targets.
-                                                                        let placement = picker_card_rect.and_then(|card_rect|
-                                                                            picker_overlay_rect(row_rect, action_top, actions_w, card_rect, ui.window_size()));
+                                                                        let placement = body_bounds.and_then(|body|
+                                                                            picker_overlay_rect(row_rect, action_top, actions_w, body, ui.window_size()));
                                                                         if let Some((picker_x, picker_y, picker_width, _)) = placement {
                                                                         let picker_button_width = picker_cell_width(picker_width);
                                                                         let mut picker_button_rects = Vec::new();
@@ -2724,6 +2732,42 @@ fn picker_button_theme(mut theme: cpui::Theme) -> cpui::Theme {
 
 fn picker_cell_width(width: f32) -> f32 {
     (width - PICKER_GAP * (PICKER_CELL_COUNT - 1) as f32) / PICKER_CELL_COUNT as f32
+}
+
+// Retained body viewport intersected with the animated card and window.
+// Missing/empty geometry must hide overlays rather than fall back to header space.
+fn overlay_body_bounds(
+    (cx, cy, cw, ch): (f32, f32, f32, f32),
+    (hx, hy, hw, hh): (f32, f32, f32, f32),
+    (vw, vh): (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let x = cx.max(hx).max(0.0);
+    let y = cy.max(hy).max(0.0);
+    let right = (cx + cw).min(hx + hw).min(vw);
+    let bottom = (cy + ch).min(hy + hh).min(vh);
+    (right > x && bottom > y).then_some((x, y, right - x, bottom - y))
+}
+
+fn first_line_visible(
+    (x, y, w, h): (f32, f32, f32, f32),
+    (bx, by, bw, bh): (f32, f32, f32, f32),
+) -> bool {
+    w > 0.0 && h > 0.0 && x < bx + bw && x + w > bx
+        && y >= by && y + h.min(MESSAGE_LINE_HEIGHT) <= by + bh
+}
+
+fn action_overlay_rect(
+    row: (f32, f32, f32, f32),
+    action_top: f32,
+    width: f32,
+    height: f32,
+    body: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    if !first_line_visible(row, body) || width > body.2 || height > body.3 {
+        return None;
+    }
+    let (x, y) = clamp_overlay_position(row.0 + row.2 - width, row.1 + action_top, width, height, body);
+    Some((x, y, width, height))
 }
 
 // None is an explicit hidden-picker case: never clamp back across hovered text.

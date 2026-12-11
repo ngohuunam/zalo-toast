@@ -242,6 +242,185 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
 }
 
 #[test]
+fn hc_a_geometry_body_intersection_hides_occluded_anchors_and_contains_overlays() {
+    let body = overlay_body_bounds((0.0, 10.0, 380.0, 300.0),
+        (10.0, 60.0, 360.0, 220.0), (380.0, 300.0)).unwrap();
+    assert_eq!(body, (10.0, 60.0, 360.0, 220.0));
+    assert_eq!(overlay_body_bounds((0.0, 0.0, 380.0, 40.0), body, (380.0, 300.0)), None);
+    for y in -40..300 {
+        for height in [22.0, 88.0] {
+            let row = (10.0, y as f32, 360.0, height);
+            let visible = y >= 60 && y + 22 <= 280;
+            assert_eq!(first_line_visible(row, body), visible);
+            let action = action_overlay_rect(row, -9.0, 82.0, 40.0, body);
+            assert_eq!(action.is_some(), visible);
+            if let Some((x, ay, w, h)) = action {
+                assert!(x >= body.0 && x + w <= body.0 + body.2);
+                assert!(ay >= body.1 && ay + h <= body.1 + body.3);
+                assert_eq!(ay, (row.1 - 9.0).clamp(60.0, 240.0));
+            }
+            // The production gate must suppress both paint paths, including
+            // fade-out frames, once the first-line anchor is hidden.
+            let picker = first_line_visible(row, body).then(||
+                picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0))).flatten();
+            if !visible { assert_eq!(picker, None); }
+            if let Some((x, py, w, h)) = picker {
+                assert!(x >= body.0 && x + w <= body.0 + body.2);
+                assert!(py >= body.1 && py + h <= body.1 + body.3);
+                assert!(py >= row.1 + row.3 || py + h <= row.1);
+            }
+        }
+    }
+    // A fully visible near-top row must still offer both overlay types.
+    let row = (10.0, 69.0, 360.0, 22.0);
+    assert_eq!(action_overlay_rect(row, -9.0, 82.0, 40.0, body), Some((288.0, 60.0, 82.0, 40.0)));
+    assert!(picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0)).is_some());
+}
+
+// HC-A exercises the actual nested history scroller and retained overlay hit
+// rectangles, not just the placement helpers. Keep this filter Windows-only
+// with the rest of app::tests; a Linux run cannot validate this regression.
+#[test]
+fn hc_a_scrolled_first_line_hides_overlays_and_visible_rows_stay_in_body_without_reflow() {
+    let mut app = popup();
+    let mut id = 0;
+    for index in 0..40 {
+        id = app.0.popup_mgr.add(Message::display_only(
+            "acct", "room", "Chat", "Alice", &format!("hc-a row {index:02}"),
+            &format!("hc-a-{index}"), true, 0,
+        ));
+    }
+    app.0.toasts.sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
+    app.0.toasts.items[0].expanded = true;
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+
+    // Independently intersect measured surfaces: using the placement helper
+    // here would let a faulty whole-card implementation validate itself.
+    let body_bounds = |app: &Popup, target: &Offscreen| {
+        let (cx, cy, cw, ch) = app.0.picker_card_rects[&id];
+        let (hx, hy, hw, hh) = app.0.history_viewports[&id];
+        let image = target.snapshot();
+        let x = cx.max(hx).max(0.0);
+        let y = cy.max(hy).max(0.0);
+        let right = (cx + cw).min(hx + hw).min(image.width as f32);
+        let bottom = (cy + ch).min(hy + hh).min(image.height as f32);
+        assert!(right > x && bottom > y, "body must intersect card/history/window");
+        assert!(y > cy, "fixture must have a header above history");
+        (x, y, right - x, bottom - y)
+    };
+    let assert_contained = |rect: (f32, f32, f32, f32), body: (f32, f32, f32, f32)| {
+        let (x, y, w, h) = rect;
+        let (bx, by, bw, bh) = body;
+        assert!(w > 0.0 && h > 0.0);
+        assert!(x >= bx && y >= by && x + w <= bx + bw && y + h <= by + bh,
+            "overlay crosses body/header/window: overlay={rect:?}, body={body:?}");
+    };
+    let text_bounds = |context: &Context| {
+        context.accessibility().nodes.iter().filter_map(|(_, node)| {
+            let value = node.value().or(node.label())?;
+            (node.role() == cpui::accesskit::Role::Label && value.contains("hc-a row"))
+                .then(|| (value.to_owned(), node.bounds().unwrap()))
+        }).collect::<Vec<_>>()
+    };
+
+    let (hx, hy, hw, hh) = app.0.history_viewports[&id];
+    context.input.pointer = Some((hx + hw / 2.0, hy + hh - 2.0));
+    context.input.scroll_began = true;
+    context.input.scroll = -100_000.0;
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    context.input.pointer = None;
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    let first = app.0.message_rows[&(id, 0)];
+    let body = body_bounds(&app, &target);
+    assert!(first.1 >= body.1 && first.1 + MESSAGE_LINE_HEIGHT <= body.1 + body.3);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert!(app.0.action_overlay_rects.contains_key(&(id, 0)));
+    assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), PICKER_CELL_COUNT,
+        "picker must really be open before its anchor scrolls behind header");
+
+    // Small real wheel deltas avoid assuming CPUI's wheel scale or padding.
+    // Stop only at an explicitly asserted PARTIALLY hidden first-line anchor.
+    let mut partially_hidden = false;
+    for _ in 0..40 {
+        let (hx, hy, hw, hh) = app.0.history_viewports[&id];
+        context.input.pointer = Some((hx + 2.0, hy + hh - 2.0));
+        context.input.scroll_began = true;
+        context.input.scroll = 1.0;
+        context.frame(&mut target, &mut app);
+        context.input.pointer = None;
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        let row = app.0.message_rows[&(id, 0)];
+        let body = body_bounds(&app, &target);
+        if row.1 < body.1 {
+            assert!(row.1 + row.3.min(MESSAGE_LINE_HEIGHT) > body.1,
+                "fixture skipped partial first-line occlusion: row={row:?}, body={body:?}");
+            partially_hidden = true;
+            break;
+        }
+    }
+    assert!(partially_hidden, "wheel must scroll row zero partly behind header");
+    let hidden_rows = app.0.message_rows.clone();
+    let hidden_text = text_bounds(&context);
+    assert!(!hidden_text.is_empty());
+    // Hover the still-visible lower half: row hit testing alone must not
+    // resurrect actions for the now-hidden first-line anchor.
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    assert!(!app.0.action_overlay_rects.contains_key(&(id, 0)),
+        "partially hidden anchor must retire action hit rectangles");
+    assert!(!app.0.picker_overlay_rects.contains_key(&(id, 0)),
+        "already-open picker must disappear with its hidden anchor");
+    for label in ["☺", "↶", "❤️", "👍", "😆", "😮", "😢", "😡"] {
+        assert!(!context.accessibility().nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "hidden anchor still paints accessible overlay {label}");
+    }
+    assert_eq!(hidden_rows, app.0.message_rows);
+    assert_eq!(hidden_text, text_bounds(&context));
+
+    // Row one is near the top body edge; row three has room to retain the
+    // exact desired first-line anchor. Both must keep full 40px grown buttons.
+    for index in [1, 3] {
+        context.input.pointer = None;
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        let rows = app.0.message_rows.clone();
+        let text = text_bounds(&context);
+        let viewport = app.0.history_viewports[&id];
+        let popup_size = app.0.popup_size;
+        let row = app.0.message_rows[&(id, index)];
+        let body = body_bounds(&app, &target);
+        assert!(row.1 >= body.1 && row.1 + MESSAGE_LINE_HEIGHT <= body.1 + body.3);
+        hover_message_row(&mut app, &mut context, &mut target, id, index);
+        hover_label(&mut app, &mut context, &mut target, "☺");
+        let actions = app.0.action_overlay_rects.get(&(id, index)).expect("visible row needs actions");
+        assert_eq!(actions.len(), 2);
+        for &rect in actions { assert_contained(rect, body); }
+        let react = actions[0];
+        assert_eq!(react.2, CONTROL_HOVER_SIZE);
+        assert_eq!(react.3, CONTROL_HOVER_SIZE);
+        let desired_y = row.1 + MESSAGE_LINE_HEIGHT / 2.0 - CONTROL_HOVER_SIZE / 2.0;
+        let expected_y = desired_y.max(body.1).min(body.1 + body.3 - CONTROL_HOVER_SIZE);
+        assert!((react.1 - expected_y).abs() < 0.01,
+            "grown action must clamp only when needed, preserving first-line anchor");
+        assert_eq!(rows, app.0.message_rows);
+        assert_eq!(text, text_bounds(&context));
+        dwell_open_picker(&mut app, &mut context, &mut target, id, index);
+        let cells = app.0.picker_overlay_rects.get(&(id, index)).expect("visible row needs picker");
+        assert_eq!(cells.len(), PICKER_CELL_COUNT);
+        for &rect in cells {
+            assert_contained(rect, body);
+            assert!(rect.1 >= row.1 + row.3 || rect.1 + rect.3 <= row.1,
+                "picker must not cover its anchor text");
+        }
+        assert_eq!(rows, app.0.message_rows, "picker must not reflow rows");
+        assert_eq!(text, text_bounds(&context), "picker must not reflow text");
+        assert_eq!(viewport, app.0.history_viewports[&id]);
+        assert_eq!(popup_size, app.0.popup_size);
+        save_render(&target, &format!("hc-a-body-overlay-row-{index}.bmp"));
+    }
+}
+
+#[test]
 fn compact_layout_five_short_rows_use_144px_and_keep_edge_hover() {
     let mut app = popup();
     let mut id = 0;
