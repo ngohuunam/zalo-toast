@@ -2924,8 +2924,11 @@ fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
 }
 
 fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
-    ui.column().w(30.0).h(30.0).children(|ui| {
-        ui.text(loading_glyph(elapsed, motion)).muted();
+    // The 40px action overlay centers this box on the first 22px text line.
+    // A 30px box puts its top-aligned glyph 4px above that line.
+    let line_height = MESSAGE_LINE_HEIGHT / ui.theme().text_scale;
+    ui.column().w(30.0).h(MESSAGE_LINE_HEIGHT).children(|ui| {
+        ui.text(loading_glyph(elapsed, motion)).line_height(line_height).muted();
     });
     if motion {
         ui.request_repaint_after(Duration::from_millis(100));

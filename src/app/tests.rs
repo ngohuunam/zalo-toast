@@ -2763,6 +2763,32 @@ fn loading_icon_motion_uses_presentation_frames_and_is_static_without_motion() {
 }
 
 #[test]
+fn loading_icon_line_box_fits_the_first_line_inside_the_action_overlay() {
+    struct LoadingIcon;
+    impl App for LoadingIcon {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            // Match the production action cell, including its native centering.
+            ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
+                loading_icon(ui, Duration::ZERO, false);
+            });
+        }
+    }
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(100.0, 100.0, 1.0).unwrap();
+    let mut app = LoadingIcon;
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let spinner = tree.nodes.iter()
+        .find(|(_, node)| node.value() == Some("◴"))
+        .expect("loading helper must expose its real text node").1.bounds().unwrap();
+    let first_line_top = (CONTROL_HOVER_SIZE - MESSAGE_LINE_HEIGHT) / 2.0;
+    assert!((spinner.y0 - first_line_top as f64).abs() <= 0.5, "{spinner:?}");
+    assert!((spinner.y1 - (first_line_top + MESSAGE_LINE_HEIGHT) as f64).abs() <= 0.5, "{spinner:?}");
+}
+
+#[test]
 fn loading_send_sync_catches_failure_even_when_sending_frame_was_skipped() {
     let mgr = Manager::new(None);
     let id = mgr.add(message("body"));
@@ -3070,9 +3096,12 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     click_label(&mut app, &mut context, &mut target, first);
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
-    // Both messages already fit their compact previews. Opening the floating
-    // composer must leave the card and both message geometries unchanged.
-    assert_eq!(app.0.popup_size.1, compact_height);
+    // Each preview retains three 22px lines, but both rows plus their gap
+    // and action edges need 2 * 3 * 22 + 4 + 2 * 9 = 154px of history.
+    // Compact caps that at 144px; expanding history restores the missing 10px.
+    // This is history expansion, not footprint from the floating composer.
+    assert_eq!(compact_height, 350.0);
+    assert_eq!(app.0.popup_size.1, 360.0);
     let expanded_tree = context.accessibility();
     for (text, expected) in [(first, first_bounds), (second, second_bounds)] {
         let actual = expanded_tree.nodes.iter()
