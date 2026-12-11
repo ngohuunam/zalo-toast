@@ -32,17 +32,43 @@ pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Err
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     let client = Client::github();
-    github_get_with(path, limit, |base, target, headers| {
-        client.execute(base, "GET", target, headers, &[])
-    })
+    let deadline = Instant::now() + Duration::from_secs(120);
+    github_get_with_budgets(
+        path,
+        limit,
+        Duration::from_secs(30),
+        deadline,
+        |base, target, headers| {
+            client.execute_until(base, "GET", target, headers, &[], Some(deadline))
+        },
+    )
 }
 
+#[cfg(test)]
 fn github_get_with(
     path: &str,
     limit: usize,
+    execute: impl FnMut(&http::Base, &str, &[(&str, String)]) -> Result<Exchange, Error>,
+) -> Result<(u16, Vec<u8>), Error> {
+    github_get_with_budgets(
+        path,
+        limit,
+        Duration::from_secs(30),
+        Instant::now() + Duration::from_secs(120),
+        execute,
+    )
+}
+
+// One shared retry token across all redirects; both checks and assets are GETs.
+fn github_get_with_budgets(
+    path: &str,
+    limit: usize,
+    body_budget: Duration,
+    deadline: Instant,
     mut execute: impl FnMut(&http::Base, &str, &[(&str, String)]) -> Result<Exchange, Error>,
 ) -> Result<(u16, Vec<u8>), Error> {
     let mut target = path.to_string();
+    let mut retried = false;
     let headers = vec![
         ("Accept", "application/vnd.github+json".to_string()),
         ("User-Agent", "ZaloToast-updater".to_string()),
@@ -50,14 +76,49 @@ fn github_get_with(
     ];
     for _ in 0..4 {
         let (base, request_target) = github_target(&target)?;
-        let mut exchange = execute(&base, &request_target, &headers)?;
-        let status = exchange.head.status;
-        let location = exchange.head.header("location").map(str::to_string);
+        let (status, location, body) = loop {
+            if Instant::now() >= deadline {
+                return Err(http::transport_error(
+                    true,
+                    "operation",
+                    std::io::ErrorKind::TimedOut,
+                ));
+            }
+            let mut exchange = execute(&base, &request_target, &headers)?;
+            let status = exchange.head.status;
+            let location = exchange.head.header("location").map(str::to_string);
+            if !(200..300).contains(&status) {
+                break (status, location, Vec::new());
+            }
+            let result = http::read_full(
+                &mut exchange.body,
+                (Instant::now() + body_budget).min(deadline),
+                limit.saturating_add(1),
+            );
+            match result {
+                Ok(body) => break (status, location, body),
+                Err(error)
+                    if !retried
+                        && error.code == "UPDATE_TRANSPORT"
+                        && error.transient
+                        && exchange.body.retryable_read_failure()
+                        && Instant::now() < deadline =>
+                {
+                    retried = true;
+                    // Drop the partial response/socket before opening a new connection.
+                    drop(exchange);
+                }
+                Err(error) => return Err(error),
+            }
+        };
         // Drop redirect/error bodies without reading: their framing, size, or
         // stalled body must not hide the status or prevent an asset redirect.
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = location else {
-                return Err(failure("UPDATE_REDIRECT", "GitHub redirect has no Location."));
+                return Err(failure(
+                    "UPDATE_REDIRECT",
+                    "GitHub redirect has no Location.",
+                ));
             };
             target = if location.starts_with('/') && !location.starts_with("//") {
                 format!("https://{}{}", base.authority, location)
@@ -69,11 +130,7 @@ fn github_get_with(
         if !(200..300).contains(&status) {
             return Ok((status, Vec::new()));
         }
-        let body = http::read_full(
-            &mut exchange.body,
-            Instant::now() + Duration::from_secs(30),
-            limit.saturating_add(1),
-        )?;
+
         if body.len() > limit {
             return Err(failure(
                 "UPDATE_SIZE",
@@ -90,7 +147,9 @@ fn github_get_with(
 
 fn github_target(target: &str) -> Result<(http::Base, String), Error> {
     if target.starts_with("//")
-        || target.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#')
+        || target
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '#')
     {
         return Err(failure("UPDATE_URL", "GitHub request target is invalid."));
     }
