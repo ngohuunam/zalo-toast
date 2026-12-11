@@ -704,13 +704,23 @@ fn row_actions_picker_keeps_selected_identity_across_new_arrival_and_reacts_to_i
 // CPUI exports ordinary ui.text as Role::Label/value, not a control label.
 // Compare the complete value so newlines and trailing spaces remain significant.
 fn assert_static_text(tree: &cpui::accesskit::TreeUpdate, expected: &str) {
-    assert!(
-        tree.nodes
-            .iter()
-            .any(|(_, node)| node.role() == cpui::accesskit::Role::Label
-                && node.value() == Some(expected)),
-        "missing static text {expected:?}"
-    );
+    if tree.nodes.iter().any(|(_, node)| {
+        node.role() == cpui::accesskit::Role::Label && node.value() == Some(expected)
+    }) {
+        return;
+    }
+    // Rank complete rendered values by their shared suffix: sender-prefixed
+    // bodies stay near the top without weakening the exact-value assertion.
+    let mut nearest: Vec<_> = tree.nodes.iter()
+        .filter(|(_, node)| node.role() == cpui::accesskit::Role::Label)
+        .map(|(id, node)| (id, node.value(), node.label(), node.bounds()))
+        .collect();
+    nearest.sort_by_key(|(_, value, _, _)| std::cmp::Reverse(
+        value.unwrap_or("").chars().rev().zip(expected.chars().rev())
+            .take_while(|(actual, wanted)| actual == wanted).count()
+    ));
+    nearest.truncate(8);
+    panic!("missing static text {expected:?}; nearest static labels (id, value, label, bounds): {nearest:?}");
 }
 
 fn fields_restricted(text: &str) -> Message {
@@ -4063,6 +4073,8 @@ fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace
                 "positive control {expected}: {allowed_controls:?}");
         }
         assert!(rendered_card_control_labels(&context, &app, locked_id).is_empty());
+        assert_static_text(&context.accessibility(), "Alice: allowed body");
+        assert_static_text(&context.accessibility(), "Bob: locked body");
         context.input.pointer = None;
         app.app.toasts.bulk_hover(false, start + Duration::from_millis(8400));
         assert_eq!(app.app.toasts.restore_at(), Some(start + Duration::from_millis(10400)));
@@ -4073,7 +4085,7 @@ fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace
             assert!(controls.is_empty(),
                 "locked B borrowed controls at {ms}ms, locked_first={locked_first}: {controls:?}");
             assert!(!app.app.composer_overlay_rects.contains_key(&locked_id));
-            assert_static_text(&context.accessibility(), "locked body");
+            assert_static_text(&context.accessibility(), "Bob: locked body");
         }
     }
 }
@@ -4101,6 +4113,7 @@ fn late_same_id_advisory_readd_hides_real_renderer_controls_without_new_message(
         assert!(controls.iter().any(|label| label == expected),
             "unknown advisory must fail open: missing {expected} in {controls:?}");
     }
+    assert_static_text(&context.accessibility(), "Alice: late advisory body");
     msg.interaction = Some(advisory(Some(false)));
     assert_eq!(app.app.popup_mgr.add(msg), id);
     for ms in (848..=1248).step_by(16) {
@@ -4114,7 +4127,7 @@ fn late_same_id_advisory_readd_hides_real_renderer_controls_without_new_message(
     assert_eq!(cards[0].messages.len(), 1);
     assert_eq!(cards[0].message_count, 1);
     assert_eq!(cards[0].draft, "retained draft");
-    assert_static_text(&context.accessibility(), "late advisory body");
+    assert_static_text(&context.accessibility(), "Alice: late advisory body");
 }
 
 #[test]
