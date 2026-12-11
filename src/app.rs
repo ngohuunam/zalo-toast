@@ -1802,6 +1802,10 @@ impl NotifyApp {
         history_viewport_rect: Option<(f32, f32, f32, f32)>,
     ) -> Option<(f32, f32, f32, f32)> {
         let mgr = self.popup_mgr.clone();
+        // card_ui owns its measurement contract, including direct renderers
+        // which do not pass the previous frame's returned history viewport.
+        let history_viewport_rect = history_viewport_rect
+            .or_else(|| self.history_viewports.get(&card.id).copied());
         let highlighted = self.toasts.highlighted();
         let presentation_now = self.toasts.time(now);
         let motion = motion && ui.theme().motion > 0.0;
@@ -2197,7 +2201,13 @@ impl NotifyApp {
                                                                     // Retained press/release owns body clicks exactly once.
                                                                     let rect = row.rect();
                                                                     let row_rect = (rect.x, rect.y, rect.w, rect.h);
-                                                                    let previous_rect = message_rows.insert((card.id, index), row_rect);
+                                                                    // Measurement passes can return a zero placeholder.
+                                                                    // Do not destroy the last real hover snapshot with it.
+                                                                    let previous_rect = if row_rect.2 > 0.0 && row_rect.3 > 0.0 {
+                                                                        message_rows.insert((card.id, index), row_rect)
+                                                                    } else {
+                                                                        message_rows.get(&(card.id, index)).copied()
+                                                                    };
                                                                     let hovered_now = message_row_hovered(row_rect, ui.pointer(), message.can_reply());
                                                                     let was_hovered = previous_rect.is_some_and(|old|
                                                                         message_row_hovered(old, ui.pointer(), message.can_reply()));
@@ -2216,7 +2226,6 @@ impl NotifyApp {
                                                                     if !anchor_visible {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                         picker_overlay_rects.remove(&(card.id, index));
-                                                                        if !anchor_measured { ui.request_repaint(); }
                                                                     }
                                                                     if anchor_measured && !anchor_visible {
                                                                         control_hover.insert(react_key, false);
@@ -2483,6 +2492,12 @@ impl NotifyApp {
         if let Some(rect) = next_picker_card_rect {
             if picker_card_rect != Some(rect) { ui.request_repaint(); }
             self.picker_card_rects.insert(card.id, rect);
+        }
+        if let Some(rect) = next_history_rect.filter(|rect| rect.2 > 0.0 && rect.3 > 0.0) {
+            // Follow up only when retained geometry advances, not forever
+            // whenever a caller omits its optional measurement argument.
+            if history_viewport_rect != Some(rect) { ui.request_repaint(); }
+            self.history_viewports.insert(card.id, rect);
         }
         // Send status is paint-only: never add a lane or change preview width.
         let sending = card.status == CardStatus::Sending;
@@ -2782,7 +2797,8 @@ fn action_overlay_rect(
     Some((x, y, width, height))
 }
 
-// None is an explicit hidden-picker case: never clamp back across hovered text.
+// Prefer clear space above/below the anchor. In a short body, law 19 permits
+// temporary text overlap, but never header overlap or growth of the body.
 fn picker_overlay_rect(
     (rx, ry, rw, rh): (f32, f32, f32, f32),
     action_top: f32,
@@ -2790,10 +2806,25 @@ fn picker_overlay_rect(
     (cx, cy, cw, ch): (f32, f32, f32, f32),
     (vw, vh): (f32, f32),
 ) -> Option<(f32, f32, f32, f32)> {
-    let left = cx.max(0.0) + PICKER_SAFE_INSET;
-    let top = cy.max(0.0) + PICKER_SAFE_INSET;
-    let right = (cx + cw).min(vw) - PICKER_SAFE_INSET;
-    let bottom = (cy + ch).min(vh) - PICKER_SAFE_INSET;
+    let body_top = cy.max(0.0);
+    let body_bottom = (cy + ch).min(vh);
+    let body_left = cx.max(0.0);
+    let body_right = (cx + cw).min(vw);
+    // Production also checks horizontal anchor visibility before painting.
+    // Keep off-edge rows horizontally clampable, but never rescue an anchor
+    // whose first line has scrolled above the body/header boundary.
+    if rw <= 0.0 || rh <= 0.0 || ry < body_top
+        || ry + rh.min(MESSAGE_LINE_HEIGHT) > body_bottom {
+        return None;
+    }
+    let left = body_left + PICKER_SAFE_INSET;
+    let right = body_right - PICKER_SAFE_INSET;
+    // Keep the normal inset when possible; body40 needs 5px rather than 8px
+    // on each side of a 30px picker. The body itself never changes size.
+    let vertical_inset = ((body_bottom - body_top - PICKER_HEIGHT) / 2.0)
+        .clamp(0.0, PICKER_SAFE_INSET);
+    let top = body_top + vertical_inset;
+    let bottom = body_bottom - vertical_inset;
     let width = PICKER_WIDTH.min(right - left);
     // Below 24px per icon, hide explicitly rather than clip the six glyphs.
     if picker_cell_width(width) < 24.0 || bottom - top < PICKER_HEIGHT || rw <= 0.0 || rh <= 0.0 {
@@ -2808,7 +2839,9 @@ fn picker_overlay_rect(
     } else if above >= top && above + PICKER_HEIGHT <= bottom {
         above
     } else {
-        return None;
+        // Tooltip-like overlap is preferable to dropping the picker on short
+        // cards. Clamp strictly to BODY; never borrow space from the header.
+        below.clamp(top, bottom - PICKER_HEIGHT)
     };
     Some((x, y, width, PICKER_HEIGHT))
 }
@@ -2844,9 +2877,10 @@ fn message_row_hovered(
     })
 }
 
-/// Prefer the row actually under the pointer, then the nearest first-line
-/// action anchor. Retain the current owner only on an exact distance tie;
-/// stable index order breaks initial ties independently of HashMap order.
+/// Locked text interiors take precedence over neighbouring controls; otherwise
+/// retained action hits precede text, then the nearest first-line action anchor.
+/// Retain the current owner only on an exact distance tie; stable index order
+/// breaks initial ties independently of HashMap order.
 fn message_hover_owner(
     rows: &[(usize, (f32, f32, f32, f32), bool, bool)],
     pointer: Option<(f32, f32)>,
@@ -2860,9 +2894,11 @@ fn message_hover_owner(
         .min_by(|a, b| {
             let in_a = rect_contains(a.1, pointer);
             let in_b = rect_contains(b.1, pointer);
-            // A clamped, already visible action owns its pixels before
-            // the neighbouring text beneath it, just like the picker does.
-            (b.2 && b.3).cmp(&(a.2 && a.3))
+            // An explicitly locked row owns its text interior: adjacent
+            // controls must not be borrowed into a forbidden message. On an
+            // allowed neighbour, actual retained action pixels keep ownership.
+            (in_b && !b.2).cmp(&(in_a && !a.2))
+                .then_with(|| (b.2 && b.3).cmp(&(a.2 && a.3)))
                 .then_with(|| in_b.cmp(&in_a))
                 .then_with(|| {
                     let da = (pointer.1 - (a.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();

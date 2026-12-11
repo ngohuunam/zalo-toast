@@ -189,10 +189,30 @@ fn compact_layout_picker_full_multiline_row_never_overlaps_when_flipped() {
 }
 
 #[test]
-fn compact_layout_picker_impossible_nonoverlap_or_width_hides_explicitly() {
-    assert_eq!(picker_overlay_rect((10.0, 8.0, 360.0, 84.0), -9.0, 82.0, (0.0, 0.0, 380.0, 100.0), (380.0, 100.0)), None);
+fn compact_layout_picker_short_body_overlaps_text_but_invalid_width_hides_explicitly() {
+    // Law 19 replaces the old impossible-nonoverlap => None contract.
+    assert_eq!(picker_overlay_rect((10.0, 8.0, 360.0, 84.0), -9.0, 82.0,
+        (0.0, 0.0, 380.0, 100.0), (380.0, 100.0)), Some((172.0, 62.0, 200.0, 30.0)));
     assert_eq!(picker_overlay_rect((10.0, 60.0, 140.0, 22.0), -9.0, 82.0, (0.0, 0.0, 160.0, 240.0), (380.0, 300.0)), None);
     assert_eq!(picker_overlay_rect((0.0, 0.0, 0.0, 0.0), -9.0, 82.0, (0.0, 0.0, 380.0, 300.0), (380.0, 300.0)), None);
+}
+
+#[test]
+fn hc_c_picker_body40_overlaps_only_visible_body_and_hides_occluded_anchor() {
+    let body = (10.0, 60.0, 360.0, 40.0);
+    let row = (10.0, 69.0, 360.0, 22.0);
+    let (x, y, w, h) = picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0))
+        .expect("law 19: a body40 picker must not be dropped");
+    assert_eq!((y, h), (65.0, 30.0));
+    assert!(x >= body.0 && x + w <= body.0 + body.2);
+    assert!(y >= body.1 && y + h <= body.1 + body.3);
+    assert!(y < row.1 + row.3 && y + h > row.1, "short body deliberately overlaps text");
+    for row_y in [59.0, 50.0, 38.0] {
+        assert_eq!(picker_overlay_rect((row.0, row_y, row.2, row.3), -9.0, 82.0,
+            body, (380.0, 300.0)), None, "header-hidden anchor cannot use overlap fallback");
+    }
+    assert_eq!(picker_overlay_rect((10.0, 60.0, 360.0, 22.0), -9.0, 82.0,
+        (10.0, 60.0, 360.0, 29.0), (380.0, 300.0)), None);
 }
 
 #[test]
@@ -211,6 +231,10 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
     };
     let normal_text = bounds(&context);
     let normal_row = app.0.message_rows[&(id, 0)];
+    let normal_card = app.0.picker_card_rects[&id];
+    let normal_history = app.0.history_viewports[&id];
+    let normal_popup_size = app.0.popup_size;
+    assert!((normal_history.3 - 40.0).abs() < 0.01, "one-line BODY must stay 40px");
     assert!(!normal_text.is_empty());
 
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
@@ -232,6 +256,24 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
     assert_eq!(normal_text, picker_text);
     assert_eq!(normal_row, picker_row);
     assert!(app.0.picker_overlay_rects.contains_key(&(id, 0)));
+    assert_eq!(app.0.picker_card_rects[&id], normal_card, "picker cannot grow the card");
+    assert_eq!(app.0.history_viewports[&id], normal_history, "picker cannot grow BODY");
+    assert_eq!(app.0.popup_size, normal_popup_size);
+    let cells = &app.0.picker_overlay_rects[&(id, 0)];
+    assert_eq!(cells.len(), PICKER_CELL_COUNT);
+    let (cx, cy, cw, ch) = normal_card;
+    let (hx, hy, hw, hh) = normal_history;
+    let image = target.snapshot();
+    let left = cx.max(hx).max(0.0);
+    let top = cy.max(hy).max(0.0);
+    let right = (cx + cw).min(hx + hw).min(image.width as f32);
+    let bottom = (cy + ch).min(hy + hh).min(image.height as f32);
+    assert!(top > cy, "header must be above the measured body");
+    for &(x, y, w, h) in cells {
+        assert!(w > 0.0 && h > 0.0);
+        assert!(x >= left && y >= top && x + w <= right && y + h <= bottom,
+            "short-card picker cell crosses body/header/window");
+    }
 
     context.input.pointer = None;
     app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
@@ -433,6 +475,22 @@ fn hc_b_clamped_action_hit_keeps_owner_over_underlying_row() {
     assert_eq!(message_hover_owner(&forbidden, Some((330.0, 96.0)), Some(0)), Some(1));
     let no_hit = [(0, rows[0].1, true, false), rows[1]];
     assert_eq!(message_hover_owner(&no_hit, Some((330.0, 96.0)), Some(0)), Some(1));
+}
+
+#[test]
+fn hc_c_retained_action_ownership_respects_locked_text_in_either_order() {
+    let upper = (0, (10.0, 69.0, 360.0, 22.0), true, true);
+    let pointer = Some((330.0, 96.0));
+    for allowed in [false, true] {
+        let lower = (1, (10.0, 95.0, 360.0, 22.0), allowed, false);
+        let expected = Some(if allowed { 0 } else { 1 });
+        for rows in [[upper, lower], [lower, upper]] {
+            for current in [None, Some(0), Some(1)] {
+                assert_eq!(message_hover_owner(&rows, pointer, current), expected,
+                    "locked text beats adjacent controls; allowed text preserves retained hit");
+            }
+        }
+    }
 }
 
 #[test]
