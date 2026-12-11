@@ -3094,7 +3094,7 @@ fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
     mgr.set_defer_completion(true);
     let mut app = popup();
     app.0.popup_mgr = mgr.clone();
-    let id = mgr.add(Message::display_only(
+    let mut original = Message::display_only(
         "acct",
         "conv",
         "Conv",
@@ -3103,17 +3103,30 @@ fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
         "1",
         false,
         0,
-    ));
+    );
+    // The real reply action selects a quote. Its provenance must pass
+    // begin_send's validation before the send callback can start.
+    original.cli_msg_id = "cli-original".into();
+    original.owner_uid = "sender".into();
+    original.quote_msg_type = Some(1);
+    original.quote_ts = "1795970058546".into();
+    original.quote_content = original.text.clone();
+    assert!(original.quote().is_ok(), "reply fixture needs a valid quote");
+    let id = mgr.add(original.clone());
     mgr.set_draft(id, "original draft");
     app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     assert_eq!(app.0.editors[&id], "original draft");
+    let quoted = mgr.snapshot().remove(0);
+    assert!(quoted.quoted, "reply must select the original message as a quote");
+    assert_eq!(quoted.quote_message(), &original);
     click_label(&mut app, &mut context, &mut target, ">");
     started_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("send callback did not start");
+    assert_eq!(mgr.snapshot()[0].status, CardStatus::Sending);
     // The editor holds this text while the manager still has the sent draft.
     app.0
         .editors

@@ -317,6 +317,10 @@ fn rd_b_composer_open_close_and_input_growth_have_intermediate_geometry() {
     app.app.composer_open.remove(&id);
     for ms in (1500..=1564).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
+        let footer = app.app.composer_overlay_rects.get(&id)
+            .expect("closing controls stay mounted while fading");
+        assert!(footer.2 > 0.0 && footer.3 > 0.0,
+            "closing frame {ms} must retain measured visible geometry: {footer:?}");
         assert_eq!(app.app.message_rows, rows, "closing frame {ms} moved source");
         assert_eq!(app.app.history_viewports, history);
     }

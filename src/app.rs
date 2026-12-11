@@ -2363,12 +2363,15 @@ impl NotifyApp {
                                 // editor, draft and focus do not move or change identity.
                                 if can_reply && (composer_visible || composer_alpha > 0.0) {
                                     ui.key("composer-footer", |ui| {
+                                        // CPUI does not retain rects for disabled containers.
+                                        // Keep this measurement wrapper live during exit;
+                                        // disable its two control rows instead (same layout/IDs).
                                         let (_, footer) = ui.column().w_fill().gap(4.0)
                                             .opacity(composer_alpha)
                                             .offset(0.0, 8.0 * (1.0 - composer_alpha))
-                                            .disabled(busy || !composer_visible)
                                             .children_with_response(|ui| {
-                                                ui.row().w_fill().h(24.0).gap(4.0).children(|ui| {
+                                                ui.row().w_fill().h(24.0).gap(4.0)
+                                                    .disabled(busy || !composer_visible).children(|ui| {
                                                     ui.column().w_fill().children(|ui| {
                                                         let quote = if card.quoted {
                                                             format!("Trích dẫn {}: {}", card.quote_message().sender,
@@ -2400,7 +2403,8 @@ impl NotifyApp {
                                                     });
                                                 });
                                                 ui.key("composer-editor", |ui| {
-                                                    ui.row().w_fill().gap(6.0).children(|ui| {
+                                                    ui.row().w_fill().gap(6.0)
+                                                        .disabled(busy || !composer_visible).children(|ui| {
                                                         let plain_enter = ui.input().keys.contains(&cpui::Key::Enter)
                                                             && !ui.input().shift;
                                                         let before_enter = editor.clone();
