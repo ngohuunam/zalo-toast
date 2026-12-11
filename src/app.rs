@@ -421,6 +421,8 @@ pub struct NotifyApp {
     message_rows: HashMap<(u64, usize), (f32, f32, f32, f32)>,
     action_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
     picker_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
+    // Exact retained card surface, used only to contain the floating picker.
+    picker_card_rects: HashMap<u64, (f32, f32, f32, f32)>,
     history_viewports: HashMap<u64, (f32, f32, f32, f32)>,
     react_hover_since: HashMap<(u64, usize), Instant>,
     picker_hover: HashMap<(u64, usize), bool>,
@@ -1264,6 +1266,7 @@ impl NotifyApp {
         self.history_viewports.retain(|id, _| ids.contains(id));
         self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
+        self.picker_card_rects.retain(|id, _| ids.contains(id));
         if toasts.is_empty() && alert.is_none() {
             self.popup_open = false;
             self.popup_ready = false;
@@ -1760,7 +1763,7 @@ impl NotifyApp {
         // outside its scroll. Use the desktop, never the resized popup height.
         let history_max_height = winutil::work_area(&self.monitor)
             .map_or(240.0, |(_, top, _, bottom)| {
-                // Five stable 30px text rows, four 10px gaps and two 5px edges.
+                // Five stable 22px text rows, four 4px gaps and two 9px edges.
                 // The old desktop fraction could be smaller than that baseline.
                 240.0f32.min((bottom - top) as f32 / ui.scale_factor() * 0.3)
                     .max(COMPACT_HISTORY_HEIGHT)
@@ -1794,6 +1797,22 @@ impl NotifyApp {
                         .is_some_and(|rects| hit_rects_contains(rects, pointer))
                 }))
         });
+        // Resolve once from the same retained snapshot for every row. At 26px
+        // pitch the 40px action targets overlap: declaration order must not
+        // select the last row or let a fading overlay steal its neighbour.
+        let hover_candidates = card.messages.iter().enumerate().filter_map(|(index, message)| {
+            let rect = self.message_rows.get(&(card.id, index)).copied()?;
+            let overlay_hit = ui.pointer().is_some_and(|pointer| {
+                self.action_overlay_rects.get(&(card.id, index))
+                    .is_some_and(|rects| hit_rects_contains(rects, pointer))
+            });
+            Some((index, rect, message.can_reply(), overlay_hit))
+        }).collect::<Vec<_>>();
+        let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
+        let row_pointer_owner = picker_pointer_owner.or_else(||
+            message_hover_owner(&hover_candidates, ui.pointer(), current_row));
+        let picker_card_rect = self.picker_card_rects.get(&card.id).copied();
+        let mut next_picker_card_rect = None;
         let message_rows = &mut self.message_rows;
         let composer_overlay_rects = &mut self.composer_overlay_rects;
         let action_overlay_rects = &mut self.action_overlay_rects;
@@ -2102,10 +2121,9 @@ impl NotifyApp {
                                                                 .column()
                                                                 .w_fill()
                                                                 .children_with_response(|ui| {
-                                                                    // Retain row geometry: parent responses arrive after
-                                                                    // their children. Hover reveals actions inside a
-                                                                    // permanently reserved lane, keeping text geometry
-                                                                    // identical before, during and after hover.
+                                                                    // Retain text geometry: parent responses arrive after
+                                                                    // children. Actions float outside layout, so hover
+                                                                    // never changes text width, row height or pitch.
                                                                     // While a press is held, the open row is
                                                                     // the pre-press snapshot, not the live
                                                                     // pointer position (see popup_ui_at).
@@ -2114,19 +2132,10 @@ impl NotifyApp {
                                                                     } else if press_active {
                                                                         press_frozen_row == Some((card.id, index))
                                                                     } else {
-                                                                        let rect = message_rows.get(&(card.id, index)).copied();
-                                                                        let hovered = rect.is_some_and(|rect|
-                                                                            message_row_hovered(rect, ui.pointer(), message.can_reply()))
-                                                                            || (message.can_reply() && ui.pointer().is_some_and(|pointer|
-                                                                                action_overlay_rects.get(&(card.id, index))
-                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))
-                                                                                || picker_overlay_rects.get(&(card.id, index))
-                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))));
+                                                                        let hovered = row_pointer_owner == Some(index);
                                                                         if hovered {
                                                                             *frame_hover_row = Some((card.id, index));
                                                                         }
-                                                                        // Own the actual out-of-flow action edge, not a
-                                                                        // broad +/-30px band shared with adjacent rows.
                                                                         hovered
                                                                     };
                                                                     let sending_reaction = card.reaction_for(message)
@@ -2224,7 +2233,7 @@ impl NotifyApp {
                                                                     let row_open = row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
-                                                                    if !row_open || busy || !message.can_reply() || sending_reaction {
+                                                                    if !row_hovered || busy || !message.can_reply() || sending_reaction {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                     }
                                                                     if picker_target.as_ref() != Some(message) || busy || !message.can_reply() {
@@ -2233,21 +2242,17 @@ impl NotifyApp {
                                                                     let actions_w = if message.can_reply() {
                                                                         CONTROL_HOVER_SIZE * 2.0 + 2.0
                                                                     } else { 0.0 };
-                                                                    let font = cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale);
-                                                                    let regular = ui.font_system().metrics(font);
-                                                                    let bold = ui.font_system().metrics(font.bold());
-                                                                    let first_line = (regular.ascent + regular.descent)
-                                                                        .max(bold.ascent + bold.descent).ceil();
+                                                                    let first_line = MESSAGE_LINE_HEIGHT;
                                                                     let line_height = first_line / ui.theme().text_scale;
-                                                                    let text_top = ((CONTROL_REST_SIZE - first_line) / 2.0).max(0.0);
+                                                                    let text_top = ((HISTORY_ROW_MIN_HEIGHT - first_line) / 2.0).max(0.0);
                                                                     let action_top = text_top + first_line / 2.0 - CONTROL_HOVER_SIZE / 2.0;
                                                                     let mut actions_shown = 0.0;
                                                                     let mut action_enabled = false;
                                                                     // Overlay visibility never participates in the text row's layout.
-                                                                    let (_, row) = ui.column().w_fill().min_h(CONTROL_REST_SIZE)
+                                                                    let (_, row) = ui.column().w_fill().min_h(HISTORY_ROW_MIN_HEIGHT)
                                                                         .pt(text_top).line_height(line_height)
                                                                         .children_with_response(|ui| {
-                                                                            action_enabled = row_open && message.can_reply();
+                                                                            action_enabled = row_hovered && message.can_reply();
                                                                             actions_shown = ui.animate_with(
                                                                                 "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
                                                                                 cpui::Motion::new(0.18).ease_out(),
@@ -2342,32 +2347,20 @@ impl NotifyApp {
                                                                         cpui::Motion::new(0.18).ease_out(),
                                                                     );
                                                                     if picker_alpha > 0.0 && message.can_reply() {
-                                                                        const PICKER_WIDTH: f32 = 200.0;
-                                                                        const PICKER_HEIGHT: f32 = 30.0;
-                                                                        // A short history cannot fit both layers: the picker may
-                                                                        // float over the header, never over its react button.
-                                                                        let (window_w, window_h) = ui.window_size();
-                                                                        let picker_bounds = (8.0, 8.0, (window_w - 16.0).max(0.0), (window_h - 16.0).max(0.0));
-                                                                        let picker_width = picker_bounds.2.min(PICKER_WIDTH);
-                                                                        let picker_button_width = (picker_width - 20.0) / 6.0;
-                                                                        let desired_x = rect.x + rect.w - actions_w;
-                                                                        let desired_y = picker_overlay_y(
-                                                                            rect.y, action_top, CONTROL_HOVER_SIZE,
-                                                                            PICKER_HEIGHT, picker_bounds,
-                                                                        );
-                                                                        let (picker_x, picker_y) = clamp_overlay_position(
-                                                                            desired_x, desired_y, picker_width, PICKER_HEIGHT, picker_bounds,
-                                                                        );
+                                                                        // Use the retained card surface, not the window alone.
+                                                                        // Until it exists (or when no non-overlapping slot fits),
+                                                                        // explicitly hide and retire stale picker hit targets.
+                                                                        let placement = picker_card_rect.and_then(|card_rect|
+                                                                            picker_overlay_rect(row_rect, action_top, actions_w, card_rect, ui.window_size()));
+                                                                        if let Some((picker_x, picker_y, picker_width, _)) = placement {
+                                                                        let picker_button_width = picker_cell_width(picker_width);
                                                                         let mut picker_button_rects = Vec::new();
                                                                         let picker_response = ui.key("row-picker-overlay", |ui| { ui.overlay(Place::At(picker_x, picker_y))
                                                                             .w(picker_width).h(PICKER_HEIGHT).opacity(picker_alpha)
                                                                             .disabled(busy || !picker_open)
                                                                             .children_with_response(|ui| {
-                                                                                let mut picker_theme = ui.theme();
-                                                                                picker_theme.control_height = 30.0;
-                                                                                picker_theme.font_size = 17.0;
-                                                                                ui.with_theme(picker_theme, |ui| {
-                                                                                    ui.row().w(picker_width).h(PICKER_HEIGHT).gap(4.0)
+                                                                                ui.with_theme(picker_button_theme(ui.theme()), |ui| {
+                                                                                    ui.row().w(picker_width).h(PICKER_HEIGHT).p(0.0).gap(PICKER_GAP)
                                                                                         .children(|ui| {
                                                                                             for icon in REACTION_PICKER_ICONS {
                                                                                                 let button = ui.button(reaction_glyph(icon)).w(picker_button_width).response();
@@ -2403,6 +2396,10 @@ impl NotifyApp {
                                                                         picker_hover.insert((card.id, index), ui.pointer()
                                                                             .is_some_and(|p| rect_contains(picker_rect, p)));
                                                                         let _ = picker_response;
+                                                                        } else {
+                                                                            picker_overlay_rects.remove(&(card.id, index));
+                                                                            picker_hover.insert((card.id, index), false);
+                                                                        }
                                                                     }
                                                                 });
                                                             expand |= response.clicked() && !react_used;
@@ -2447,12 +2444,20 @@ impl NotifyApp {
                         });
                     });
                 });
+            let surface = response.rect();
+            if surface.w > 0.0 && surface.h > 0.0 {
+                next_picker_card_rect = Some((surface.x, surface.y, surface.w, surface.h));
+            }
             hovered = response.hovered();
             // CPUI routes child controls to themselves, not this card response.
             if response.clicked() {
                 expand = true;
             }
         });
+        if let Some(rect) = next_picker_card_rect {
+            if picker_card_rect != Some(rect) { ui.request_repaint(); }
+            self.picker_card_rects.insert(card.id, rect);
+        }
         // Send status is paint-only: never add a lane or change preview width.
         let sending = card.status == CardStatus::Sending;
         let sending_alpha = ui.animate_with(
@@ -2682,10 +2687,12 @@ impl cpui::Widget for AccessiblePreview<'_> {
 
 const CONTROL_REST_SIZE: f32 = 30.0;
 const CONTROL_HOVER_SIZE: f32 = 40.0;
-const HISTORY_ROW_GAP: f32 = 10.0;
-const HISTORY_ACTION_EDGE: f32 = (CONTROL_HOVER_SIZE - CONTROL_REST_SIZE) / 2.0;
+const MESSAGE_LINE_HEIGHT: f32 = 22.0;
+const HISTORY_ROW_MIN_HEIGHT: f32 = MESSAGE_LINE_HEIGHT;
+const HISTORY_ROW_GAP: f32 = 4.0;
+const HISTORY_ACTION_EDGE: f32 = (CONTROL_HOVER_SIZE - HISTORY_ROW_MIN_HEIGHT) / 2.0;
 const COMPACT_HISTORY_HEIGHT: f32 =
-    CONTROL_REST_SIZE * 5.0 + HISTORY_ROW_GAP * 4.0 + HISTORY_ACTION_EDGE * 2.0;
+    HISTORY_ROW_MIN_HEIGHT * 5.0 + HISTORY_ROW_GAP * 4.0 + HISTORY_ACTION_EDGE * 2.0;
 
 fn rect_contains((x, y, w, h): (f32, f32, f32, f32), (px, py): (f32, f32)) -> bool {
     px >= x && px < x + w && py >= y && py < y + h
@@ -2695,19 +2702,54 @@ fn hit_rects_contains(rects: &[(f32, f32, f32, f32)], pointer: (f32, f32)) -> bo
     rects.iter().copied().any(|rect| rect_contains(rect, pointer))
 }
 
-fn picker_overlay_y(
-    row_y: f32,
+const PICKER_WIDTH: f32 = 200.0;
+const PICKER_HEIGHT: f32 = 30.0;
+const PICKER_GAP: f32 = 4.0;
+const PICKER_SAFE_INSET: f32 = 8.0;
+const PICKER_CELL_COUNT: usize = 6;
+
+fn picker_button_theme(mut theme: cpui::Theme) -> cpui::Theme {
+    theme.control_height = PICKER_HEIGHT;
+    theme.font_size = 17.0;
+    // Native Medium buttons use spacing * 1.75 on both sides and center()
+    // on both axes. Zero padding preserves their full centered content box.
+    theme.spacing = 0.0;
+    theme
+}
+
+fn picker_cell_width(width: f32) -> f32 {
+    (width - PICKER_GAP * (PICKER_CELL_COUNT - 1) as f32) / PICKER_CELL_COUNT as f32
+}
+
+// None is an explicit hidden-picker case: never clamp back across hovered text.
+fn picker_overlay_rect(
+    (rx, ry, rw, rh): (f32, f32, f32, f32),
     action_top: f32,
-    action_height: f32,
-    picker_height: f32,
-    (_bx, by, _bw, bh): (f32, f32, f32, f32),
-) -> f32 {
-    let below = row_y + action_top + action_height + 4.0;
-    if below + picker_height <= by + bh {
-        below
-    } else {
-        row_y + action_top - picker_height - 4.0
+    action_width: f32,
+    (cx, cy, cw, ch): (f32, f32, f32, f32),
+    (vw, vh): (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let left = cx.max(0.0) + PICKER_SAFE_INSET;
+    let top = cy.max(0.0) + PICKER_SAFE_INSET;
+    let right = (cx + cw).min(vw) - PICKER_SAFE_INSET;
+    let bottom = (cy + ch).min(vh) - PICKER_SAFE_INSET;
+    let width = PICKER_WIDTH.min(right - left);
+    // Below 24px per icon, hide explicitly rather than clip the six glyphs.
+    if picker_cell_width(width) < 24.0 || bottom - top < PICKER_HEIGHT || rw <= 0.0 || rh <= 0.0 {
+        return None;
     }
+    let x = (rx + rw - action_width).clamp(left, right - width);
+    // Clear the FULL message, plus its protruding action target, on either side.
+    let below = (ry + rh).max(ry + action_top + CONTROL_HOVER_SIZE) + PICKER_GAP;
+    let above = ry.min(ry + action_top) - PICKER_HEIGHT - PICKER_GAP;
+    let y = if below >= top && below + PICKER_HEIGHT <= bottom {
+        below
+    } else if above >= top && above + PICKER_HEIGHT <= bottom {
+        above
+    } else {
+        return None;
+    };
+    Some((x, y, width, PICKER_HEIGHT))
 }
 
 fn clamp_overlay_position(
@@ -2729,15 +2771,44 @@ fn message_row_hovered(
 ) -> bool {
     pointer.is_some_and(|(px, py)| {
         let in_row = px >= x && px < x + w && py >= y && py < y + h;
-        // Only the reserved action lane owns the 5px protrusions. Adjacent
-        // 30px rows have a 10px gap, so their 40px targets never overlap.
+        // The 40px action target is anchored to the first text line, not
+        // the centre/bottom of a wrapped message. Ownership is resolved
+        // across rows by message_hover_owner before controls are rendered.
         let in_actions = can_reply
             && px >= (x + w - (CONTROL_HOVER_SIZE * 2.0 + 2.0)).max(x)
             && px < x + w
             && py >= y - HISTORY_ACTION_EDGE
-            && py < y + h + HISTORY_ACTION_EDGE;
+            && py < y - HISTORY_ACTION_EDGE + CONTROL_HOVER_SIZE;
         in_row || in_actions
     })
+}
+
+/// Prefer the row actually under the pointer, then the nearest first-line
+/// action anchor. Retain the current owner only on an exact distance tie;
+/// stable index order breaks initial ties independently of HashMap order.
+fn message_hover_owner(
+    rows: &[(usize, (f32, f32, f32, f32), bool, bool)],
+    pointer: Option<(f32, f32)>,
+    current: Option<usize>,
+) -> Option<usize> {
+    let pointer = pointer?;
+    rows.iter()
+        .filter(|(_, rect, can_reply, overlay_hit)| {
+            message_row_hovered(*rect, Some(pointer), *can_reply) || (*can_reply && *overlay_hit)
+        })
+        .min_by(|a, b| {
+            let in_a = rect_contains(a.1, pointer);
+            let in_b = rect_contains(b.1, pointer);
+            in_b.cmp(&in_a)
+                .then_with(|| {
+                    let da = (pointer.1 - (a.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();
+                    let db = (pointer.1 - (b.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();
+                    da.total_cmp(&db)
+                })
+                .then_with(|| (current == Some(b.0)).cmp(&(current == Some(a.0))))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .map(|row| row.0)
 }
 
 fn animated_control_size(
@@ -2984,6 +3055,7 @@ pub fn run() {
         message_rows: HashMap::new(),
         action_overlay_rects: HashMap::new(),
         picker_overlay_rects: HashMap::new(),
+        picker_card_rects: HashMap::new(),
         history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),

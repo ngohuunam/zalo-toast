@@ -47,20 +47,22 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
 fn compact_layout_budget_includes_action_edges() {
     assert_eq!(CONTROL_REST_SIZE, 30.0);
     assert_eq!(CONTROL_HOVER_SIZE, 40.0);
-    assert_eq!(HISTORY_ROW_GAP, 10.0);
-    assert_eq!(HISTORY_ACTION_EDGE, 5.0);
-    assert_eq!(COMPACT_HISTORY_HEIGHT, 200.0);
+    assert_eq!(MESSAGE_LINE_HEIGHT, 22.0);
+    assert_eq!(HISTORY_ROW_MIN_HEIGHT, 22.0);
+    assert_eq!(HISTORY_ROW_GAP, 4.0);
+    assert_eq!(HISTORY_ACTION_EDGE, 9.0);
+    assert_eq!(COMPACT_HISTORY_HEIGHT, 144.0);
 }
 
 #[test]
 fn compact_layout_hover_owns_only_its_protruding_action_lane() {
-    let row = (10.0, 20.0, 300.0, 30.0);
-    for y in [15.0, 19.0, 50.0, 54.9] {
+    let row = (10.0, 20.0, 300.0, 22.0);
+    for y in [11.0, 19.0, 42.0, 50.9] {
         assert!(message_row_hovered(row, Some((300.0, y)), true));
         assert!(!message_row_hovered(row, Some((300.0, y)), false));
         assert!(!message_row_hovered(row, Some((20.0, y)), true));
     }
-    for y in [14.9, 55.0, 80.0] {
+    for y in [10.9, 51.0, 80.0] {
         assert!(!message_row_hovered(row, Some((300.0, y)), true));
     }
     assert!(message_row_hovered(row, Some((20.0, 20.0)), false));
@@ -69,14 +71,33 @@ fn compact_layout_hover_owns_only_its_protruding_action_lane() {
 }
 
 #[test]
-fn compact_layout_adjacent_action_envelopes_do_not_overlap() {
-    let upper = (0.0, 5.0, 300.0, 30.0);
-    let lower = (0.0, 45.0, 300.0, 30.0);
-    for y in [0.0, 34.0, 39.9, 40.0, 44.0, 79.9] {
-        let a = message_row_hovered(upper, Some((290.0, y)), true);
-        let b = message_row_hovered(lower, Some((290.0, y)), true);
-        assert_ne!(a, b, "each action-edge point belongs to exactly one row");
+fn compact_layout_adjacent_action_envelopes_have_one_nearest_owner() {
+    let upper = (0.0, 9.0, 300.0, 22.0);
+    let lower = (0.0, 35.0, 300.0, 22.0);
+    let rows = [(0, upper, true, false), (1, lower, true, false)];
+    // Targets genuinely overlap. Row interiors beat a neighbour's protrusion;
+    // the gap uses the nearest first-line centre, not declaration order.
+    for (y, expected) in [(0.0, 0), (26.0, 0), (31.0, 0), (32.9, 0), (33.1, 1), (35.0, 1), (39.9, 1), (65.9, 1)] {
+        assert_eq!(message_hover_owner(&rows, Some((290.0, y)), None), Some(expected));
+        let reverse = [rows[1], rows[0]];
+        assert_eq!(message_hover_owner(&reverse, Some((290.0, y)), None), Some(expected));
     }
+    assert_eq!(message_hover_owner(&rows, Some((290.0, 33.0)), Some(0)), Some(0));
+    assert_eq!(message_hover_owner(&rows, Some((290.0, 33.0)), Some(1)), Some(1));
+    assert_eq!(message_hover_owner(&rows, Some((290.0, 66.0)), None), None);
+    assert_eq!(message_hover_owner(&rows, None, Some(0)), None);
+}
+
+#[test]
+fn compact_layout_current_overlay_cannot_steal_adjacent_row_or_locked_actions() {
+    let upper = (0, (0.0, 9.0, 300.0, 22.0), true, true);
+    let lower = (1, (0.0, 35.0, 300.0, 22.0), false, false);
+    let rows = [upper, lower];
+    assert_eq!(message_hover_owner(&rows, Some((290.0, 36.0)), Some(0)), Some(1));
+    assert_eq!(message_hover_owner(&[lower], Some((290.0, 58.0)), Some(1)), None);
+    let wrapped = (0.0, 20.0, 300.0, 66.0);
+    assert!(message_row_hovered(wrapped, Some((290.0, 85.9)), true));
+    assert!(!message_row_hovered(wrapped, Some((290.0, 86.0)), true));
 }
 
 #[test]
@@ -97,9 +118,81 @@ fn compact_layout_click_fallback_excludes_buttons_not_overlay_blank_space() {
 
 #[test]
 fn compact_layout_picker_flips_above_at_history_viewport_bottom() {
-    let viewport = (20.0, 100.0, 220.0, 120.0);
-    assert_eq!(picker_overlay_y(125.0, -5.0, 40.0, 30.0, viewport), 164.0);
-    assert_eq!(picker_overlay_y(185.0, -5.0, 40.0, 30.0, viewport), 146.0);
+    let card = (0.0, 92.0, 260.0, 136.0);
+    let viewport = (300.0, 300.0);
+    assert_eq!(picker_overlay_rect((20.0, 125.0, 220.0, 30.0), -5.0, 82.0, card, viewport), Some((52.0, 164.0, 200.0, 30.0)));
+    assert_eq!(picker_overlay_rect((20.0, 185.0, 220.0, 30.0), -5.0, 82.0, card, viewport), Some((52.0, 146.0, 200.0, 30.0)));
+}
+
+#[test]
+fn compact_layout_picker_theme_removes_native_padding_without_changing_outer_theme() {
+    let outer = cpui::Theme::dark();
+    let before_spacing = outer.spacing;
+    let picker = picker_button_theme(outer.clone());
+    assert_eq!(picker.spacing, 0.0);
+    assert_eq!(picker.control_height, PICKER_HEIGHT);
+    assert_eq!(picker.font_size, 17.0);
+    assert_eq!(outer.spacing, before_spacing);
+    // Medium's horizontal padding is spacing * 1.75. With this theme the
+    // native button's center() has the full cell on BOTH axes, for all six.
+    for _ in 0..PICKER_CELL_COUNT {
+        assert_eq!(picker_cell_width(PICKER_WIDTH) - 2.0 * picker.spacing * 1.75, 30.0);
+        assert_eq!(picker.control_height, 30.0);
+    }
+}
+
+#[test]
+fn compact_layout_picker_equal_cells_fill_normal_and_narrow_widths() {
+    for width in [200.0, 174.0] {
+        let cell = picker_cell_width(width);
+        assert!(cell >= 24.0);
+        let mut previous_right = 0.0;
+        for index in 0..PICKER_CELL_COUNT {
+            let x = index as f32 * (cell + PICKER_GAP);
+            assert!((x - previous_right - if index == 0 { 0.0 } else { PICKER_GAP }).abs() < 0.001);
+            previous_right = x + cell;
+        }
+        assert!((previous_right - width).abs() < 0.001);
+    }
+    assert_eq!(picker_cell_width(200.0), 30.0);
+    assert_eq!(PICKER_HEIGHT, 30.0);
+}
+
+#[test]
+fn compact_layout_picker_clamps_both_card_edges_and_viewport_intersection() {
+    for card in [(8.0, 8.0, 380.0, 240.0), (-20.0, -10.0, 380.0, 270.0), (8.0, 8.0, 190.0, 240.0)] {
+        for row_x in [-50.0, 20.0, 300.0] {
+            let (x, y, w, h) = picker_overlay_rect((row_x, 80.0, 356.0, 30.0), -5.0, 82.0, card, (350.0, 220.0)).unwrap();
+            assert!(x >= card.0.max(0.0) + 8.0);
+            assert!(x + w <= (card.0 + card.2).min(350.0) - 8.0 + 0.001);
+            assert!(y >= card.1.max(0.0) + 8.0);
+            assert!(y + h <= (card.1 + card.3).min(220.0) - 8.0);
+        }
+    }
+}
+
+#[test]
+fn compact_layout_picker_full_multiline_row_never_overlaps_when_flipped() {
+    let card = (0.0, 0.0, 380.0, 300.0);
+    // The action is on line one; placing below it would cover the later lines.
+    let row = (10.0, 100.0, 360.0, 150.0);
+    let (_, y, _, h) = picker_overlay_rect(row, -9.0, 82.0, card, (380.0, 300.0)).unwrap();
+    assert_eq!(y, 254.0);
+    assert!(y >= row.1 + row.3 || y + h <= row.1);
+    for row_y in 8..260 {
+        let row = (10.0, row_y as f32, 360.0, 66.0);
+        if let Some((_, y, _, h)) = picker_overlay_rect(row, -9.0, 82.0, card, (380.0, 300.0)) {
+            assert!(y >= row.1 + row.3 || y + h <= row.1);
+            assert!(y >= 8.0 && y + h <= 292.0);
+        }
+    }
+}
+
+#[test]
+fn compact_layout_picker_impossible_nonoverlap_or_width_hides_explicitly() {
+    assert_eq!(picker_overlay_rect((10.0, 8.0, 360.0, 84.0), -9.0, 82.0, (0.0, 0.0, 380.0, 100.0), (380.0, 100.0)), None);
+    assert_eq!(picker_overlay_rect((10.0, 60.0, 140.0, 22.0), -9.0, 82.0, (0.0, 0.0, 160.0, 240.0), (380.0, 300.0)), None);
+    assert_eq!(picker_overlay_rect((0.0, 0.0, 0.0, 0.0), -9.0, 82.0, (0.0, 0.0, 380.0, 300.0), (380.0, 300.0)), None);
 }
 
 #[test]
@@ -149,7 +242,7 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
 }
 
 #[test]
-fn compact_layout_five_short_rows_use_200px_and_keep_edge_hover() {
+fn compact_layout_five_short_rows_use_144px_and_keep_edge_hover() {
     let mut app = popup();
     let mut id = 0;
     for index in 0..5 {
@@ -159,11 +252,11 @@ fn compact_layout_five_short_rows_use_200px_and_keep_edge_hover() {
     }
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
-    assert!((app.0.toasts.items[0].compact_history_height - 200.0).abs() < 1.0);
+    assert!((app.0.toasts.items[0].compact_history_height - 144.0).abs() < 1.0);
     let rows = (0..5).map(|i| app.0.message_rows[&(id, i)]).collect::<Vec<_>>();
-    for row in &rows { assert!((row.3 - 30.0).abs() < 1.0); }
+    for row in &rows { assert!((row.3 - 22.0).abs() < 1.0); }
     for pair in rows.windows(2) {
-        assert!((pair[1].1 - pair[0].1 - pair[0].3 - 10.0).abs() < 1.0);
+        assert!((pair[1].1 - pair[0].1 - pair[0].3 - 4.0).abs() < 1.0);
     }
     for index in [0, 4] {
         hover_message_row(&mut app, &mut context, &mut target, id, index);
@@ -173,6 +266,29 @@ fn compact_layout_five_short_rows_use_200px_and_keep_edge_hover() {
         for _ in 0..3 { context.frame(&mut target, &mut app); }
         assert_eq!(app.0.frame_hover_row, Some((id, index)));
         assert!(context.accessibility().nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    }
+}
+
+#[test]
+fn compact_layout_overlapping_controls_follow_nearest_row_without_reflow() {
+    let mut app = popup();
+    let mut id = 0;
+    for index in 0..2 {
+        id = app.0.popup_mgr.add(Message::display_only(
+            "acct", "room", "Chat", "Alice", "short", &format!("owner-{index}"), true, 0,
+        ));
+    }
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let rows = [app.0.message_rows[&(id, 0)], app.0.message_rows[&(id, 1)]];
+    for index in [0, 1, 0, 1] {
+        hover_message_row(&mut app, &mut context, &mut target, id, index);
+        hover_label(&mut app, &mut context, &mut target, "☺");
+        assert_eq!(app.0.frame_hover_row, Some((id, index)));
+        assert!(app.0.action_overlay_rects.contains_key(&(id, index)));
+        assert!(!app.0.action_overlay_rects.contains_key(&(id, 1 - index)));
+        assert!(!app.0.control_hover.get(&(id, 1 - index, 0)).copied().unwrap_or(false));
+        assert_eq!(rows, [app.0.message_rows[&(id, 0)], app.0.message_rows[&(id, 1)]]);
     }
 }
 
@@ -210,19 +326,9 @@ fn hover_layout_keeps_text_geometry_and_first_line_anchor() {
             let rest = button_bounds(&context);
             assert_eq!(rest.y1 - rest.y0, 30.0);
             let text = before[0].1;
-            // Explicit line height uses the maximum regular/bold font metrics.
-            struct FirstLine(f32);
-            impl App for FirstLine {
-                fn ui(&mut self, ui: &mut Ui<'_>) {
-                    let font = cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale);
-                    let regular = ui.font_system().metrics(font);
-                    let bold = ui.font_system().metrics(font.bold());
-                    self.0 = (regular.ascent + regular.descent).max(bold.ascent + bold.descent).ceil();
-                }
-            }
-            let mut probe = FirstLine(0.0);
-            static_context().frame(&mut target, &mut probe);
-            let line = probe.0;
+            // The explicit 22px text pitch also fixes the first-line anchor;
+            // native regular/bold metrics must not change row/control pitch.
+            let line = MESSAGE_LINE_HEIGHT;
             assert!(((rest.y0 + rest.y1) / 2.0 - (text.y0 + line as f64 / 2.0)).abs() < 1.0);
             hover_label(&mut app, &mut context, &mut target, "☺");
             assert_eq!(before, text_bounds(&context));
@@ -840,6 +946,22 @@ fn popup_picker_exposes_only_the_six_basic_reactions() {
         glyph_buttons, 6,
         "picker must offer exactly the six basic reactions"
     );
+    assert_eq!(REACTION_PICKER_ICONS, ["heart", "like", "haha", "wow", "cry", "angry"]);
+    let card_rect = app.0.picker_card_rects[&id];
+    let cells = app.0.picker_overlay_rects.values().next().expect("picker must retain real cell hit rectangles");
+    assert_eq!(cells.len(), PICKER_CELL_COUNT);
+    let first = cells[0];
+    for (index, &(x, y, w, h)) in cells.iter().enumerate() {
+        assert!((w - first.2).abs() < 0.01, "all six retained cells have equal widths");
+        assert!((h - PICKER_HEIGHT).abs() < 0.01);
+        assert!((y - first.1).abs() < 0.01);
+        assert!((x + w / 2.0 - (first.0 + first.2 / 2.0 + index as f32 * (first.2 + PICKER_GAP))).abs() < 0.01);
+        assert!((y + h / 2.0 - (first.1 + PICKER_HEIGHT / 2.0)).abs() < 0.01);
+        assert!(x >= card_rect.0 + PICKER_SAFE_INSET - 0.01);
+        assert!(x + w <= card_rect.0 + card_rect.2 - PICKER_SAFE_INSET + 0.01);
+        assert!(y >= card_rect.1 + PICKER_SAFE_INSET - 0.01);
+        assert!(y + h <= card_rect.1 + card_rect.3 - PICKER_SAFE_INSET + 0.01);
+    }
 }
 use std::time::Duration;
 
@@ -872,6 +994,7 @@ fn popup() -> Popup {
         message_rows: HashMap::new(),
         action_overlay_rects: HashMap::new(),
         picker_overlay_rects: HashMap::new(),
+        picker_card_rects: HashMap::new(),
         history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),
