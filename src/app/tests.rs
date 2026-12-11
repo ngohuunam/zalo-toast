@@ -28,7 +28,12 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
         .nodes
         .iter()
         .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-        .unwrap_or_else(|| panic!("missing {label}"))
+        .unwrap_or_else(|| panic!(
+            "missing {label}; hover={:?}; rows={:?}; history={:?}; actions={:?}; reaction_status={:?}",
+            app.0.hover_row, app.0.message_rows, app.0.history_viewports,
+            app.0.action_overlay_rects, app.0.popup_mgr.snapshot().iter()
+                .map(|c| (c.id, c.react_status)).collect::<Vec<_>>()
+        ))
         .1
         .bounds()
         .unwrap();
@@ -43,6 +48,20 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
 
 // Compare the actual retained text bounds and row geometry through all
 // four hover states, at both popup widths and in expanded/compact mode.
+#[test]
+fn hc_d_retained_row_keeps_live_anchor_but_real_scroll_occlusion_wins() {
+    let body = (0.0, 40.0, 320.0, 40.0);
+    let row = (10.0, 49.0, 300.0, 22.0);
+    let retained = retained_row_rect((0.0, 0.0, 0.0, 0.0), Some(row));
+    assert_eq!(retained, row);
+    assert!(first_line_visible(retained, body));
+    assert!(action_overlay_rect(retained, -9.0, 82.0, 40.0, body).is_some());
+    let scrolled = (10.0, 39.0, 300.0, 22.0);
+    assert_eq!(retained_row_rect(scrolled, Some(row)), scrolled);
+    assert!(!first_line_visible(scrolled, body));
+    assert!(picker_overlay_rect(scrolled, -9.0, 82.0, body, (320.0, 200.0)).is_none());
+}
+
 #[test]
 fn compact_layout_budget_includes_action_edges() {
     assert_eq!(CONTROL_REST_SIZE, 30.0);
@@ -434,7 +453,11 @@ fn hc_a_scrolled_first_line_hides_overlays_and_visible_rows_stay_in_body_without
         assert!(row.1 >= body.1 && row.1 + MESSAGE_LINE_HEIGHT <= body.1 + body.3);
         hover_message_row(&mut app, &mut context, &mut target, id, index);
         hover_label(&mut app, &mut context, &mut target, "☺");
-        let actions = app.0.action_overlay_rects.get(&(id, index)).expect("visible row needs actions");
+        let actions = app.0.action_overlay_rects.get(&(id, index)).unwrap_or_else(|| panic!(
+            "visible row needs actions; index={index}; row={row:?}; body={body:?}; pointer={:?}; owner={:?}; all_actions={:?}; labels={:?}",
+            context.input.pointer, app.0.hover_row, app.0.action_overlay_rects,
+            context.accessibility().nodes.iter().filter_map(|(_, n)| n.label().map(str::to_owned)).collect::<Vec<_>>()
+        ));
         assert_eq!(actions.len(), 2);
         for &rect in actions { assert_contained(rect, body); }
         let react = actions[0];
@@ -2608,7 +2631,12 @@ fn click_label(
         .nodes
         .iter()
         .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-        .unwrap_or_else(|| panic!("missing {label}"))
+        .unwrap_or_else(|| panic!(
+            "missing {label}; hover={:?}; rows={:?}; history={:?}; actions={:?}; reaction_status={:?}",
+            app.0.hover_row, app.0.message_rows, app.0.history_viewports,
+            app.0.action_overlay_rects, app.0.popup_mgr.snapshot().iter()
+                .map(|c| (c.id, c.react_status)).collect::<Vec<_>>()
+        ))
         .1
         .bounds()
         .unwrap();

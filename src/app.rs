@@ -1860,6 +1860,11 @@ impl NotifyApp {
                 self.action_overlay_rects.get(&(card.id, index))
                     .is_some_and(|rects| hit_rects_contains(rects, pointer))
             });
+            // Occluded anchors cannot own a protruding action lane. Their
+            // visible text still accepts the ordinary body/read gesture.
+            if !anchor_visible && !ui.pointer().is_some_and(|p| rect_contains(rect, p)) {
+                return None;
+            }
             Some((index, rect, message.can_reply(), overlay_hit))
         }).collect::<Vec<_>>();
         let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
@@ -2026,7 +2031,10 @@ impl NotifyApp {
                                         scroll_viewport = scroll_viewport.h_fill();
                                     }
                                     let (extent, history_viewport) = scroll_viewport.children_with_response(|ui| {
-                                    let mut scroll = ui.scroll().w_fill().stick_to_end();
+                                    // A newly keyed full-text view opens at its first line,
+                                    // not its tail; subsequent wheel offsets remain native.
+                                    let mut scroll = ui.scroll().w_fill();
+                                    if !expanded { scroll = scroll.stick_to_end(); }
                                     scroll = if capped_compact {
                                         scroll.h_fill()
                                     } else {
@@ -2200,7 +2208,9 @@ impl NotifyApp {
                                                                         });
                                                                     // Retained press/release owns body clicks exactly once.
                                                                     let rect = row.rect();
-                                                                    let row_rect = (rect.x, rect.y, rect.w, rect.h);
+                                                                    let measured_row = (rect.x, rect.y, rect.w, rect.h);
+                                                                    let row_rect = retained_row_rect(measured_row,
+                                                                        message_rows.get(&(card.id, index)).copied());
                                                                     // Measurement passes can return a zero placeholder.
                                                                     // Do not destroy the last real hover snapshot with it.
                                                                     let previous_rect = if row_rect.2 > 0.0 && row_rect.3 > 0.0 {
@@ -2241,9 +2251,14 @@ impl NotifyApp {
                                                                             (state.status == CardStatus::Failed)
                                                                                 .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
                                                                         });
-                                                                        let action_h = CONTROL_HOVER_SIZE + if failed.is_some() { 20.0 } else { 0.0 };
+                                                                        // Failure text is optional; it must never remove retry
+                                                                        // controls or enlarge the card's resting geometry.
+                                                                        let action_h = CONTROL_HOVER_SIZE;
+                                                                        let show_failure = failed.is_some()
+                                                                            && body_bounds.unwrap().3 >= action_h + 20.0;
                                                                         if let Some((action_x, action_y, _, _)) = action_overlay_rect(
-                                                                            row_rect, action_top, actions_w, action_h, body_bounds.unwrap(),
+                                                                            row_rect, action_top, actions_w,
+                                                                            action_h + if show_failure { 20.0 } else { 0.0 }, body_bounds.unwrap(),
                                                                         ) {
                                                                         let mut action_button_rects = Vec::new();
                                                                         ui.key("row-action-overlay", |ui| { ui.overlay(Place::At(action_x, action_y))
@@ -2279,8 +2294,10 @@ impl NotifyApp {
                                                                                         });
                                                                                     }
                                                                                 });
-                                                                                if let Some(text) = failed {
-                                                                                    ui.text(text).muted().truncate();
+                                                                                if show_failure {
+                                                                                    if let Some(text) = failed {
+                                                                                        ui.text(text).muted().truncate();
+                                                                                    }
                                                                                 }
                                                                             });
                                                                         });
@@ -2773,6 +2790,16 @@ fn overlay_body_bounds(
     let right = (cx + cw).min(hx + hw).min(vw);
     let bottom = (cy + ch).min(hy + hh).min(vh);
     (right > x && bottom > y).then_some((x, y, right - x, bottom - y))
+}
+
+// Measurement-only passes must use the same valid row snapshot as ownership.
+// A real nonzero measurement always wins, including a newly occluded anchor.
+fn retained_row_rect(
+    measured: (f32, f32, f32, f32),
+    retained: Option<(f32, f32, f32, f32)>,
+) -> (f32, f32, f32, f32) {
+    if measured.2 > 0.0 && measured.3 > 0.0 { measured }
+    else { retained.unwrap_or(measured) }
 }
 
 fn first_line_visible(

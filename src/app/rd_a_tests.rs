@@ -162,7 +162,17 @@ fn rd_a_reaction_and_picker_do_not_open_either_layer() {
     let mut target = settle(&mut app, &mut context);
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
     click_label(&mut app, &mut context, &mut target, "☺");
-    target = settle(&mut app, &mut context);
+    // Rendering eight frames is not synchronization with Manager's reaction
+    // worker. Preserve the production Sending spinner; wait for its real result
+    // before asserting that retry/dwell controls are available again.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        target = settle(&mut app, &mut context);
+        let card = app.0.popup_mgr.snapshot().into_iter().find(|c| c.id == id).unwrap();
+        if card.react_status != CardStatus::Sending { break; }
+        assert!(Instant::now() < deadline, "reaction worker did not finish: {:?}", card.react_status);
+        std::thread::sleep(Duration::from_millis(1));
+    }
     rd_a_assert_composer(&app, &context, id, false);
     rd_a_assert_reading(&app, id, false);
     assert!(!rd_a_has_value(&context, &full));
