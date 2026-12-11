@@ -526,6 +526,34 @@ fn replayed_message_ids_do_not_append_or_replace_newer_history_and_send_state() 
 }
 
 #[test]
+fn cr_c_repeated_advisory_preserves_history_identity_and_change_count() {
+    let m = Manager::new(None);
+    let changes = Arc::new(AtomicUsize::new(0));
+    let changed = changes.clone();
+    m.set_on_change(Arc::new(move || { changed.fetch_add(1, Ordering::SeqCst); }));
+    let first = test_message("room");
+    let id = m.add(first.clone());
+    let before = m.snapshot().remove(0);
+    let changed_before = changes.load(Ordering::SeqCst);
+    let mut update = first.clone();
+    update.interaction = Some(interaction(Some(false)));
+    assert_eq!(m.add(update.clone()), id);
+    let locked = m.snapshot().remove(0);
+    assert!(!Arc::ptr_eq(&locked.messages, &before.messages));
+    assert!(!locked.messages[0].can_reply());
+    assert_eq!(changes.load(Ordering::SeqCst), changed_before + 1);
+    let changed_locked = changes.load(Ordering::SeqCst);
+    for replay in [update, first] {
+        assert_eq!(m.add(replay), id);
+        let after = m.snapshot().remove(0);
+        assert!(Arc::ptr_eq(&after.messages, &locked.messages));
+        assert_eq!(after.message_count, 1);
+        assert_eq!(after.message, locked.message);
+        assert_eq!(changes.load(Ordering::SeqCst), changed_locked);
+    }
+}
+
+#[test]
 fn concurrent_replays_append_one_message_but_distinct_or_missing_ids_are_kept() {
     let m = Arc::new(Manager::new(None));
     let msg = test_message("room");

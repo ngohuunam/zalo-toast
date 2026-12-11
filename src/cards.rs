@@ -551,7 +551,10 @@ impl Manager {
                                 }
                             };
                             refresh(&mut card.message);
-                            for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                            // Preserve shared history identity for metadata no-ops.
+                            if card.messages.iter().any(|target| target.interaction.as_ref() != Some(&advisory)) {
+                                for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                            }
                             if let Some(target) = &mut card.quote_target { refresh(target); }
                             if let Some(target) = &mut card.attempted_quote_message { refresh(target); }
                             if let Some(target) = &mut card.react_message { refresh(target); }
@@ -579,7 +582,11 @@ impl Manager {
                             }
                         };
                         refresh(&mut card.message);
-                        for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                        if explicit && card.messages.iter().any(|target| {
+                            target.message_id == msg.message_id && target.interaction != msg.interaction
+                        }) {
+                            for target in Arc::make_mut(&mut card.messages) { refresh(target); }
+                        }
                         if let Some(target) = &mut card.quote_target { refresh(target); }
                         if let Some(target) = &mut card.attempted_quote_message { refresh(target); }
                         if let Some(target) = &mut card.react_message { refresh(target); }
