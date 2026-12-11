@@ -1848,7 +1848,11 @@ impl NotifyApp {
         // select the last row or let a fading overlay steal its neighbour.
         let hover_candidates = card.messages.iter().enumerate().filter_map(|(index, message)| {
             let rect = self.message_rows.get(&(card.id, index)).copied()?;
-            let overlay_hit = ui.pointer().is_some_and(|pointer| {
+            let anchor_visible = self.picker_card_rects.get(&card.id).copied()
+                .zip(history_viewport_rect)
+                .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()))
+                .is_some_and(|body| first_line_visible(rect, body));
+            let overlay_hit = anchor_visible && ui.pointer().is_some_and(|pointer| {
                 self.action_overlay_rects.get(&(card.id, index))
                     .is_some_and(|rects| hit_rects_contains(rects, pointer))
             });
@@ -2204,9 +2208,17 @@ impl NotifyApp {
                                                                     let body_bounds = picker_card_rect.zip(history_viewport_rect)
                                                                         .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
                                                                     let anchor_visible = body_bounds.is_some_and(|body| first_line_visible(row_rect, body));
+                                                                    // Missing retained bounds and zero measurement-pass rows
+                                                                    // are not evidence that a real anchor is occluded. Hide
+                                                                    // provisional paint/hits, but preserve its live intent.
+                                                                    let anchor_measured = body_bounds.is_some()
+                                                                        && row_rect.2 > 0.0 && row_rect.3 > 0.0;
                                                                     if !anchor_visible {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                         picker_overlay_rects.remove(&(card.id, index));
+                                                                        if !anchor_measured { ui.request_repaint(); }
+                                                                    }
+                                                                    if anchor_measured && !anchor_visible {
                                                                         control_hover.insert(react_key, false);
                                                                         control_hover.insert(reply_key, false);
                                                                         picker_hover.insert((card.id, index), false);
@@ -2848,7 +2860,10 @@ fn message_hover_owner(
         .min_by(|a, b| {
             let in_a = rect_contains(a.1, pointer);
             let in_b = rect_contains(b.1, pointer);
-            in_b.cmp(&in_a)
+            // A clamped, already visible action owns its pixels before
+            // the neighbouring text beneath it, just like the picker does.
+            (b.2 && b.3).cmp(&(a.2 && a.3))
+                .then_with(|| in_b.cmp(&in_a))
                 .then_with(|| {
                     let da = (pointer.1 - (a.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();
                     let db = (pointer.1 - (b.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();

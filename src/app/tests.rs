@@ -420,6 +420,21 @@ fn hc_a_scrolled_first_line_hides_overlays_and_visible_rows_stay_in_body_without
     }
 }
 
+// A 40px action clamped down from the top anchor overlaps its next row.
+// Retained action pixels must keep their owner, not transfer to that text.
+#[test]
+fn hc_b_clamped_action_hit_keeps_owner_over_underlying_row() {
+    let rows = [
+        (0, (10.0, 69.0, 360.0, 22.0), true, true),
+        (1, (10.0, 95.0, 360.0, 22.0), true, false),
+    ];
+    assert_eq!(message_hover_owner(&rows, Some((330.0, 96.0)), Some(0)), Some(0));
+    let forbidden = [(0, rows[0].1, false, true), rows[1]];
+    assert_eq!(message_hover_owner(&forbidden, Some((330.0, 96.0)), Some(0)), Some(1));
+    let no_hit = [(0, rows[0].1, true, false), rows[1]];
+    assert_eq!(message_hover_owner(&no_hit, Some((330.0, 96.0)), Some(0)), Some(1));
+}
+
 #[test]
 fn compact_layout_five_short_rows_use_144px_and_keep_edge_hover() {
     let mut app = popup();
