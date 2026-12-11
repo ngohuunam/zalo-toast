@@ -2611,6 +2611,22 @@ fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
     assert_eq!(app.0.editors[&id], "draft");
+    // A failed reply keeps its floating editor, but that editor must not
+    // intercept the explicit close gesture (the only draft-discard action).
+    let close = context.accessibility().nodes.iter()
+        .find(|(_, node)| node.label() == Some("✕"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("failed reply retains its close control");
+    let close_center = (
+        ((close.x0 + close.x1) / 2.0) as f32,
+        ((close.y0 + close.y1) / 2.0) as f32,
+    );
+    let composer = app.0.composer_overlay_rects.get(&id).copied()
+        .expect("failed reply retains its floating composer");
+    assert!(
+        !rect_contains(composer, close_center),
+        "failed-reply composer must not cover close: close={close:?}, composer={composer:?}"
+    );
     click_label(&mut app, &mut context, &mut target, "✕");
     assert!(app.0.popup_mgr.snapshot().is_empty());
 }
@@ -2717,12 +2733,15 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         target = settle(&mut app, &mut context);
         assert_eq!(app.0.popup_size.1, expanded_height,
             "hiding a zero-footprint composer must not resize the history");
+        let &(x, y, w, h) = app.0.history_viewports.get(&id).unwrap();
+        assert!(w > 0.0 && h > 0.0,
+            "send status needs the measured history viewport, not an unregistered scroll response: {:?}",
+            (x, y, w, h));
         let loading_tree = context.accessibility();
         assert_loading_icon_without_sending_text(&loading_tree);
         let spinner = loading_tree.nodes.iter()
             .find(|(_, node)| node.value() == Some("◴"))
             .unwrap().1.bounds().unwrap();
-        let &(x, y, w, h) = app.0.history_viewports.get(&id).unwrap();
         assert!(spinner.x0 >= x as f64 && spinner.y0 >= y as f64
             && spinner.x1 <= (x + w) as f64 && spinner.y1 <= (y + h) as f64,
             "send indicator must stay inside existing history: {spinner:?}, {:?}",
@@ -3081,6 +3100,7 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
     // Start over the exposed bottom strip of the actual history viewport.
     let id = app.0.toasts.items[0].card.id;
     let &(hx, hy, hw, hh) = app.0.history_viewports.get(&id).unwrap();
+    assert!(hw > 0.0 && hh > 0.0, "history viewport must be measured");
     let scroll_pointer = (hx + hw / 2.0, hy + hh - 2.0);
     assert!(!rect_contains(app.0.composer_overlay_rects[&id], scroll_pointer),
         "expanded scroll gesture must start on exposed history");
@@ -3457,9 +3477,14 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         bottom.y1 - bottom.y0 > 1000.0,
         "expanded must retain all lines"
     );
-    // Point inside the history, above its fixed overflow cue/composer. Wheel
-    // must leave both the composer and the next toast in place.
-    context.input.pointer = Some((100.0, bottom.y1 as f32 - 20.0));
+    // Use the retained viewport, not the bottom of a long text node that
+    // extends beneath the floating composer. Wheel must reach the inner scroll.
+    let &(hx, hy, hw, hh) = app.0.history_viewports.get(&first_id).unwrap();
+    assert!(hw > 0.0 && hh > 0.0, "history viewport must be measured");
+    let scroll_pointer = (hx + hw / 2.0, hy + hh - 2.0);
+    assert!(!rect_contains(app.0.composer_overlay_rects[&first_id], scroll_pointer),
+        "expanded scroll gesture must start on exposed history");
+    context.input.pointer = Some(scroll_pointer);
     context.input.scroll_began = true;
     context.input.scroll = -100_000.0;
     for _ in 0..3 {

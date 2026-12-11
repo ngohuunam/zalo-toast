@@ -2069,13 +2069,21 @@ impl NotifyApp {
                                         history = history.h(history_height);
                                     }
                                     history.children(|ui| {
+                                    // Scroll responses carry an ID for offset requests, but CPUI
+                                    // does not retain their rects in the widget registry. Measure
+                                    // a matching flow wrapper instead, excluding the cue below.
+                                    let mut scroll_viewport = ui.column().w_fill();
+                                    if capped_compact {
+                                        scroll_viewport = scroll_viewport.h_fill();
+                                    }
+                                    let (extent, history_viewport) = scroll_viewport.children_with_response(|ui| {
                                     let mut scroll = ui.scroll().w_fill().stick_to_end();
                                     scroll = if capped_compact {
                                         scroll.h_fill()
                                     } else {
                                         scroll.max_h(history_height)
                                     };
-                                    let (extent, history_scroll) = scroll.children_with_response(|ui| {
+                                    let (extent, _) = scroll.children_with_response(|ui| {
                                             let (_, content) = ui
                                                 .column()
                                                 .w_fill()
@@ -2416,8 +2424,12 @@ impl NotifyApp {
                                             expand |= content.clicked() && !react_used;
                                             content.rect().h
                                         });
-                                    let history_rect = history_scroll.rect();
-                                    next_history_rect = Some((history_rect.x, history_rect.y, history_rect.w, history_rect.h));
+                                    extent
+                                    });
+                                    let history_rect = history_viewport.rect();
+                                    if history_rect.w > 0.0 && history_rect.h > 0.0 {
+                                        next_history_rect = Some((history_rect.x, history_rect.y, history_rect.w, history_rect.h));
+                                    }
                                     // Keep an idle cue: CPUI's native scrollbar appears on
                                     // hover/scroll, while every earlier entry stays reachable.
                                     if !expanded && newest_start > 0 {
