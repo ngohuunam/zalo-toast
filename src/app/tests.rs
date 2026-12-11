@@ -450,18 +450,22 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     locked.text = "locked body".into();
     locked.message_id = "locked".into();
     locked.interaction = Some(advisory(Some(false)));
+    // Conversation-wide false persists: the forbidden control must be a
+    // separate conversation, not an unknown row in the allowed history.
+    locked.conversation_id = "locked-room".into();
     let mut latest = first.clone();
     latest.sender = "Carol".into();
     latest.text = "latest body".into();
     latest.message_id = "latest".into();
-    let id = app.0.popup_mgr.add(locked);
-    assert_eq!(app.0.popup_mgr.add(first.clone()), id);
+    let id = app.0.popup_mgr.add(first.clone());
     assert_eq!(app.0.popup_mgr.add(latest.clone()), id);
+    let locked_id = app.0.popup_mgr.add(locked);
+    assert_ne!(locked_id, id);
     app.0.popup_mgr.set_draft(id, "retained draft");
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     // Compact cards expose row actions on hover only when reply is permitted.
-    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    hover_message_row(&mut app, &mut context, &mut target, locked_id, 0);
     let compact_actions = context.accessibility();
     assert!(!compact_actions
         .nodes
@@ -471,7 +475,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         .nodes
         .iter()
         .any(|(_, n)| n.label() == Some("↶")));
-    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let compact_actions = context.accessibility();
     for label in ["☺", "↶"] {
         assert!(compact_actions
@@ -481,7 +485,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     }
     // Resting on the react button opens the picker for the hovered
     // message; picking a glyph reacts with that icon.
-    dwell_open_picker(&mut app, &mut context, &mut target, id, 1);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
     assert!(
         !app.0.toasts.items[0].expanded,
         "compact reaction must not expand the toast"
@@ -517,7 +521,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     // over the next row once the picker closes; re-hover the reacted
     // message's row so its own react button is the one exposed.
     target = settle(&mut app, &mut context);
-    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
     // A plain click on the react button skips the picker and sends
     // the default 👍 at once.
     click_label(&mut app, &mut context, &mut target, "☺");
@@ -541,7 +545,8 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         Some(cpui::accesskit::Role::TextInput),
         "reacting must not focus the composer"
     );
-    app.0.toasts.items[0].expanded = true;
+    click_label(&mut app, &mut context, &mut target, "Alice: first body");
+    assert!(app.0.toasts.items.iter().find(|toast| toast.card.id == id).unwrap().expanded);
     context.input.pointer = None;
     target = settle(&mut app, &mut context);
     let tree = context.accessibility();
@@ -549,18 +554,18 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
     for label in ["☺", "↶"] {
         assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)));
     }
-    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    hover_message_row(&mut app, &mut context, &mut target, locked_id, 0);
     let tree = context.accessibility();
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
     assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
-    hover_message_row(&mut app, &mut context, &mut target, id, 1);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
     // The row's left edge can overlap a left-clamped floating action. A
     // resting-size assertion needs row hover without actual button hover.
     let action_bounds: Vec<_> = context.accessibility().nodes.iter()
         .filter(|(_, n)| matches!(n.label(), Some("☺" | "↶")))
         .filter_map(|(_, n)| n.bounds())
         .collect();
-    let &(x, y, w, h) = app.0.message_rows.get(&(id, 1)).unwrap();
+    let &(x, y, w, h) = app.0.message_rows.get(&(id, 0)).unwrap();
     let resting_pointer = (1..20).map(|step| (x + w * step as f32 / 20.0, y + h / 2.0))
         .find(|&(px, py)| action_bounds.iter().all(|b|
             (px as f64) < b.x0 - 6.0 || (px as f64) > b.x1 + 6.0
@@ -3952,8 +3957,9 @@ fn animated_frame(
     context.frame(target, app).repaint
 }
 
-// Attribute controls by their rendered center to a card's actual surface;
-// another card is deliberately allowed to keep its controls visible.
+// Attribute row controls to the card surface and editor controls to its
+// floating composer: the composer deliberately has no card-layout footprint.
+// Another card is allowed to keep its own controls visible.
 fn rendered_card_control_labels(context: &Context, app: &AnimatedCards, id: u64) -> Vec<String> {
     let &(x, y, w, h) = app.app.picker_card_rects.get(&id).expect("card surface");
     context.accessibility().nodes.iter().filter_map(|(_, node)| {
@@ -3967,9 +3973,53 @@ fn rendered_card_control_labels(context: &Context, app: &AnimatedCards, id: u64)
         let bounds = node.bounds().expect("control bounds");
         let center = (((bounds.x0 + bounds.x1) / 2.0) as f32,
             ((bounds.y0 + bounds.y1) / 2.0) as f32);
-        rect_contains((x, y, w, h), center)
-            .then(|| if is_input { "composer".into() } else { label.into() })
+        let owned = if is_input || label == ">" {
+            app.app.composer_overlay_rects.get(&id)
+                .is_some_and(|rect| rect_contains(*rect, center))
+        } else {
+            rect_contains((x, y, w, h), center)
+        };
+        owned.then(|| if is_input { "composer".into() } else { label.into() })
     }).collect()
+}
+
+// Open through the renderer's real reply action, not a composer_open insertion.
+fn open_animated_card_composer(
+    app: &mut AnimatedCards,
+    context: &mut Context,
+    target: &mut Offscreen,
+    start: Instant,
+    millis: u64,
+    id: u64,
+) {
+    let &(x, y, _, h) = app.app.message_rows.get(&(id, 0)).expect("message row");
+    context.input.pointer = Some((x + 2.0, y + h / 2.0));
+    for ms in (millis..=millis + 192).step_by(16) {
+        animated_frame(app, context, target, start, ms);
+    }
+    let &(x, y, w, h) = app.app.picker_card_rects.get(&id).expect("card surface");
+    let bounds = context.accessibility().nodes.iter().find_map(|(_, node)| {
+        let bounds = node.bounds()?;
+        let center = (((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        (node.label() == Some("↶") && rect_contains((x, y, w, h), center))
+            .then_some(bounds)
+    }).expect("allowed card reply action");
+    context.input.pointer = Some((((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32));
+    context.input.pressed = true;
+    animated_frame(app, context, target, start, millis + 208);
+    context.input.released = true;
+    animated_frame(app, context, target, start, millis + 224);
+    for ms in (millis + 240..=millis + 432).step_by(16) {
+        animated_frame(app, context, target, start, ms);
+    }
+    assert!(app.app.composer_open.contains(&id), "reply must open this card's composer");
+    let controls = rendered_card_control_labels(context, app, id);
+    for expected in ["composer", ">"] {
+        assert!(controls.iter().any(|label| label == expected),
+            "reply must render {expected}: {controls:?}");
+    }
 }
 
 #[test]
@@ -3992,16 +4042,15 @@ fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace
         let mut context = Context::new(dark_theme());
         let mut target = Offscreen::new_transparent(380.0, 720.0, 1.0).unwrap();
         for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
-        // Reach idle first, then activate only A. Force retained expanded/composer
-        // state on B too: a permission gate must dominate stale UI state.
+        // Reach idle first, then open A through its real reply action. Force
+        // stale state on B too: a permission gate must dominate retained UI state.
         for ms in [7000, 7300] {
             animated_frame(&mut app, &mut context, &mut target, start, ms);
         }
+        open_animated_card_composer(&mut app, &mut context, &mut target, start, 7350, allowed_id);
         for toast in &mut app.app.toasts.items { toast.expanded = true; }
-        app.app.composer_open.insert(allowed_id);
         app.app.composer_open.insert(locked_id);
-        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 7350); }
-        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 7700); }
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 7790); }
         let &(x, y, _, h) = app.app.message_rows.get(&(allowed_id, 0)).unwrap();
         context.input.pointer = Some((x + 2.0, y + h / 2.0));
         app.app.toasts.bulk_hover(true, start + Duration::from_millis(7800));
@@ -4009,7 +4058,7 @@ fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace
             animated_frame(&mut app, &mut context, &mut target, start, ms);
         }
         let allowed_controls = rendered_card_control_labels(&context, &app, allowed_id);
-        for expected in ["↶", "☺", "composer"] {
+        for expected in ["↶", "☺", "composer", ">"] {
             assert!(allowed_controls.iter().any(|label| label == expected),
                 "positive control {expected}: {allowed_controls:?}");
         }
@@ -4023,6 +4072,7 @@ fn locked_card_never_borrows_allowed_card_controls_during_two_second_leave_grace
             let controls = rendered_card_control_labels(&context, &app, locked_id);
             assert!(controls.is_empty(),
                 "locked B borrowed controls at {ms}ms, locked_first={locked_first}: {controls:?}");
+            assert!(!app.app.composer_overlay_rects.contains_key(&locked_id));
             assert_static_text(&context.accessibility(), "locked body");
         }
     }
@@ -4039,24 +4089,25 @@ fn late_same_id_advisory_readd_hides_real_renderer_controls_without_new_message(
     let mut context = Context::new(dark_theme());
     let mut target = Offscreen::new_transparent(380.0, 600.0, 1.0).unwrap();
     for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+    open_animated_card_composer(&mut app, &mut context, &mut target, start, 0, id);
     app.app.toasts.items[0].expanded = true;
-    app.app.composer_open.insert(id);
     let &(x, y, _, h) = app.app.message_rows.get(&(id, 0)).unwrap();
     context.input.pointer = Some((x + 2.0, y + h / 2.0));
-    for ms in (16..=416).step_by(16) {
+    for ms in (448..=832).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
     }
     let controls = rendered_card_control_labels(&context, &app, id);
-    for expected in ["↶", "☺", "composer"] {
+    for expected in ["↶", "☺", "composer", ">"] {
         assert!(controls.iter().any(|label| label == expected),
             "unknown advisory must fail open: missing {expected} in {controls:?}");
     }
     msg.interaction = Some(advisory(Some(false)));
     assert_eq!(app.app.popup_mgr.add(msg), id);
-    for ms in (432..=832).step_by(16) {
+    for ms in (848..=1248).step_by(16) {
         animated_frame(&mut app, &mut context, &mut target, start, ms);
         let controls = rendered_card_control_labels(&context, &app, id);
         assert!(controls.is_empty(), "late advisory leaked controls at {ms}: {controls:?}");
+        assert!(!app.app.composer_overlay_rects.contains_key(&id));
     }
     let cards = app.app.popup_mgr.snapshot();
     assert_eq!(cards.len(), 1);
@@ -4082,12 +4133,15 @@ fn cr_b_cold_first_hidden_after_second_false_during_expanded_stack_leave_grace()
         let mut context = Context::new(dark_theme());
         let mut target = Offscreen::new_transparent(380.0, 900.0, 1.0).unwrap();
         for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 0); }
+        open_animated_card_composer(&mut app, &mut context, &mut target, start, 0, id);
         for toast in &mut app.app.toasts.items { toast.expanded = expanded; }
-        app.app.composer_open.insert(id);
-        app.app.composer_open.insert(allowed_id);
-        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 400); }
-        assert!(!rendered_card_control_labels(&context, &app, id).is_empty(),
-            "cold unknown must fail open");
+        for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, 448); }
+        let controls = rendered_card_control_labels(&context, &app, id);
+        for expected in ["composer", ">"] {
+            assert!(controls.iter().any(|label| label == expected),
+                "cold unknown must fail open: missing {expected} in {controls:?}");
+        }
+        context.input.pointer = None;
         app.app.toasts.bulk_hover(true, start + Duration::from_millis(500));
         app.app.toasts.bulk_hover(false, start + Duration::from_millis(600));
         let mut second = first.clone();
@@ -4098,6 +4152,7 @@ fn cr_b_cold_first_hidden_after_second_false_during_expanded_stack_leave_grace()
             for _ in 0..8 { animated_frame(&mut app, &mut context, &mut target, start, ms); }
             assert!(rendered_card_control_labels(&context, &app, id).is_empty(),
                 "conversation false leaked at {ms}, expanded={expanded}");
+            assert!(!app.app.composer_overlay_rects.contains_key(&id));
             assert!(app.app.toasts.items.iter().find(|t| t.card.id == id).unwrap()
                 .card.messages.iter().all(|msg| !msg.can_reply()));
         }
