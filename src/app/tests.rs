@@ -590,10 +590,13 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
             "row action hit area should be about 30x30 at rest: {bounds:?}"
         );
     }
+    assert!(!app.0.composer_open.contains(&id), "reading must not create an editor");
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
+    let tree = context.accessibility();
     let editor_before_reply = tree.nodes.iter()
         .find(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
         .map(|(node_id, _)| *node_id)
-        .expect("expanded composer must remain accessible beneath row actions");
+        .expect("reply composer must remain accessible beneath row actions");
     click_label(&mut app, &mut context, &mut target, "↶");
     target = settle(&mut app, &mut context);
     let cards = app.0.popup_mgr.snapshot();
@@ -774,6 +777,7 @@ fn fields_popup_hides_all_restricted_reply_controls_but_keeps_legacy_card() {
         toast.expanded = true;
     }
     target = settle(&mut app, &mut context);
+    open_popup_reply(&mut app, &mut context, &mut target, legacy, 0);
     hover_message_row(&mut app, &mut context, &mut target, legacy, 0);
     let tree = context.accessibility();
     for (label, count) in [
@@ -830,6 +834,9 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
         app.0.popup_mgr.set_draft(id, "  retained draft  ");
         let target_message = app.0.popup_mgr.snapshot()[0].message.clone();
         app.0.reaction_pickers.insert(id, target_message);
+        // Intentionally stale visibility tests the permission gate, including
+        // known false; ordinary interaction tests open via the reply action.
+        app.0.composer_open.insert(id);
         app.0
             .toasts
             .sync(&app.0.popup_mgr.snapshot(), Instant::now(), false);
@@ -899,6 +906,7 @@ fn popup_accessibility_shows_verbatim_119_and_explicit_retry() {
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
     }
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     assert_static_text(&tree, ERROR);
@@ -1563,9 +1571,9 @@ fn dismiss_all_keeps_sending_card_through_send_success_and_119_failure() {
             ));
         }
         app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
-        app.0.toasts.items[0].expanded = true;
         let mut context = static_context();
         let mut target = settle(&mut app, &mut context);
+        open_popup_reply(&mut app, &mut context, &mut target, sending_id, 1);
         click_label(&mut app, &mut context, &mut target, ">");
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
@@ -1594,7 +1602,8 @@ fn dismiss_all_keeps_sending_card_through_send_success_and_119_failure() {
             assert!(card.quoted);
             assert_eq!(card.quote_message(), &quote_target);
             assert_eq!(card.err, "API_ERROR: 119 nguyên văn\nDòng hai  ");
-            assert!(app.0.toasts.items[0].expanded);
+            assert!(!app.0.composer_open.contains(&sending_id));
+            open_popup_reply(&mut app, &mut context, &mut target, sending_id, 1);
             assert_static_text(&context.accessibility(), &card.err);
         } else {
             while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
@@ -2254,10 +2263,18 @@ fn idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it() {
         target.snapshot().pixels[12 * target.snapshot().width as usize + 190] >> 24,
         255
     );
+    let id = app.0.toasts.items[0].card.id;
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     context.input.text.push_str("draft stays clear");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft stays clear");
-    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
+    // RD-B: Escape dismisses only the composer; no floating text control.
+    context.input.keys.push(cpui::Key::Escape);
+    context.frame(&mut target, &mut app);
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(app.0.toasts.items[0].expanded);
+    context.input.keys.push(cpui::Key::Escape);
     target = settle(&mut app, &mut context);
     context.input.pointer = None;
     let output = context.frame(&mut target, &mut app);
@@ -2359,6 +2376,29 @@ fn click_label(
         "card controls cannot open another window"
     );
     [pressed, released]
+}
+
+// Exercise the actual row action whenever a scenario needs an editable draft.
+// Reading expansion alone deliberately cannot create or focus an input.
+fn open_popup_reply(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    id: u64,
+    index: usize,
+) {
+    let &(x, y, w, h) = app.0.message_rows.get(&(id, index)).expect("reply row");
+    let &(_, vy, _, vh) = app.0.history_viewports.get(&id).expect("reply viewport");
+    let top = y.max(vy);
+    let bottom = (y + h).min(vy + vh);
+    assert!(w > 0.0 && bottom > top, "reply row must intersect visible history");
+    context.input.pointer = Some((x + 2.0, (top + bottom) / 2.0));
+    for _ in 0..3 { context.frame(target, app); }
+    click_label(app, context, target, "↶");
+    for _ in 0..3 { context.frame(target, app); }
+    assert!(app.0.composer_open.contains(&id));
+    assert!(context.accessibility().nodes.iter()
+        .any(|(_, node)| node.placeholder() == Some("Trả lời…")));
 }
 
 #[test]
@@ -2479,9 +2519,9 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
 }
 
 #[test]
-fn composer_overlay_preserves_card_history_and_text_geometry() {
-    // Keep the render surface fixed: resizing it can conceal an in-flow composer
-    // by giving its new footprint more room on the following layout pass.
+fn rd_b_composer_footer_grows_beneath_unchanged_history_and_text() {
+    // Keep the surface fixed. Only the footer/card may grow; the source
+    // history and its text must not move, resize, or reflow.
     for width in [300.0, 380.0] {
         let mut app = popup();
         let first = Message::display_only(
@@ -2490,28 +2530,26 @@ fn composer_overlay_preserves_card_history_and_text_geometry() {
             "1", true, 0,
         );
         let id = app.0.popup_mgr.add(first);
-        app.0.popup_mgr.add(Message::display_only(
-            "acct", "other-room", "Other group", "Bob", "neighbour body", "2", true, 0,
-        ));
+
         let mut context = static_context();
         let mut target = Offscreen::new_transparent(width, 720.0, 1.0).unwrap();
         for _ in 0..12 { context.frame(&mut target, &mut app); }
         let text_bounds = |context: &Context| {
             context.accessibility().nodes.iter().filter_map(|(_, node)| {
                 let value = node.value()?;
-                // Quote-chip text repeats the message but is overlay content,
+                // Quote-chip text repeats the message but is footer content,
                 // not a history label whose geometry must remain unchanged.
                 (node.role() == cpui::accesskit::Role::Label
-                    && (value.starts_with("Alice: first wrapped body")
-                        || value == "Bob: neighbour body"))
+                    && value.starts_with("Alice: first wrapped body"))
                     .then(|| (value.to_owned(), node.bounds().unwrap()))
             }).collect::<Vec<_>>()
         };
         let baseline_text = text_bounds(&context);
-        assert_eq!(baseline_text.len(), 2);
+        assert_eq!(baseline_text.len(), 1);
         let baseline_rows = app.0.message_rows.clone();
         let baseline_history = app.0.history_viewports.clone();
         let baseline_size = app.0.popup_size;
+        let baseline_card = app.0.picker_card_rects[&id];
         hover_message_row(&mut app, &mut context, &mut target, id, 0);
         let row = app.0.message_rows[&(id, 0)];
         assert_eq!(app.0.popup_size, baseline_size);
@@ -2524,17 +2562,22 @@ fn composer_overlay_preserves_card_history_and_text_geometry() {
             assert_eq!(text_bounds(&context), baseline_text, "composer moved text at width {width}, frame {frame}");
             assert_eq!(app.0.message_rows, baseline_rows, "composer moved rows at width {width}, frame {frame}");
             assert_eq!(app.0.history_viewports, baseline_history, "composer resized history at width {width}, frame {frame}");
-            assert_eq!(app.0.popup_size, baseline_size, "composer resized popup at width {width}, frame {frame}");
+            assert_eq!(app.0.popup_size.0, baseline_size.0, "composer changed popup width");
+            assert!(app.0.picker_card_rects[&id].3 > baseline_card.3,
+                "composer needs its own footer beneath history");
+            let (_, hy, _, hh) = app.0.history_viewports[&id];
+            let (_, fy, _, _) = app.0.composer_overlay_rects[&id];
+            assert!(hy + hh <= fy + 1.0, "footer must never cover history");
             assert_eq!(app.0.message_rows[&(id, 0)], row);
         }
-        context.input.text.push_str("overlay draft");
+        context.input.text.push_str("footer draft");
         context.frame(&mut target, &mut app);
-        assert_eq!(app.0.popup_mgr.snapshot().iter().find(|card| card.id == id).unwrap().draft, "overlay draft");
+        assert_eq!(app.0.popup_mgr.snapshot().iter().find(|card| card.id == id).unwrap().draft, "footer draft");
     }
 }
 
 #[test]
-fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animation() {
+fn body_click_reads_and_reply_updates_keep_composer_draft_focus_and_animation() {
     let mut app = popup();
     let mut msg =
         Message::display_only("acct", "room", "Group", "Alice", "first body", "1", true, 0);
@@ -2554,8 +2597,12 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
     click_label(&mut app, &mut context, &mut target, "Alice: first body");
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
-    assert_eq!(app.0.popup_size.1, compact_height,
-        "opening a composer must not add layout footprint");
+    assert!(!app.0.composer_open.contains(&id), "body click only opens reading");
+    assert!(!context.accessibility().nodes.iter()
+        .any(|(_, node)| node.placeholder() == Some("Trả lời…")));
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
+    assert!(app.0.popup_size.1 > compact_height,
+        "composer adds a footer without collapsing independent reading");
     let focus = context.accessibility().focus;
     context.input.text.push_str("nháp tiếng Việt");
     context.frame(&mut target, &mut app);
@@ -2590,7 +2637,13 @@ fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animatio
     context.input.text.push('!');
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp tiếng Việt!");
-    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
+    // RD-B: Escape dismisses only the composer; no floating text control.
+    context.input.keys.push(cpui::Key::Escape);
+    context.frame(&mut target, &mut app);
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(app.0.toasts.items[0].expanded, "closing composer preserves reading");
+    context.input.keys.push(cpui::Key::Escape);
     target = settle(&mut app, &mut context);
     assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(app.0.editors[&id], "nháp tiếng Việt!");
@@ -2681,7 +2734,7 @@ fn compact_single_long_message_clamps_and_close_does_not_expand() {
 }
 
 #[test]
-fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
+fn reply_overlay_send_closes_composer_without_opening_other_windows() {
     let mut app = popup();
     let id = app.0.popup_mgr.show_demo();
     let mut context = static_context();
@@ -2698,6 +2751,8 @@ fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
         &context.accessibility(),
         "Type a reply to test the popup input. This demo never sends a network request.",
     );
+    assert!(!app.0.composer_open.contains(&id));
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     context.input.text.push_str("demo reply");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "demo reply");
@@ -2723,17 +2778,18 @@ fn expanded_reply_buttons_send_collapses_without_opening_other_windows() {
     assert_eq!(card.message_count, before.message_count);
     assert_eq!(card.message.text, before.message.text);
     assert_eq!(app.0.editors.get(&id).map(String::as_str), Some(""));
-    assert!(!app.0.toasts.items[0].expanded);
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(app.0.toasts.items[0].expanded, "send preserves independent reading");
     assert_eq!(app.0.popup_open, popup_open);
 }
 
 #[test]
-fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
+fn reply_overlay_enter_failure_keeps_draft_for_explicit_reopen() {
     let mut app = popup();
     let id = app.0.popup_mgr.add(message("reply here"));
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
-    click_label(&mut app, &mut context, &mut target, "reply here");
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     target = settle(&mut app, &mut context);
     context.input.text.push_str("draft");
     context.frame(&mut target, &mut app);
@@ -2747,7 +2803,9 @@ fn expanded_enter_reply_failure_keeps_draft_and_expansion() {
     assert_eq!(app.0.popup_mgr.snapshot()[0].status, CardStatus::Failed);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "draft");
     target = settle(&mut app, &mut context);
-    assert!(app.0.toasts.items[0].expanded);
+    assert!(!app.0.toasts.items[0].expanded);
+    assert!(!app.0.composer_open.contains(&id), "failure cannot auto-open an editor");
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     assert_eq!(app.0.editors[&id], "draft");
     // A failed reply keeps its floating editor, but that editor must not
     // intercept the explicit close gesture (the only draft-discard action).
@@ -2804,7 +2862,7 @@ fn loading_icon_line_box_fits_the_first_line_inside_the_action_overlay() {
 }
 
 #[test]
-fn loading_send_sync_catches_failure_even_when_sending_frame_was_skipped() {
+fn loading_send_sync_preserves_draft_without_opening_reading_or_focus() {
     let mgr = Manager::new(None);
     let id = mgr.add(message("body"));
     mgr.set_draft(id, "  exact draft  ");
@@ -2817,10 +2875,11 @@ fn loading_send_sync_catches_failure_even_when_sending_frame_was_skipped() {
     stack.items[0].expanded = false;
     mgr.send_failed(id, &failure("NETWORK", "raw network error  "));
     stack.sync(&mgr.snapshot(), now, false);
-    assert!(stack.items[0].expanded && stack.items[0].focus_editor);
+    assert!(!stack.items[0].expanded && !stack.items[0].focus_editor,
+        "failure delivery must not open reading or focus an editor");
     assert_eq!(stack.items[0].card.draft, "  exact draft  ");
     assert_eq!(stack.items[0].card.err, "raw network error  ");
-    // A dismissed error's expansion is not repeatedly forced open.
+    // Later syncs must not force the error's reading state open either.
     stack.items[0].expanded = false;
     stack.sync(&mgr.snapshot(), now, false);
     assert!(!stack.items[0].expanded);
@@ -2846,7 +2905,7 @@ fn assert_loading_icon_without_sending_text(tree: &cpui::accesskit::TreeUpdate) 
 }
 
 #[test]
-fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_error() {
+fn loading_send_closes_composer_and_explicit_reply_restores_exact_draft_quote_error() {
     for (code, error, quote_body) in [
         ("API_ERROR", "API_ERROR: 119 nguyên văn\nDòng hai  ", "quote body"),
         (
@@ -2884,14 +2943,14 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         mgr.set_draft(id, draft);
         mgr.set_quote_message(id, &original);
         app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
-        app.0.toasts.items[0].expanded = true;
         let mut context = static_context();
         let mut target = settle(&mut app, &mut context);
+        open_popup_reply(&mut app, &mut context, &mut target, id, 0);
         let expanded_height = app.0.popup_size.1;
         click_label(&mut app, &mut context, &mut target, ">");
         assert!(
-            !app.0.toasts.items[0].expanded,
-            "dispatch frame must collapse"
+            !app.0.composer_open.contains(&id),
+            "dispatch frame must close the composer"
         );
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
@@ -2918,7 +2977,8 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         // Revisiting/hovering and attempting to open/dismiss cannot expose a
         // second send or discard the manager/editor buffers while in flight.
         click_label(&mut app, &mut context, &mut target, quote_body);
-        assert!(!app.0.toasts.items[0].expanded);
+        assert!(!app.0.composer_open.contains(&id));
+        assert!(app.0.toasts.items[0].expanded, "in-flight body click can still read");
         click_label(&mut app, &mut context, &mut target, "✕");
         assert_eq!(mgr.snapshot()[0].status, CardStatus::Sending);
         assert_eq!(mgr.snapshot()[0].draft, draft);
@@ -2929,10 +2989,11 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         while mgr.snapshot()[0].status == CardStatus::Sending && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        settle(&mut app, &mut context);
+        target = settle(&mut app, &mut context);
         let card = mgr.snapshot().remove(0);
         assert_eq!(card.status, CardStatus::Failed);
-        assert!(app.0.toasts.items[0].expanded);
+        assert!(!app.0.composer_open.contains(&id));
+        open_popup_reply(&mut app, &mut context, &mut target, id, 0);
         assert_eq!(card.draft, draft);
         assert_eq!(app.0.editors[&id], draft);
         assert!(card.quoted);
@@ -3030,9 +3091,9 @@ fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
     ));
     mgr.set_draft(id, "original draft");
     app.0.toasts.sync(&mgr.snapshot(), Instant::now(), false);
-    app.0.toasts.items[0].expanded = true;
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     assert_eq!(app.0.editors[&id], "original draft");
     click_label(&mut app, &mut context, &mut target, ">");
     started_rx
@@ -3059,7 +3120,7 @@ fn send_completion_waits_for_the_ui_buffer_and_preserves_a_same_frame_draft() {
 }
 
 #[test]
-fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
+fn compact_lists_every_message_body_reads_and_reply_adds_inputs() {
     let mut app = popup();
     let first = "tin 1\nfirst full line\nfirst final line";
     let second = "tin 2\nsecond full line\nsecond final line";
@@ -3114,7 +3175,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     let compact_viewport = compact_viewports[&id];
     let compact_size = app.0.popup_size;
     // Isolate composer visibility from history expansion. Keep the same surface
-    // and compact scroll state: a floating editor must not move either message,
+    // and compact scroll state: the footer must not move either message,
     // even while its visibility is changing. No quote duplicates the labels here.
     app.0.composer_open.insert(id);
     for frame in 0..12 {
@@ -3129,7 +3190,9 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
         }
         assert_eq!(app.0.message_rows, compact_rows);
         assert_eq!(app.0.history_viewports, compact_viewports);
-        assert_eq!(app.0.popup_size, compact_size);
+        assert_eq!(app.0.popup_size.0, compact_size.0);
+        assert!(app.0.popup_size.1 >= compact_size.1,
+            "footer growth cannot shrink the source history");
     }
     app.0.composer_open.remove(&id);
     target = settle(&mut app, &mut context);
@@ -3139,7 +3202,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     // Each preview retains three 22px lines, but both rows plus their gap
     // and action edges need 2 * 3 * 22 + 4 + 2 * 9 = 154px of history.
     // Compact caps that at 144px; expanding history restores the missing 10px.
-    // This is history expansion, not footprint from the floating composer.
+    // The composer has been closed; only reading history is expanded here.
     assert_eq!(compact_height, 350.0);
     assert_eq!(app.0.popup_size.1, 360.0);
     let expanded_tree = context.accessibility();
@@ -3166,6 +3229,8 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
         assert_eq!(content_y(actual.y0, expanded_viewport), content_y(expected.y0, compact_viewport),
             "history expansion changed content position of {text}");
     }
+    assert!(!app.0.composer_open.contains(&id), "body expansion is read-only");
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
     let tree = context.accessibility();
     for text in [first, second] {
         assert!(
@@ -3173,6 +3238,8 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
             "expanded card lost {text}"
         );
     }
+    // Reading is open: its header must retain Thu nhỏ. Only the floating
+    // composer control is removed (covered with reading closed in RD-B tests).
     for label in [">", "Thu nhỏ"] {
         assert!(
             tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
@@ -3182,7 +3249,13 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     context.input.text.push_str("nháp giữ lại");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp giữ lại");
-    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
+    // RD-B: Escape dismisses only the composer; no floating text control.
+    context.input.keys.push(cpui::Key::Escape);
+    context.frame(&mut target, &mut app);
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(app.0.toasts.items[0].expanded);
+    context.input.keys.push(cpui::Key::Escape);
     target = settle(&mut app, &mut context);
     assert!(!app.0.toasts.items[0].expanded);
     assert_eq!(
@@ -3215,7 +3288,7 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
 }
 
 #[test]
-fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries() {
+fn history_scroll_preserves_entries_in_compact_reading_and_reply_modes() {
     let mut app = popup();
     let long_first = format!(
         "tin 00\n{}end of first message",
@@ -3286,9 +3359,18 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         bounds.y1 - bounds.y0 < 70.0,
         "compact earlier text must fit three rendered lines: {bounds:?}"
     );
+    // Reading is per-message: open the long earlier entry itself, not just
+    // the newest row. Expanding another row cannot reveal this full text.
+    click_label(&mut app, &mut context, &mut target,
+        "tin 00\nfull earlier line\nfull earlier line...");
+    target = settle(&mut app, &mut context);
+    let id = app.0.toasts.items[0].card.id;
+    assert!(app.0.toasts.items[0].expanded);
+    assert!(!app.0.composer_open.contains(&id));
     // Restore the pointer over the history: wheel scrolls route to the
     // area under the pointer, so the scroll back down needs it there.
     context.input.pointer = Some((100.0, 100.0));
+    context.input.scroll_began = true;
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
@@ -3297,13 +3379,15 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
     click_label(&mut app, &mut context, &mut target, "tin 39");
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
+    assert!(!app.0.composer_open.contains(&id));
+    open_popup_reply(&mut app, &mut context, &mut target, id, 39);
     assert!(context
         .accessibility()
         .nodes
         .iter()
         .any(|(_, n)| n.label() == Some(">")));
     assert!(visible(&context, "tin 39"));
-    // The floating composer covers (100, 100) in this window. CPUI correctly
+    // Route the wheel to the exposed history viewport, not the input. CPUI correctly
     // refuses wheel delivery to a history covered by a higher overlay layer.
     // Start over the exposed bottom strip of the actual history viewport.
     let id = app.0.toasts.items[0].card.id;
@@ -3347,9 +3431,9 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
     let mut msg = Message::display_only("acct", "room", "Nhóm", "Alice", text, "1", true, 0);
     let start = text.find('@').unwrap();
     msg.mentions = vec![start..start + "@Nguyễn Thị An".len()];
-    // The composer is an out-of-flow overlay: the newest row of a short
-    // history need not fit below it. Give history enough scrollable extent
-    // and expose the first sample above the composer in both modes instead.
+    // Give history enough scrollable extent to expose the first typography
+    // sample in both reading modes. RD-B additionally checks that the composer
+    // lies below the history rather than covering its newest row.
     let id = app.0.popup_mgr.add(msg.clone());
     let mut expected_messages = vec![msg.clone()];
     for index in 2..=11 {
@@ -3467,6 +3551,9 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
                 &mut target,
                 "Alice: Chào @Nguyễn Thị An!",
             );
+            target = settle(&mut app, &mut context);
+            assert!(!app.0.composer_open.contains(&id));
+            open_popup_reply(&mut app, &mut context, &mut target, id, 0);
             context.input.pointer = None;
             target = settle(&mut app, &mut context);
         }
@@ -3678,7 +3765,9 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
         })
         .unwrap();
     click_label(&mut app, &mut context, &mut target, &preview);
-    settle(&mut app, &mut context);
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.composer_open.contains(&first_id));
+    open_popup_reply(&mut app, &mut context, &mut target, first_id, 0);
     // The click left the pointer over the long message, which opens it
     // and inflates the history scroll offset; park the pointer away and
     // settle again so the measurements below start from the stable,
@@ -3757,7 +3846,9 @@ fn expanded_long_history_scrolls_inside_cap_without_displacing_next_toast_or_rep
     context.input.text.push_str("nháp sau khi cuộn");
     context.frame(&mut target, &mut app);
     assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "nháp sau khi cuộn");
-    click_label(&mut app, &mut context, &mut target, "Thu nhỏ");
+    // RD-B: Escape dismisses only the composer; no floating text control.
+    context.input.keys.push(cpui::Key::Escape);
+    context.frame(&mut target, &mut app);
     settle(&mut app, &mut context);
     assert_eq!(app.0.editors[&first_id], "nháp sau khi cuộn");
     assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0].text, long);
@@ -3968,7 +4059,7 @@ fn animated_frame(
 }
 
 // Attribute row controls to the card surface and editor controls to its
-// floating composer: the composer deliberately has no card-layout footprint.
+// footer composer. The footer may grow below unchanged source history.
 // Another card is allowed to keep its own controls visible.
 fn rendered_card_control_labels(context: &Context, app: &AnimatedCards, id: u64) -> Vec<String> {
     let &(x, y, w, h) = app.app.picker_card_rects.get(&id).expect("card surface");

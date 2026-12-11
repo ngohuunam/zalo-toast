@@ -477,12 +477,25 @@ impl Transition {
     }
 }
 
+/// Advisory replays may change permissions without changing the message.
+pub(super) fn same_read_message(a: &Message, b: &Message) -> bool {
+    if !a.message_id.is_empty() || !a.msg_id.is_empty() || !a.cli_msg_id.is_empty() {
+        a.message_id == b.message_id && a.msg_id == b.msg_id && a.cli_msg_id == b.cli_msg_id
+    } else {
+        a.timestamp == b.timestamp && a.sender == b.sender && a.text == b.text
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Toast {
     pub card: Card,
     pub entered: Instant,
     pub exit: Option<(Instant, f32)>,
     pub expanded: bool,
+    /// Full-text reading follows message identity, independently of reply state.
+    pub read_messages: Vec<Message>,
+    /// An outside-composer press consumes lower-layer collapse for this gesture.
+    pub block_read_gesture: bool,
     /// None while hovered/expanded; otherwise the next compact dimming deadline.
     pub dim_at: Option<Instant>,
     pub focus_editor: bool,
@@ -679,17 +692,15 @@ impl ToastStack {
                         toast.pending_bright = Some((ARRIVAL_BRIGHT, counting));
                     }
                 }
-                // Reply submission owns compact mode until it completes. Reacts
-                // have their own per-message status and never change expansion.
+                let reading_before = toast.read_messages.len();
+                toast.read_messages.retain(|message| card.messages.iter()
+                    .any(|current| same_read_message(message, current)));
+                if reading_before != toast.read_messages.len() {
+                    toast.expanded = !toast.read_messages.is_empty();
+                }
+                // Delivery never opens reading or a composer.
                 if card.status == super::CardStatus::Sending {
-                    toast.expanded = false;
                     toast.focus_editor = false;
-                } else if card.status == super::CardStatus::Failed
-                    && toast.card.status != super::CardStatus::Failed
-                {
-                    // Also catches a fast failure between two presentation frames.
-                    toast.expanded = true;
-                    toast.focus_editor = true;
                 }
                 toast.card = card.clone();
                 toast.exit = None;
@@ -709,6 +720,8 @@ impl ToastStack {
                     entered: if paused { now - ENTER } else { now },
                     exit: None,
                     expanded: false,
+                    read_messages: Vec::new(),
+                    block_read_gesture: false,
                     dim_at: Some(now + ARRIVAL_BRIGHT),
                     focus_editor: false,
                     compact_history_height: 0.0,

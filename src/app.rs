@@ -447,7 +447,7 @@ pub struct NotifyApp {
     /// the end of the frame so the release frame still renders the
     /// pre-click layout (a same-frame layout swap would break the
     /// header buttons' own click delivery, e.g. ✕ would stop closing).
-    pending_body_expand: Option<u64>,
+    pending_body_expand: Option<(u64, usize)>,
     /// When the react button's hover was first lost while a dwell was
     /// in progress; a loss shorter than the flicker tolerance does not
     /// reset the dwell.
@@ -1261,6 +1261,8 @@ impl NotifyApp {
         let toasts = self.toasts.items.clone();
         let ids: HashSet<u64> = toasts.iter().map(|t| t.card.id).collect();
         self.editors.retain(|id, _| ids.contains(id));
+        self.composer_open.retain(|id| ids.contains(id));
+        self.composer_overlay_rects.retain(|id, _| ids.contains(id));
         self.reaction_pickers.retain(|id, _| ids.contains(id));
         self.message_rows.retain(|(id, _), _| ids.contains(id));
         self.history_viewports.retain(|id, _| ids.contains(id));
@@ -1309,7 +1311,23 @@ impl NotifyApp {
         // and a bare press/release pair (the offscreen driver, some
         // platform paths) never raises `down` at all.
         let input = ui.input();
+        let mut layers_changed = false;
+        let mut composer_dismissed = false;
+        if input.keys.contains(&cpui::Key::Escape) {
+            if !self.composer_open.is_empty() {
+                self.composer_open.clear();
+            } else {
+                for toast in &mut self.toasts.items {
+                    toast.read_messages.clear();
+                    toast.expanded = false;
+                }
+            }
+            self.body_press = None;
+            self.pending_body_expand = None;
+            layers_changed = true;
+        }
         if input.pressed {
+            for toast in &mut self.toasts.items { toast.block_read_gesture = false; }
             let inside_composer = ui.pointer().is_some_and(|pointer| {
                 self.composer_overlay_rects
                     .values()
@@ -1317,7 +1335,24 @@ impl NotifyApp {
                     .any(|rect| rect_contains(rect, pointer))
             });
             if !inside_composer {
-                self.composer_open.clear();
+                if !self.composer_open.is_empty() {
+                    self.composer_open.clear();
+                    // Consume this entire gesture: it must not also toggle reading.
+                    composer_dismissed = true;
+                    for toast in &mut self.toasts.items { toast.block_read_gesture = true; }
+                    layers_changed = true;
+                } else if ui.pointer().is_some_and(|pointer| {
+                    !self.picker_card_rects.values().copied()
+                        .any(|rect| rect_contains(rect, pointer))
+                        && !self.action_overlay_rects.values().chain(self.picker_overlay_rects.values())
+                            .any(|rects| hit_rects_contains(rects, pointer))
+                }) {
+                    for toast in &mut self.toasts.items {
+                        toast.read_messages.clear();
+                        toast.expanded = false;
+                    }
+                    layers_changed = true;
+                }
             }
         }
         // Retain composer hit geometry through the body-click recogniser.
@@ -1342,9 +1377,8 @@ impl NotifyApp {
         // A click on a message body is therefore also recognised from
         // the retained row geometry: a press and a release within a few
         // pixels on the same row, outside the row's action zone when
-        // the row was open, expand the card. The CPUI click path in
-        // card_ui stays as a second trigger; both only set the same
-        // expanded flag, so a click both paths catch still expands once.
+        // open, toggle reading for that message. This is the only body-click
+        // trigger: parent/child CPUI responses must never toggle it twice.
         if input.pressed {
             // Retained row rects lag the layout by a frame and the stack
             // can still be easing after a resize, so an exact match is
@@ -1353,11 +1387,13 @@ impl NotifyApp {
                 self.message_rows
                     .iter()
                     .find_map(|(&(cid, idx), &(x, y, w, h))| {
-                        (p.0 >= x && p.0 < x + w && p.1 >= y - tol && p.1 < y + h + tol)
+                        (p.0 >= x && p.0 < x + w && p.1 >= y - tol && p.1 < y + h + tol
+                            && self.history_viewports.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
+                            && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p)))
                             .then_some((cid, idx))
                     })
             };
-            self.body_press = ui.pointer().and_then(|p| {
+            self.body_press = ui.pointer().filter(|_| !composer_dismissed).and_then(|p| {
                 let on_overlay = self.action_overlay_rects.values()
                     .chain(self.picker_overlay_rects.values())
                     .any(|rects| hit_rects_contains(rects, p))
@@ -1375,20 +1411,25 @@ impl NotifyApp {
                         let on_overlay = self.action_overlay_rects.values()
                             .chain(self.picker_overlay_rects.values())
                             .flat_map(|rects| rects.iter().copied())
-                            .any(|rect| rect_contains(rect, p));
+                            .any(|rect| rect_contains(rect, p))
+                            || self.composer_overlay_rects.values().copied()
+                                .any(|rect| rect_contains(rect, p));
                         let on_row = self.message_rows.get(&(cid, idx))
                             .is_some_and(|&(x, y, w, h)| {
                                 p.0 >= x && p.0 < x + w
                                     && p.1 >= y - 12.0 && p.1 < y + h + 12.0
                                     && !on_overlay
+                                    && self.history_viewports.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
+                                    && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
                         if moved <= 6.0 && on_row {
-                            self.pending_body_expand = Some(cid);
+                            self.pending_body_expand = Some((cid, idx));
                         }
                     }
                 }
             }
         }
+        if layers_changed { ui.request_repaint(); }
         // Keep the last laid-out overlay hits through row hover recognition.
         // Floating layers can be clamped away from the row's nominal action
         // edge; dropping their hits here makes entering a button close its row.
@@ -1490,7 +1531,7 @@ impl NotifyApp {
                     });
             });
         self.hover_row = self.frame_hover_row;
-        if let Some(cid) = self.pending_body_expand.take() {
+        if let Some((cid, index)) = self.pending_body_expand.take() {
             // The card may have been dismissed by its own ✕ in the same
             // release frame; only expand a card that is still live.
             let alive = self.popup_mgr.snapshot().iter().any(|c| c.id == cid);
@@ -1501,9 +1542,14 @@ impl NotifyApp {
                     .iter_mut()
                     .find(|t| t.card.id == cid && t.exit.is_none())
                 {
-                    if toast.card.status != CardStatus::Sending {
-                        toast.expanded = true;
-                        toast.focus_editor = true;
+                    if let Some(message) = toast.card.messages.get(index).cloned() {
+                        if toast.read_messages.iter().any(|read| toast::same_read_message(read, &message)) {
+                            toast.read_messages.retain(|read| !toast::same_read_message(read, &message));
+                        } else {
+                            toast.read_messages.push(message);
+                        }
+                        toast.expanded = !toast.read_messages.is_empty();
+                        ui.request_repaint();
                     }
                 }
             }
@@ -1827,11 +1873,6 @@ impl NotifyApp {
 
         let frame_hover_row = &mut self.frame_hover_row;
         let mut reaction = None;
-        // Set when a react control (picker toggle or a picker icon) is
-        // clicked this frame: such clicks must not leak into the row /
-        // content click paths that expand the card and focus the
-        // composer — reacting never opens the text input.
-        let mut react_used = false;
         let title = if !card.message.conversation_name.is_empty() {
             card.message.conversation_name.clone()
         } else {
@@ -1842,9 +1883,10 @@ impl NotifyApp {
         let mut send = false;
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
-        // History expansion and send failure also open the editor. Its surface
-        // remains floating: this changes visibility, never the card's layout.
-        let composer_visible = (composer_visible || expanded) && card.status != CardStatus::Sending;
+        let read_messages = toast.map_or_else(Vec::new, |t| t.read_messages.clone());
+        let block_read_gesture = toast.is_some_and(|t| t.block_read_gesture);
+        // Only reply opens the composer; reading remains available in locked groups.
+        let composer_visible = composer_visible && can_reply && card.status != CardStatus::Sending;
         let dimmed = toast.is_some_and(|t| t.dimmed(presentation_now));
         // The same seven-second deadline starts fade, width easing and the
         // one-line preview together, never after the fade has finished.
@@ -1868,7 +1910,7 @@ impl NotifyApp {
         };
         let mut newest_height = HISTORY_ACTION_EDGE * 2.0;
         let mut previews_measured = true;
-        let mut expand = false;
+        let mut close_composer = false;
         let mut collapse = false;
         let mut hovered = false;
         let mut editor_resp = None;
@@ -1887,137 +1929,17 @@ impl NotifyApp {
             ui.request_repaint();
         }
         ui.key(card.id, |ui| {
-            // CPUI orders floating layers by declaration: expose the editor
-            // first so row actions and pickers own overlapping pointer hits.
-            // Keep editor accessibility, focus and draft independent of pickers.
+            // The footer belongs below history, never over original message text.
+            // Card height easing reveals/clips it; opacity and offset add the
+            // bottom-entry transition without changing any history geometry.
             let composer_alpha = ui.animate_with(
                 ("reply-composer-overlay", card.id),
                 if composer_visible { 1.0 } else { 0.0 },
                 cpui::Motion::new(0.18).ease_out(),
             );
-            if can_reply && (composer_visible || composer_alpha > 0.0) {
-                let (window_w, window_h) = ui.window_size();
-                // A short history must never clamp the floating composer over
-                // the card's own close/collapse controls.
-                let composer_top = history_viewport_rect
-                    .map_or(4.0, |rect| rect.1 - 2.0).clamp(0.0, window_h);
-                let bounds = (0.0, composer_top, window_w, (window_h - composer_top).max(0.0));
-                let overlay_w = window_w.min(380.0);
-                let overlay_h = 132.0f32.min((window_h - composer_top).max(0.0));
-                let desired_y = history_viewport_rect.map_or(window_h - overlay_h - 8.0, |rect| {
-                    rect.1 + rect.3 - overlay_h - 4.0
-                });
-                let (overlay_x, overlay_y) = clamp_overlay_position(
-                    (window_w - overlay_w) / 2.0,
-                    desired_y,
-                    overlay_w,
-                    overlay_h,
-                    bounds,
-                );
-                let (_, response) = ui.key(("composer-overlay", card.id), |ui| {
-                ui
-                    .overlay(Place::At(overlay_x, overlay_y))
-                    .w(overlay_w)
-                    .opacity(composer_alpha)
-                    .disabled(busy || !composer_visible)
-                    .children_with_response(|ui| {
-                        ui.column()
-                            .w_fill()
-                            .h(overlay_h.min(window_h))
-                            .p(8.0)
-                            .gap(6.0)
-                            .bg(theme.surface)
-                            .border(1, theme.border)
-                            .shadow(12, 2, theme.shadow)
-                            .children(|ui| {
-                                if ui.button("Thu nhỏ").ghost().clicked() {
-                                    collapse = true;
-                                }
-                                if card.quoted {
-                                    ui.row().w_fill().gap(6.0).children(|ui| {
-                                        ui.column().w_fill().children(|ui| {
-                                            ui.text(format!(
-                                                "Trích dẫn {}: {}",
-                                                card.quote_message().sender,
-                                                display_text(&card.quote_message().text, 160)
-                                            ))
-                                            .muted()
-                                            .truncate();
-                                        });
-                                        if grow_icon_button(
-                                            ui,
-                                            control_hover,
-                                            (card.id, usize::MAX, 4),
-                                            "−",
-                                            false,
-                                            busy,
-                                        )
-                                        .0
-                                        {
-                                            quote_change = Some(false);
-                                        }
-                                    });
-                                }
-                                // Quote chips appear on the pass after opening reply.
-                                // Keep the editor's identity independent of that optional row,
-                                // otherwise the focus request targets the old unquoted input.
-                                ui.key("composer-editor", |ui| {
-                                ui.row().w_fill().gap(6.0).children(|ui| {
-                                    ui.column().w_fill().children(|ui| {
-                                        let input_state = ui.input();
-                                        let shift_enter = input_state.shift;
-                                        let plain_enter = input_state.keys.contains(&cpui::Key::Enter)
-                                            && !shift_enter;
-                                        let multiline = shift_enter || editor.contains('\n');
-                                        let before_enter = editor.clone();
-                                        let input = ui
-                                            .text_input(editor)
-                                            .placeholder("Trả lời…")
-                                            .max_length(900);
-                                        // CPUI's native editor owns caret, selection and IME.
-                                        // Shift+Enter enables its native multiline path; after
-                                        // that, plain Enter sends instead of appending a line.
-                                        let resp = if multiline {
-                                            input.multiline(2).response()
-                                        } else {
-                                            input.response()
-                                        };
-                                        if multiline && plain_enter {
-                                            *editor = before_enter;
-                                            send = true;
-                                        }
-                                        if resp.submitted() {
-                                            send = true;
-                                        }
-                                        editor_resp = Some(resp);
-                                    });
-                                    if grow_icon_button(
-                                        ui,
-                                        control_hover,
-                                        (card.id, usize::MAX, 2),
-                                        ">",
-                                        true,
-                                        busy,
-                                    )
-                                    .0
-                                    {
-                                        send = true;
-                                    }
-                                });
-                                });
-                                if !card.err.is_empty() {
-                                    ui.text(card.err.clone());
-                                    ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
-                                }
-                            })
-                    })
-                });
-                let rect = response.rect();
-                composer_overlay_rects
-                    .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
-            } else {
-                composer_overlay_rects.remove(&card.id);
-            }
+            let mut footer_height = 0.0;
+            let mut footer_rect = None;
+            composer_overlay_rects.remove(&card.id);
             let dim = if highlighted { 0.0 } else { dim };
             let text_opacity = 1.0 - 0.5 * dim;
             // Container opacity multiplies its surface as well as its children.
@@ -2257,7 +2179,7 @@ impl NotifyApp {
                                                                                 "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
                                                                                 cpui::Motion::new(0.18).ease_out(),
                                                                             );
-                                                                            if expanded {
+                                                                            if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
                                                                                 body.render(ui, true);
                                                                             } else {
                                                                                 let preview = body.compact_lines(
@@ -2268,7 +2190,7 @@ impl NotifyApp {
                                                                                 preview.render_lines(ui, Some(preview_lines));
                                                                             }
                                                                         });
-                                                                    expand |= row.clicked() && !react_used;
+                                                                    // Retained press/release owns body clicks exactly once.
                                                                     let rect = row.rect();
                                                                     let row_rect = (rect.x, rect.y, rect.w, rect.h);
                                                                     let previous_rect = message_rows.insert((card.id, index), row_rect);
@@ -2311,7 +2233,7 @@ impl NotifyApp {
                                                                                             let (clicked, hit_rect) = grow_icon_button(ui, control_hover, react_key, "☺", false, busy || !action_enabled);
                                                                                             if hit_rect.2 > 0.0 && hit_rect.3 > 0.0 { action_button_rects.push(hit_rect); }
                                                                                             if clicked {
-                                                                                                react_used = true;
+
                                                                                                 reaction = Some((message.clone(), DEFAULT_REACTION));
                                                                                                 picker_target = None;
                                                                                                 picker_left_at.remove(&(card.id, index));
@@ -2369,7 +2291,6 @@ impl NotifyApp {
                                                                                                     picker_button_rects.push((rect.x, rect.y, rect.w, rect.h));
                                                                                                 }
                                                                                                 if button.clicked() {
-                                                                                                    react_used = true;
                                                                                                     reaction = Some((message.clone(), icon));
                                                                                                     picker_target = None;
                                                                                                     picker_left_at.remove(&(card.id, index));
@@ -2402,7 +2323,7 @@ impl NotifyApp {
                                                                         }
                                                                     }
                                                                 });
-                                                            expand |= response.clicked() && !react_used;
+
                                                             // Keep the text-row rect retained above: the outer
                                                             // response may also include an open reaction picker.
                                                             if !expanded && index >= newest_start {
@@ -2418,7 +2339,7 @@ impl NotifyApp {
                                                         });
                                                     }
                                                 });
-                                            expand |= content.clicked() && !react_used;
+
                                             content.rect().h
                                         });
                                     extent
@@ -2437,22 +2358,100 @@ impl NotifyApp {
                                     }
                                     });
                                 });
-                                // Reply editing lives in a floating overlay below; it never
-                                // contributes to the card's measured height or text layout.
+                                // Keep the two-row footer in normal flow AFTER history.
+                                // Its quote lane remains even after cancellation so the
+                                // editor, draft and focus do not move or change identity.
+                                if can_reply && (composer_visible || composer_alpha > 0.0) {
+                                    ui.key("composer-footer", |ui| {
+                                        let (_, footer) = ui.column().w_fill().gap(4.0)
+                                            .opacity(composer_alpha)
+                                            .offset(0.0, 8.0 * (1.0 - composer_alpha))
+                                            .disabled(busy || !composer_visible)
+                                            .children_with_response(|ui| {
+                                                ui.row().w_fill().h(24.0).gap(4.0).children(|ui| {
+                                                    ui.column().w_fill().children(|ui| {
+                                                        let quote = if card.quoted {
+                                                            format!("Trích dẫn {}: {}", card.quote_message().sender,
+                                                                display_text(&card.quote_message().text, 160))
+                                                        } else {
+                                                            "Trả lời".to_owned()
+                                                        };
+                                                        let quote = if card.err.is_empty() {
+                                                            quote
+                                                        } else {
+                                                            format!("Không gửi được: {} — Bản nháp vẫn giữ; {}", card.err, quote)
+                                                        };
+                                                        // Source quotes/errors may contain hard breaks;
+                                                        // chip presentation is always one line, metadata is not edited.
+                                                        ui.text(quote.replace(['\r', '\n'], " ")).muted().truncate();
+                                                    });
+                                                    let mut chip_theme = ui.theme();
+                                                    chip_theme.control_height = 24.0;
+                                                    ui.with_theme(chip_theme, |ui| {
+                                                        if card.quoted && ui.button("−").ghost().w(24.0).clicked() {
+                                                            quote_change = Some(false);
+                                                        }
+                                                        if ui.button("⌄").ghost().w(24.0).clicked() {
+                                                            close_composer = true;
+                                                        }
+                                                    });
+                                                });
+                                                ui.key("composer-editor", |ui| {
+                                                    ui.row().w_fill().gap(6.0).children(|ui| {
+                                                        let plain_enter = ui.input().keys.contains(&cpui::Key::Enter)
+                                                            && !ui.input().shift;
+                                                        let before_enter = editor.clone();
+                                                        // Verified against pinned CPUI 3ac89d9:
+                                                        // native wrapping/IME and internal scroll after 3 rows.
+                                                        // Explicit .h() would disable native auto-grow.
+                                                        let resp = ui.text_input(editor)
+                                                            .placeholder("Trả lời…").max_length(900)
+                                                            .multiline(1).max_rows(3).response();
+                                                        if plain_enter && resp.focused() {
+                                                            *editor = before_enter;
+                                                            send = true;
+                                                        }
+                                                        let input_height = resp.rect().h.max(theme.control_height);
+                                                        editor_resp = Some(resp);
+                                                        // Same theme radius as the native input; unlike
+                                                        // row actions this send target never grows on hover.
+                                                        let mut send_theme = ui.theme();
+                                                        send_theme.control_height = input_height;
+                                                        ui.with_theme(send_theme, |ui| {
+                                                            if ui.button(">").primary().w(32.0).clicked() {
+                                                                send = true;
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            });
+                                        let rect = footer.rect();
+                                        footer_height = rect.h + 6.0;
+                                        footer_rect = Some((rect.x, rect.y, rect.w, rect.h));
+                                    });
+                                }
                             });
                         measured_height = content.rect().h;
+                        if !composer_visible {
+                            // Retain children for fade/slide, but target the closed
+                            // intrinsic card height immediately (no delayed snap).
+                            measured_height -= footer_height;
+                        }
                         });
                     });
                 });
             let surface = response.rect();
+            if let Some((x, y, w, h)) = footer_rect {
+                // Record the visible animated footer, not the unclipped
+                // intrinsic target. Hit tests cannot capture hidden history.
+                let visible_h = h.min((surface.y + surface.h - 10.0 - y).max(0.0));
+                composer_overlay_rects.insert(card.id, (x, y, w, visible_h));
+            }
             if surface.w > 0.0 && surface.h > 0.0 {
                 next_picker_card_rect = Some((surface.x, surface.y, surface.w, surface.h));
             }
             hovered = response.hovered();
-            // CPUI routes child controls to themselves, not this card response.
-            if response.clicked() {
-                expand = true;
-            }
+
         });
         if let Some(rect) = next_picker_card_rect {
             if picker_card_rect != Some(rect) { ui.request_repaint(); }
@@ -2501,25 +2500,26 @@ impl NotifyApp {
                 ui.focus(resp);
             }
         }
-        if collapse {
+        if block_read_gesture { collapse = false; }
+        if close_composer {
             self.composer_open.remove(&card.id);
         }
-        if collapse || dismiss {
+        if collapse || close_composer || dismiss {
             // Child controls own the release, even if retained row geometry
             // queued the app-level body fallback before their click arrived.
-            if self.pending_body_expand == Some(card.id) {
+            if self.pending_body_expand.is_some_and(|(id, _)| id == card.id) {
                 self.pending_body_expand = None;
             }
-            expand = false;
+
         }
         if open_composer {
             self.composer_open.insert(card.id);
             // Reply owns the release; the retained body-click fallback must
             // not also expand history and change its text/card geometry.
-            if self.pending_body_expand == Some(card.id) {
+            if self.pending_body_expand.is_some_and(|(id, _)| id == card.id) {
                 self.pending_body_expand = None;
             }
-            expand = false;
+
         }
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
             if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
@@ -2534,10 +2534,8 @@ impl NotifyApp {
             toast.focus_editor = focus_composer && editor_resp.is_none();
             if !exiting && !dismiss {
                 if collapse {
+                    toast.read_messages.clear();
                     toast.expanded = false;
-                } else if expand && card.status != CardStatus::Sending {
-                    toast.expanded = true;
-                    toast.focus_editor = true;
                 }
                 if !highlighted {
                     toast.interact(hovered, now);
@@ -2548,7 +2546,7 @@ impl NotifyApp {
                         ui.request_repaint_after(at.duration_since(now));
                     }
                 }
-                if collapse || expand {
+                if collapse || close_composer {
                     ui.request_repaint();
                 }
             }
@@ -2574,7 +2572,7 @@ impl NotifyApp {
             // The app-level body recogniser runs before child controls and may
             // have queued expansion using stale row/hover geometry. A delivered
             // reaction owns this click, including across CPUI's settle passes.
-            if self.pending_body_expand == Some(card.id) {
+            if self.pending_body_expand.is_some_and(|(id, _)| id == card.id) {
                 self.pending_body_expand = None;
             }
             mgr.react_message(card.id, &target, icon);
@@ -2604,8 +2602,8 @@ impl NotifyApp {
                 if current.status != CardStatus::Idle {
                     if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id)
                     {
-                        toast.expanded = current.status == CardStatus::Failed;
-                        toast.focus_editor = toast.expanded;
+                        // Reply completion cannot mutate independent reading state.
+                        toast.focus_editor = false;
                     }
                     ui.request_repaint();
                 }
@@ -2936,7 +2934,11 @@ fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    include!("app/tests.rs");
+    include!("app/rd_a_tests.rs");
+    include!("app/rd_b_tests.rs");
+}
 
 // ---------------------------------------------------------------------------
 // Entry point.
