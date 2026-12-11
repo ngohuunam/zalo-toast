@@ -107,6 +107,23 @@ struct Conn {
     end: usize,
     registry: Arc<Registry>,
     key: u64,
+    github: bool,
+    read_failure: Option<(&'static str, std::io::ErrorKind)>,
+}
+
+/// Only fixed stage labels and ErrorKind are displayed: never raw errors,
+/// URLs, signed query strings, request headers, or response bodies.
+fn transport_error(github: bool, stage: &str, kind: std::io::ErrorKind) -> Error {
+    if github {
+        let mut error = failure(
+            "UPDATE_TRANSPORT",
+            &format!("Cannot reach GitHub: {stage} ({kind:?})."),
+        );
+        error.transient = true;
+        error
+    } else {
+        super::network_error()
+    }
 }
 
 impl Drop for Conn {
@@ -116,6 +133,27 @@ impl Drop for Conn {
 }
 
 impl Conn {
+    fn flow_error(&self, stage: &'static str, flow: FlowErr) -> Error {
+        let (read_stage, kind) = self.read_failure.unwrap_or((
+            stage,
+            match flow {
+                FlowErr::Deadline => std::io::ErrorKind::TimedOut,
+                FlowErr::Eof => std::io::ErrorKind::UnexpectedEof,
+                FlowErr::Cancelled => std::io::ErrorKind::Interrupted,
+                FlowErr::Network => std::io::ErrorKind::InvalidData,
+            },
+        ));
+        transport_error(
+            self.github,
+            if read_stage == "TLS/read" {
+                read_stage
+            } else {
+                stage
+            },
+            kind,
+        )
+    }
+
     /// Read once from the socket into the buffer. An idle poll slice
     /// (socket timeout with no data) returns Ok with an empty buffer;
     /// callers simply retry until their deadline or a cancellation.
@@ -150,7 +188,11 @@ impl Conn {
                     Ok(())
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                let tls_error = e
+                    .get_ref()
+                    .is_some_and(|source| source.is::<rustls::Error>());
+                self.read_failure = Some((if tls_error { "TLS/read" } else { "read" }, e.kind()));
                 if self.registry.is_closed() {
                     Err(FlowErr::Cancelled)
                 } else {
@@ -247,6 +289,8 @@ impl BodySource {
                     }
                     Err(FlowErr::Eof) => {
                         self.done = true;
+                        self.conn.read_failure =
+                            Some(("read/body", std::io::ErrorKind::UnexpectedEof));
                         Err(FlowErr::Network) // truncated body
                     }
                     Err(e) => Err(e),
@@ -334,6 +378,7 @@ pub struct Exchange {
 pub struct Client {
     registry: Arc<Registry>,
     roots: Arc<rustls::RootCertStore>,
+    github: bool,
 }
 
 impl Client {
@@ -347,6 +392,14 @@ impl Client {
                 next_key: AtomicU64::new(1),
             }),
             roots: Arc::new(roots),
+            github: false,
+        }
+    }
+
+    pub fn github() -> Client {
+        Client {
+            github: true,
+            ..Client::new()
         }
     }
 
@@ -399,7 +452,13 @@ impl Client {
         let mut written = 0;
         while written < data.len() {
             match conn.stream.write(&data[written..]) {
-                Ok(0) => return Err(super::network_error()),
+                Ok(0) => {
+                    return Err(transport_error(
+                        self.github,
+                        "write",
+                        std::io::ErrorKind::WriteZero,
+                    ))
+                }
                 Ok(n) => written += n,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -409,43 +468,58 @@ impl Client {
                         return Err(failure("CLOSED", "The connection has been closed."));
                     }
                     if Instant::now() >= deadline {
-                        return Err(super::network_error());
+                        return Err(transport_error(self.github, "write", e.kind()));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => {
+                Err(e) => {
                     if self.registry.is_closed() {
                         return Err(failure("CLOSED", "The connection has been closed."));
                     }
-                    return Err(super::network_error());
+                    let tls_error = e
+                        .get_ref()
+                        .is_some_and(|source| source.is::<rustls::Error>());
+                    return Err(transport_error(
+                        self.github,
+                        if tls_error { "TLS/write" } else { "write" },
+                        e.kind(),
+                    ));
                 }
             }
         }
-        let _ = conn.stream.flush();
+        if let Err(e) = conn.stream.flush() {
+            if self.github {
+                return Err(transport_error(true, "flush", e.kind()));
+            }
+        }
         Ok(())
     }
 
     fn connect(&self, base: &Base) -> Result<Conn, Error> {
         let addrs = match (base.host.as_str(), base.port).to_socket_addrs() {
             Ok(a) => a,
-            Err(_) => return Err(super::network_error()),
+            Err(e) => return Err(transport_error(self.github, "DNS", e.kind())),
         };
         let mut sock: Option<TcpStream> = None;
+        let mut connect_kind = std::io::ErrorKind::AddrNotAvailable;
         for addr in addrs {
-            if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                sock = Some(s);
-                break;
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    sock = Some(s);
+                    break;
+                }
+                Err(e) => connect_kind = e.kind(),
             }
         }
-        let sock = match sock {
+        let mut sock = match sock {
             Some(s) => s,
-            None => return Err(super::network_error()),
+            None => return Err(transport_error(self.github, "TCP/connect", connect_kind)),
         };
         let _ = sock.set_nodelay(true);
         let _ = sock.set_read_timeout(Some(POLL));
         let _ = sock.set_write_timeout(Some(POLL));
-        let key = self.registry.register(&sock);
         if !base.tls {
+            let key = self.registry.register(&sock);
             return Ok(Conn {
                 stream: Stream::Plain(sock),
                 buf: Vec::new(),
@@ -453,6 +527,8 @@ impl Client {
                 end: 0,
                 registry: self.registry.clone(),
                 key,
+                github: self.github,
+                read_failure: None,
             });
         }
         let mut config = rustls::ClientConfig::builder()
@@ -461,12 +537,46 @@ impl Client {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server_name = match rustls::pki_types::ServerName::try_from(base.host.clone()) {
             Ok(n) => n,
-            Err(_) => return Err(super::network_error()),
+            Err(_) => {
+                return Err(transport_error(
+                    self.github,
+                    "TLS/server-name",
+                    std::io::ErrorKind::InvalidInput,
+                ))
+            }
         };
-        let tls_conn = match rustls::ClientConnection::new(Arc::new(config), server_name) {
+        let mut tls_conn = match rustls::ClientConnection::new(Arc::new(config), server_name) {
             Ok(c) => c,
-            Err(_) => return Err(super::network_error()),
+            Err(_) => {
+                return Err(transport_error(
+                    self.github,
+                    "TLS/config",
+                    std::io::ErrorKind::InvalidInput,
+                ))
+            }
         };
+        if self.github {
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            while tls_conn.is_handshaking() {
+                match tls_conn.complete_io(&mut sock) {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) && Instant::now() < deadline => {}
+                    Err(e) => return Err(transport_error(true, "TLS/handshake", e.kind())),
+                }
+                if Instant::now() >= deadline && tls_conn.is_handshaking() {
+                    return Err(transport_error(
+                        true,
+                        "TLS/handshake",
+                        std::io::ErrorKind::TimedOut,
+                    ));
+                }
+            }
+        }
+        let key = self.registry.register(&sock);
         Ok(Conn {
             stream: Stream::Tls(Box::new(rustls::StreamOwned::new(tls_conn, sock))),
             buf: Vec::new(),
@@ -474,6 +584,8 @@ impl Client {
             end: 0,
             registry: self.registry.clone(),
             key,
+            github: self.github,
+            read_failure: None,
         })
     }
 
@@ -487,15 +599,14 @@ impl Client {
             Err(FlowErr::Cancelled) => {
                 return Err(failure("CLOSED", "The connection has been closed."))
             }
-            Err(_) => return Err(super::network_error()),
+            Err(e) => return Err(conn.flow_error("read/head", e)),
         };
         let text = String::from_utf8_lossy(&status_line).into_owned();
         let mut parts = text.splitn(3, ' ');
         let _version = parts.next();
-        let status: u16 = parts
-            .next()
-            .and_then(|p| p.parse().ok())
-            .ok_or_else(super::network_error)?;
+        let status: u16 = parts.next().and_then(|p| p.parse().ok()).ok_or_else(|| {
+            transport_error(self.github, "read/status", std::io::ErrorKind::InvalidData)
+        })?;
         let mut headers = Vec::new();
         loop {
             let line = match conn.read_line(deadline, 64 << 10) {
@@ -503,7 +614,7 @@ impl Client {
                 Err(FlowErr::Cancelled) => {
                     return Err(failure("CLOSED", "The connection has been closed."))
                 }
-                Err(_) => return Err(super::network_error()),
+                Err(e) => return Err(conn.flow_error("read/head", e)),
             };
             if line.is_empty() {
                 break;
@@ -525,7 +636,14 @@ impl Client {
         } else if let Some(len) = head.header("content-length") {
             match len.trim().parse::<u64>() {
                 Ok(n) => Framing::Length(n),
-                Err(_) => return Err(super::network_error()),
+                Err(_) if self.github && !(200..300).contains(&status) => Framing::Empty,
+                Err(_) => {
+                    return Err(transport_error(
+                        self.github,
+                        "read/framing",
+                        std::io::ErrorKind::InvalidData,
+                    ))
+                }
             }
         } else {
             Framing::TillEof
@@ -551,7 +669,7 @@ pub fn read_full(body: &mut BodySource, deadline: Instant, limit: usize) -> Resu
             Err(FlowErr::Cancelled) => {
                 return Err(failure("CLOSED", "The connection has been closed."))
             }
-            Err(_) => return Err(super::network_error()),
+            Err(e) => return Err(body.conn.flow_error("read/body", e)),
         }
     }
 }

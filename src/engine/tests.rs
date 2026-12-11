@@ -67,6 +67,104 @@ fn act_sse_preserves_original_metadata_and_precision() {
 }
 
 #[test]
+fn act_group_reply_payload_preserves_quote_and_unicode_scalar_mention() {
+    let server = start_server(Arc::new(|rec, stream| {
+        if rec.path().ends_with("/status") {
+            respond_json(stream, 200, &manifest("fit"));
+        } else {
+            respond_json(
+                stream,
+                200,
+                r#"{"ok":true,"data":{"response":{"msgId":"reply"}}}"#,
+            );
+        }
+    }));
+    let s = test_session(&server.url, &temp_dir("group-reply-mention"));
+    let mut m = act_message(&s, act_event("group"));
+    m.sender = "Nguyễn Thị An 👩‍💻".into();
+    let mention_name = format!("@{}", m.sender);
+    let text = format!("{} phản hồi 😀", mention_name);
+    s.send_reply_quoted_with_mention(&m, &text, "group-mention-key", &mention_name)
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(body["group"], "peer-42");
+    assert_eq!(body["text"], text);
+    assert_eq!(body["idem"], "group-mention-key");
+    assert_eq!(body["quote"], m.quote().unwrap());
+    assert_eq!(
+        body["mentions"],
+        serde_json::json!([{
+            "uid": m.owner_uid,
+            "pos": 0,
+            "len": mention_name.chars().count()
+        }])
+    );
+    assert_ne!(
+        mention_name.chars().count(),
+        mention_name.encode_utf16().count(),
+        "fixture must distinguish Unicode scalars from UTF-16 units"
+    );
+}
+
+#[test]
+fn act_group_self_reply_mentions_trusted_self_owner_uid() {
+    let server = start_server(Arc::new(|rec, stream| {
+        if rec.path().ends_with("/status") {
+            respond_json(stream, 200, &manifest("fit"));
+        } else {
+            respond_json(
+                stream,
+                200,
+                r#"{"ok":true,"data":{"response":{"msgId":"reply"}}}"#,
+            );
+        }
+    }));
+    let s = test_session(&server.url, &temp_dir("self-reply-mention"));
+    let mut m = act_message(&s, act_event("group"));
+    m.owner_uid = "trusted-self-uid".into();
+    m.sender = "Mình".into();
+    let mention_name = format!("@{}", m.sender);
+    let text = format!("{} nội dung trả lời", mention_name);
+    s.send_reply_quoted_with_mention(&m, &text, "self-mention-key", &mention_name)
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(body["quote"]["owner_uid"], "trusted-self-uid");
+    assert_eq!(
+        body["mentions"],
+        serde_json::json!([{
+            "uid": "trusted-self-uid",
+            "pos": 0,
+            "len": mention_name.chars().count()
+        }])
+    );
+}
+
+#[test]
+fn act_group_reply_mention_rejects_false_permission_before_http() {
+    let server = start_server(Arc::new(|_, _| {
+        panic!("blocked replies must not reach HTTP")
+    }));
+    let s = test_session(&server.url, &temp_dir("reply-blocked-mention"));
+    let mut m = act_message(&s, act_event("group"));
+    m.interaction = Some(Interaction {
+        can_reply: Some(false),
+        reason: "fixture".into(),
+        basis: "fixture".into(),
+    });
+    let name = format!("@{}", m.sender);
+    let err = s
+        .send_reply_quoted_with_mention(&m, &format!("{} reply", name), "blocked-key", &name)
+        .unwrap_err();
+    error_code(&err, "REPLY_BLOCKED");
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn act_request_shapes_both_destinations_and_deduped_success() {
     for route in ["group", "user"] {
         let server = start_server(Arc::new(|rec, stream| {
@@ -109,6 +207,9 @@ fn act_request_shapes_both_destinations_and_deduped_success() {
             assert_eq!(b[destination], "peer-42");
             assert!(b.get(other).is_none());
             assert!(b.get("group_name").is_none() && b.get("to_name").is_none());
+            if route == "user" {
+                assert!(b.get("mentions").is_none(), "1:1 replies must not mention");
+            }
             if i < 2 {
                 let mut expected = serde_json::json!({"msg_id":m.msg_id, "cli_msg_id":m.cli_msg_id, "icon":if i == 0 {"HeArT"} else {"/-heart"}, "source":6, "idem":if i == 0 {"react-key"} else {"raw-key"}});
                 expected[destination] = Value::String("peer-42".into());

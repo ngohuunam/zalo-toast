@@ -31,7 +31,17 @@ pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Err
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    let client = Client::new();
+    let client = Client::github();
+    github_get_with(path, limit, |base, target, headers| {
+        client.execute(base, "GET", target, headers, &[])
+    })
+}
+
+fn github_get_with(
+    path: &str,
+    limit: usize,
+    mut execute: impl FnMut(&http::Base, &str, &[(&str, String)]) -> Result<Exchange, Error>,
+) -> Result<(u16, Vec<u8>), Error> {
     let mut target = path.to_string();
     let headers = vec![
         ("Accept", "application/vnd.github+json".to_string()),
@@ -40,9 +50,25 @@ pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Err
     ];
     for _ in 0..4 {
         let (base, request_target) = github_target(&target)?;
-        let mut exchange = client.execute(&base, "GET", &request_target, &headers, &[])?;
+        let mut exchange = execute(&base, &request_target, &headers)?;
         let status = exchange.head.status;
         let location = exchange.head.header("location").map(str::to_string);
+        // Drop redirect/error bodies without reading: their framing, size, or
+        // stalled body must not hide the status or prevent an asset redirect.
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = location else {
+                return Err(failure("UPDATE_REDIRECT", "GitHub redirect has no Location."));
+            };
+            target = if location.starts_with('/') && !location.starts_with("//") {
+                format!("https://{}{}", base.authority, location)
+            } else {
+                location
+            };
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Ok((status, Vec::new()));
+        }
         let body = http::read_full(
             &mut exchange.body,
             Instant::now() + Duration::from_secs(30),
@@ -54,16 +80,6 @@ pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Err
                 "GitHub response exceeds the supported size.",
             ));
         }
-        if (300..400).contains(&status) {
-            if let Some(location) = location {
-                target = if location.starts_with("/") {
-                    format!("https://{}{}", base.authority, location)
-                } else {
-                    location
-                };
-                continue;
-            }
-        }
         return Ok((status, body));
     }
     Err(failure(
@@ -73,6 +89,11 @@ pub(crate) fn github_get(path: &str, limit: usize) -> Result<(u16, Vec<u8>), Err
 }
 
 fn github_target(target: &str) -> Result<(http::Base, String), Error> {
+    if target.starts_with("//")
+        || target.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#')
+    {
+        return Err(failure("UPDATE_URL", "GitHub request target is invalid."));
+    }
     let (authority, request_target) = if let Some(rest) = target.strip_prefix("https://") {
         let Some((authority, path)) = rest.split_once('/') else {
             return Err(failure("UPDATE_URL", "GitHub URL has no request path."));
@@ -947,14 +968,63 @@ impl Session {
     /// was received from. Retain `idem` for any explicit retry after a
     /// transient error; use a new key for a new send.
     pub fn send_reply(&self, msg: &Message, text: &str, idem: &str) -> Result<(), Error> {
-        self.send_reply_inner(msg, text, idem, None)
+        self.send_reply_inner(msg, text, idem, None, None)
     }
 
     /// Quote verified original text metadata; never silently send without a quote.
     /// Unlike the legacy plain-send path, uncertain quoted sends need explicit retry.
     pub fn send_reply_quoted(&self, msg: &Message, text: &str, idem: &str) -> Result<(), Error> {
         self.validate_address(msg)?;
-        self.send_reply_inner(msg, text, idem, Some(msg.quote()?))
+        self.send_reply_inner(msg, text, idem, Some(msg.quote()?), None)
+    }
+
+    /// Send a quoted group reply with a leading mention of the quoted author.
+    /// `mention_name` must match the visible `@Name` prefix; wire `len` is
+    /// measured in Unicode scalar values (not UTF-8 bytes or UTF-16 units).
+    pub fn send_reply_quoted_with_mention(
+        &self,
+        msg: &Message,
+        text: &str,
+        idem: &str,
+        mention_name: &str,
+    ) -> Result<(), Error> {
+        self.validate_address(msg)?;
+        if !msg.is_group {
+            return Err(failure(
+                "MENTION",
+                "Mentions are only supported for group replies.",
+            ));
+        }
+        if !msg.can_reply() {
+            return Err(failure(
+                "REPLY_BLOCKED",
+                "This message does not allow replies.",
+            ));
+        }
+        let uid = msg.owner_uid.as_str();
+        let expected_name = format!("@{}", msg.sender);
+        if uid.trim().is_empty()
+            || uid == "0"
+            || mention_name != expected_name
+            || !mention_name.starts_with('@')
+            || mention_name.chars().count() <= 1
+            || !text.starts_with(mention_name)
+            || text[mention_name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+        {
+            return Err(failure(
+                "MENTION",
+                "The group mention does not match trusted message provenance.",
+            ));
+        }
+        let mention = serde_json::json!({
+            "uid": uid,
+            "pos": 0,
+            "len": mention_name.chars().count()
+        });
+        self.send_reply_inner(msg, text, idem, Some(msg.quote()?), Some(mention))
     }
 
     fn validate_address(&self, msg: &Message) -> Result<(), Error> {
@@ -1094,8 +1164,21 @@ impl Session {
         text: &str,
         idem: &str,
         quote: Option<Value>,
+        mention: Option<Value>,
     ) -> Result<(), Error> {
         self.validate_address(msg)?;
+        if !msg.can_reply() {
+            return Err(failure(
+                "REPLY_BLOCKED",
+                "This message does not allow replies.",
+            ));
+        }
+        if mention.is_some() && (!msg.is_group || quote.is_none()) {
+            return Err(failure(
+                "MENTION",
+                "A mention requires a quoted group reply.",
+            ));
+        }
         if text.trim().is_empty() || idem.trim().is_empty() || idem.len() > 256 {
             return Err(failure(
                 "REPLY",
@@ -1112,6 +1195,9 @@ impl Session {
         let quoted = quote.is_some();
         if let Some(quote) = quote {
             body.insert("quote".to_string(), quote);
+        }
+        if let Some(mention) = mention {
+            body.insert("mentions".to_string(), Value::Array(vec![mention]));
         }
         if msg.route == "group" {
             body.insert(
@@ -1586,6 +1672,9 @@ pub fn load_state_for_test(path: &Path, token: &str) -> Result<DurableState, Err
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod github_tests;
 
 #[cfg(test)]
 mod reconnect_regression {

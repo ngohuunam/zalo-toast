@@ -80,6 +80,75 @@ fn compact_layout_adjacent_action_envelopes_do_not_overlap() {
 }
 
 #[test]
+fn compact_layout_overlay_position_clamps_to_history_viewport() {
+    let viewport = (20.0, 100.0, 220.0, 120.0);
+    assert_eq!(clamp_overlay_position(10.0, 90.0, 82.0, 40.0, viewport), (20.0, 100.0));
+    assert_eq!(clamp_overlay_position(200.0, 190.0, 82.0, 40.0, viewport), (158.0, 180.0));
+    assert_eq!(clamp_overlay_position(15.0, 95.0, 300.0, 160.0, viewport), (20.0, 100.0));
+}
+
+#[test]
+fn compact_layout_click_fallback_excludes_buttons_not_overlay_blank_space() {
+    let buttons = [(108.0, 100.0, 30.0, 30.0), (150.0, 100.0, 30.0, 30.0)];
+    assert!(hit_rects_contains(&buttons, (120.0, 110.0)));
+    assert!(!hit_rects_contains(&buttons, (140.0, 110.0)));
+    assert!(!hit_rects_contains(&buttons, (100.0, 110.0)));
+}
+
+#[test]
+fn compact_layout_picker_flips_above_at_history_viewport_bottom() {
+    let viewport = (20.0, 100.0, 220.0, 120.0);
+    assert_eq!(picker_overlay_y(125.0, -5.0, 40.0, 30.0, viewport), 164.0);
+    assert_eq!(picker_overlay_y(185.0, -5.0, 40.0, 30.0, viewport), 146.0);
+}
+
+#[test]
+fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.add(message("one stable line"));
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(380.0, 720.0, 1.0).unwrap();
+    for _ in 0..8 { context.frame(&mut target, &mut app); }
+    let bounds = |context: &Context| {
+        context.accessibility().nodes.iter().filter_map(|(_, n)| {
+            let value = n.value().or(n.label())?;
+            (n.role() == cpui::accesskit::Role::Label && value.contains("one stable line"))
+                .then(|| (value.to_owned(), n.bounds().unwrap()))
+        }).collect::<Vec<_>>()
+    };
+    let normal_text = bounds(&context);
+    let normal_row = app.0.message_rows[&(id, 0)];
+    assert!(!normal_text.is_empty());
+
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    let hover_text = bounds(&context);
+    let hover_row = app.0.message_rows[&(id, 0)];
+    assert_eq!(normal_text, hover_text);
+    assert_eq!(normal_row, hover_row);
+
+    hover_label(&mut app, &mut context, &mut target, "☺");
+    let button_text = bounds(&context);
+    let button_row = app.0.message_rows[&(id, 0)];
+    assert_eq!(normal_text, button_text);
+    assert_eq!(normal_row, button_row);
+    assert!(app.0.action_overlay_rects.contains_key(&(id, 0)));
+
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    let picker_text = bounds(&context);
+    let picker_row = app.0.message_rows[&(id, 0)];
+    assert_eq!(normal_text, picker_text);
+    assert_eq!(normal_row, picker_row);
+    assert!(app.0.picker_overlay_rects.contains_key(&(id, 0)));
+
+    context.input.pointer = None;
+    app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+    for _ in 0..8 { context.frame(&mut target, &mut app); }
+    assert_eq!(normal_text, bounds(&context));
+    assert_eq!(normal_row, app.0.message_rows[&(id, 0)]);
+    assert!(app.0.toasts.items[0].dimmed(Instant::now()));
+}
+
+#[test]
 fn compact_layout_five_short_rows_use_200px_and_keep_edge_hover() {
     let mut app = popup();
     let mut id = 0;
@@ -773,7 +842,12 @@ fn popup() -> Popup {
         thread: String::new(),
         trust_http: false,
         reaction_pickers: HashMap::new(),
+        composer_open: HashSet::new(),
+        composer_overlay_rects: HashMap::new(),
         message_rows: HashMap::new(),
+        action_overlay_rects: HashMap::new(),
+        picker_overlay_rects: HashMap::new(),
+        history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),
         picker_left_at: HashMap::new(),
@@ -2230,6 +2304,58 @@ fn live_multiline_message_replays_paint_one_group_in_compact_and_expanded_toasts
 }
 
 #[test]
+fn composer_overlay_preserves_card_history_and_text_geometry() {
+    // Keep the render surface fixed: resizing it can conceal an in-flow composer
+    // by giving its new footprint more room on the following layout pass.
+    for width in [300.0, 380.0] {
+        let mut app = popup();
+        let first = Message::display_only(
+            "acct", "room", "Group", "Alice",
+            "first wrapped body with enough words to exercise the retained text width",
+            "1", true, 0,
+        );
+        let id = app.0.popup_mgr.add(first);
+        app.0.popup_mgr.add(Message::display_only(
+            "acct", "other-room", "Other group", "Bob", "neighbour body", "2", true, 0,
+        ));
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(width, 720.0, 1.0).unwrap();
+        for _ in 0..12 { context.frame(&mut target, &mut app); }
+        let text_bounds = |context: &Context| {
+            context.accessibility().nodes.iter().filter_map(|(_, node)| {
+                let value = node.value()?;
+                (node.role() == cpui::accesskit::Role::Label
+                    && (value.contains("first wrapped body") || value.contains("neighbour body")))
+                    .then(|| (value.to_owned(), node.bounds().unwrap()))
+            }).collect::<Vec<_>>()
+        };
+        let baseline_text = text_bounds(&context);
+        assert_eq!(baseline_text.len(), 2);
+        let baseline_rows = app.0.message_rows.clone();
+        let baseline_history = app.0.history_viewports.clone();
+        let baseline_size = app.0.popup_size;
+        hover_message_row(&mut app, &mut context, &mut target, id, 0);
+        let row = app.0.message_rows[&(id, 0)];
+        assert_eq!(app.0.popup_size, baseline_size);
+        hover_label(&mut app, &mut context, &mut target, "↶");
+        click_label(&mut app, &mut context, &mut target, "↶");
+        assert!(context.accessibility().nodes.iter().any(|(_, node)| node.placeholder() == Some("Trả lời…")),
+            "reply action should open the composer");
+        for frame in 0..12 {
+            context.frame(&mut target, &mut app);
+            assert_eq!(text_bounds(&context), baseline_text, "composer moved text at width {width}, frame {frame}");
+            assert_eq!(app.0.message_rows, baseline_rows, "composer moved rows at width {width}, frame {frame}");
+            assert_eq!(app.0.history_viewports, baseline_history, "composer resized history at width {width}, frame {frame}");
+            assert_eq!(app.0.popup_size, baseline_size, "composer resized popup at width {width}, frame {frame}");
+            assert_eq!(app.0.message_rows[&(id, 0)], row);
+        }
+        context.input.text.push_str("overlay draft");
+        context.frame(&mut target, &mut app);
+        assert_eq!(app.0.popup_mgr.snapshot().iter().find(|card| card.id == id).unwrap().draft, "overlay draft");
+    }
+}
+
+#[test]
 fn compact_body_click_expands_and_updates_keep_composer_draft_focus_and_animation() {
     let mut app = popup();
     let mut msg =
@@ -3470,7 +3596,7 @@ impl App for AnimatedCards {
             .children_with_response(|ui| {
                 for card in &cards {
                     self.app
-                        .card_ui(ui, card, 1.0, false, self.now, self.motion);
+                        .card_ui(ui, card, 1.0, false, self.now, self.motion, None);
                 }
             });
         self.height = content.rect().h;

@@ -11,7 +11,7 @@ mod toast;
 use toast::ToastStack;
 
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, FileDialog, Options, Theme, Ui, Waker, Window,
+    App, AppControl, Appearance, Bitmap, Color, FileDialog, Options, Place, Theme, Ui, Waker, Window,
 };
 
 use zrust_notify_cpui::cards::{
@@ -331,7 +331,11 @@ fn build_manager(bus: &Arc<Bus>, conn: &ConnSlot) -> Arc<Manager> {
                 Some(s) => s,
                 None => return Err(failure("NO_CONN", "chưa kết nối")),
             };
-            if quoted {
+            if msg.is_group {
+                let mention_name = format!("@{}", msg.sender);
+                let reply_text = format!("{} {}", mention_name, text);
+                session.send_reply_quoted_with_mention(&msg, &reply_text, &idem, &mention_name)?;
+            } else if quoted {
                 msg.quote()?;
                 session.send_reply_quoted(&msg, &text, &idem)?;
             } else {
@@ -412,7 +416,12 @@ pub struct NotifyApp {
     thread: String,
     trust_http: bool,
     reaction_pickers: HashMap<u64, Message>,
+    composer_open: HashSet<u64>,
+    composer_overlay_rects: HashMap<u64, (f32, f32, f32, f32)>,
     message_rows: HashMap<(u64, usize), (f32, f32, f32, f32)>,
+    action_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
+    picker_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
+    history_viewports: HashMap<u64, (f32, f32, f32, f32)>,
     react_hover_since: HashMap<(u64, usize), Instant>,
     picker_hover: HashMap<(u64, usize), bool>,
     picker_left_at: HashMap<(u64, usize), Instant>,
@@ -1252,6 +1261,9 @@ impl NotifyApp {
         self.editors.retain(|id, _| ids.contains(id));
         self.reaction_pickers.retain(|id, _| ids.contains(id));
         self.message_rows.retain(|(id, _), _| ids.contains(id));
+        self.history_viewports.retain(|id, _| ids.contains(id));
+        self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
+        self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
         if toasts.is_empty() && alert.is_none() {
             self.popup_open = false;
             self.popup_ready = false;
@@ -1295,6 +1307,18 @@ impl NotifyApp {
         // platform paths) never raises `down` at all.
         let input = ui.input();
         if input.pressed {
+            let inside_composer = ui.pointer().is_some_and(|pointer| {
+                self.composer_overlay_rects
+                    .values()
+                    .copied()
+                    .any(|rect| rect_contains(rect, pointer))
+            });
+            if !inside_composer {
+                self.composer_open.clear();
+            }
+        }
+        // Retain composer hit geometry through the body-click recogniser.
+        if input.pressed {
             self.press_frozen_row = self.hover_row;
             self.press_held = true;
         }
@@ -1331,9 +1355,13 @@ impl NotifyApp {
                     })
             };
             self.body_press = ui.pointer().and_then(|p| {
-                row_at(p, 0.0)
+                let on_overlay = self.action_overlay_rects.values()
+                    .chain(self.picker_overlay_rects.values())
+                    .any(|rects| hit_rects_contains(rects, p))
+                    || self.composer_overlay_rects.values().copied().any(|rect| rect_contains(rect, p));
+                (!on_overlay).then(|| row_at(p, 0.0)
                     .or_else(|| row_at(p, 12.0))
-                    .map(|key| (key, p))
+                    .map(|key| (key, p))).flatten()
             });
         }
         if input.released || input.cancel {
@@ -1341,17 +1369,16 @@ impl NotifyApp {
                 if !input.cancel {
                     if let Some(p) = ui.pointer() {
                         let moved = (p.0 - press_pos.0).abs().max((p.1 - press_pos.1).abs());
-                        let on_row =
-                            self.message_rows
-                                .get(&(cid, idx))
-                                .is_some_and(|&(x, y, w, h)| {
-                                    p.0 >= x
-                                        && p.0 < x + w
-                                        && p.1 >= y - 12.0
-                                        && p.1 < y + h + 12.0
-                                        && !(self.hover_row == Some((cid, idx))
-                                            && p.0 >= x + w - 92.0)
-                                });
+                        let on_overlay = self.action_overlay_rects.values()
+                            .chain(self.picker_overlay_rects.values())
+                            .flat_map(|rects| rects.iter().copied())
+                            .any(|rect| rect_contains(rect, p));
+                        let on_row = self.message_rows.get(&(cid, idx))
+                            .is_some_and(|&(x, y, w, h)| {
+                                p.0 >= x && p.0 < x + w
+                                    && p.1 >= y - 12.0 && p.1 < y + h + 12.0
+                                    && !on_overlay
+                            });
                         if moved <= 6.0 && on_row {
                             self.pending_body_expand = Some(cid);
                         }
@@ -1359,6 +1386,10 @@ impl NotifyApp {
                 }
             }
         }
+        // The previous frame's hit rectangles served the click fallback above;
+        // rebuild them from the overlays actually declared in this frame.
+        self.action_overlay_rects.clear();
+        self.picker_overlay_rects.clear();
         let mut stack_height = 0.0;
         let mut alert_height = 0.0;
         let mut footer_height = 0.0;
@@ -1403,14 +1434,19 @@ impl NotifyApp {
                             {
                                 ui.request_repaint();
                             }
-                            self.card_ui(
+                            let previous_history = self.history_viewports.get(&toast.card.id).copied();
+                            let next_history = self.card_ui(
                                 ui,
                                 &toast.card,
                                 progress,
                                 toast.exit.is_some(),
                                 now,
                                 motion,
+                                previous_history,
                             );
+                            if let Some(rect) = next_history {
+                                self.history_viewports.insert(toast.card.id, rect);
+                            }
                         }
                     });
                     stack_height = content.rect().h;
@@ -1707,7 +1743,8 @@ impl NotifyApp {
         exiting: bool,
         now: Instant,
         motion: bool,
-    ) {
+        history_viewport_rect: Option<(f32, f32, f32, f32)>,
+    ) -> Option<(f32, f32, f32, f32)> {
         let mgr = self.popup_mgr.clone();
         let highlighted = self.toasts.highlighted();
         let presentation_now = self.toasts.time(now);
@@ -1733,8 +1770,16 @@ impl NotifyApp {
         };
         let mut quote_change = None;
         let mut quote_target = None;
+        let mut open_composer = false;
+        let mut focus_composer = false;
+        if !can_reply {
+            self.composer_open.remove(&card.id);
+        }
+        let composer_visible = self.composer_open.contains(&card.id);
         let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
         let message_rows = &mut self.message_rows;
+        let action_overlay_rects = &mut self.action_overlay_rects;
+        let picker_overlay_rects = &mut self.picker_overlay_rects;
         let react_hover_since = &mut self.react_hover_since;
         let react_hover_lost = &mut self.react_hover_lost;
         let picker_hover = &mut self.picker_hover;
@@ -1788,6 +1833,7 @@ impl NotifyApp {
         let mut hovered = false;
         let mut editor_resp = None;
         let mut measured_height = 0.0;
+        let mut next_history_rect = None;
         let (dim, height, animating) = self
             .toasts
             .items
@@ -1875,7 +1921,7 @@ impl NotifyApp {
                                     } else {
                                         scroll.max_h(history_height)
                                     };
-                                    let extent = scroll.children(|ui| {
+                                    let (extent, history_scroll) = scroll.children_with_response(|ui| {
                                             let (_, content) = ui
                                                 .column()
                                                 .w_fill()
@@ -2005,8 +2051,6 @@ impl NotifyApp {
                                                                     let row_open = row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
-                                                                    // Hover only reveals actions; it never changes text mode or width.
-                                                                    // Reserve the maximum footprint even while actions are hidden.
                                                                     let actions_w = if message.can_reply() {
                                                                         CONTROL_HOVER_SIZE * 2.0 + 2.0
                                                                     } else { 0.0 };
@@ -2018,43 +2062,17 @@ impl NotifyApp {
                                                                     let line_height = first_line / ui.theme().text_scale;
                                                                     let text_top = ((CONTROL_REST_SIZE - first_line) / 2.0).max(0.0);
                                                                     let action_top = text_top + first_line / 2.0 - CONTROL_HOVER_SIZE / 2.0;
-                                                                    let actions_shown = ui.animate_with(
-                                                                        "message-actions", if row_open && message.can_reply() { 1.0 } else { 0.0 },
-                                                                        cpui::Motion::new(0.18).ease_out(),
-                                                                    );
-                                                                    let mut render_actions = |ui: &mut Ui<'_>| {
-                                                                        if sending_reaction {
-                                                                            loading_icon(ui, spinner_elapsed, motion);
-                                                                        } else if row_open && message.can_reply() {
-                                                                            ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
-                                                                            if grow_icon_button(ui, control_hover, react_key, "☺", false, false) {
-                                                                                // A plain click sends the
-                                                                                // default reaction at once:
-                                                                                // no picker, no composer.
-                                                                                react_used = true;
-                                                                                reaction = Some((message.clone(), DEFAULT_REACTION));
-                                                                                picker_target = None;
-                                                                                picker_left_at.remove(&(card.id, index));
-                                                                                react_hover_since.remove(&(card.id, index));
-                                                                                react_hover_lost.remove(&(card.id, index));
-                                                                            }
-                                                                            });
-                                                                            if message.can_reply() {
-                                                                                ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
-                                                                                    if grow_icon_button(ui, control_hover, reply_key, "↶", false, false) {
-                                                                                        quote_target = Some(message.clone());
-                                                                                        expand = true;
-                                                                                    }
-                                                                                });
-                                                                            }
-                                                                        }
-                                                                    };
-                                                                    // Fixed slots eliminate hover-driven row height changes.
-                                                                    // The card viewport is the sole owner of intrinsic height easing.
+                                                                    let mut actions_shown = 0.0;
+                                                                    let mut action_enabled = false;
+                                                                    // Overlay visibility never participates in the text row's layout.
                                                                     let (_, row) = ui.column().w_fill().min_h(CONTROL_REST_SIZE)
-                                                                        .pr(actions_w + 4.0).pt(text_top)
-                                                                        .line_height(line_height)
+                                                                        .pt(text_top).line_height(line_height)
                                                                         .children_with_response(|ui| {
+                                                                            action_enabled = row_open && message.can_reply();
+                                                                            actions_shown = ui.animate_with(
+                                                                                "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
+                                                                                cpui::Motion::new(0.18).ease_out(),
+                                                                            );
                                                                             if expanded {
                                                                                 body.render(ui, true);
                                                                             } else {
@@ -2063,52 +2081,127 @@ impl NotifyApp {
                                                                                     cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
                                                                                     preview_lines,
                                                                                 );
-                                                                                // Compact accessibility follows the painted per-message preview;
-                                                                                // only expanded history exposes the complete message value.
                                                                                 preview.render_lines(ui, Some(preview_lines));
-                                                                            }
-                                                                            if actions_shown > 0.0 {
-                                                                                ui.row().absolute().right(0.0).top(action_top)
-                                                                                    .w(actions_w).h(CONTROL_HOVER_SIZE).gap(2.0)
-                                                                                    .opacity(actions_shown).disabled(busy || !row_open)
-                                                                                    .children(&mut render_actions);
                                                                             }
                                                                         });
                                                                     expand |= row.clicked() && !react_used;
                                                                     let rect = row.rect();
-                                                                    let previous_rect = message_rows.insert((card.id, index), (rect.x, rect.y, rect.w, rect.h));
-                                                                    let hovered_now = message_row_hovered(
-                                                                        (rect.x, rect.y, rect.w, rect.h), ui.pointer(), message.can_reply());
-                                                                    // Compare exact hit tests, not the retained hover grace zone.
-                                                                    let was_hovered = previous_rect.is_some_and(|rect|
-                                                                        message_row_hovered(rect, ui.pointer(), message.can_reply()));
+                                                                    let row_rect = (rect.x, rect.y, rect.w, rect.h);
+                                                                    let previous_rect = message_rows.insert((card.id, index), row_rect);
+                                                                    let hovered_now = message_row_hovered(row_rect, ui.pointer(), message.can_reply());
+                                                                    let was_hovered = previous_rect.is_some_and(|old|
+                                                                        message_row_hovered(old, ui.pointer(), message.can_reply()));
                                                                     if was_hovered != hovered_now { ui.request_repaint(); }
-                                                                    if row_open && picker_target.as_ref() == Some(message) {
-                                                                        let mut picker_theme = ui.theme();
-                                                                        picker_theme.control_height = 30.0;
-                                                                        picker_theme.font_size = 17.0;
-                                                                        let (_, picker_row) = ui.with_theme(picker_theme, |ui| {
-                                                                            ui.row().gap(4.0).disabled(busy).children_with_response(|ui| {
-                                                                                for icon in REACTION_PICKER_ICONS {
-                                                                                    if ui.button(reaction_glyph(icon)).clicked() {
-                                                                                        react_used = true;
-                                                                                        reaction = Some((message.clone(), icon));
-                                                                                        react_hover_since.remove(&(card.id, index));
-                                                                                        react_hover_lost.remove(&(card.id, index));
-                                                                                    }
-                                                                                }
-                                                                            })
+
+                                                                    let bounds = history_viewport_rect.unwrap_or_else(|| {
+                                                                        let (w, h) = ui.window_size();
+                                                                        (0.0, 0.0, w, h)
+                                                                    });
+                                                                    if actions_shown > 0.0 && message.can_reply() {
+                                                                        let desired_x = rect.x + rect.w - actions_w;
+                                                                        let desired_y = rect.y + action_top;
+                                                                        let failed = card.reaction_for(message).and_then(|state| {
+                                                                            (state.status == CardStatus::Failed)
+                                                                                .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
                                                                         });
-                                                                        picker_hover.insert((card.id, index), picker_row.hovered());
-                                                                    }
-                                                                    if row_open {
-                                                                        if let Some(state) = card.reaction_for(message) {
-                                                                            match state.status {
-                                                                                CardStatus::Sending | CardStatus::Succeeded => {}
-                                                                                CardStatus::Failed => { ui.text(format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err)).muted(); }
-                                                                                CardStatus::Idle => {}
-                                                                            }
+                                                                        let action_h = CONTROL_HOVER_SIZE + if failed.is_some() { 20.0 } else { 0.0 };
+                                                                        let (action_x, action_y) = clamp_overlay_position(
+                                                                            desired_x, desired_y, actions_w, action_h, bounds,
+                                                                        );
+                                                                        let mut action_button_rects = Vec::new();
+                                                                        ui.overlay(Place::At(action_x, action_y))
+                                                                            .w(actions_w).opacity(actions_shown)
+                                                                            .disabled(busy || !action_enabled)
+                                                                            .children(|ui| {
+                                                                                ui.row().w(actions_w).h(CONTROL_HOVER_SIZE).gap(2.0).children(|ui| {
+                                                                                    if sending_reaction {
+                                                                                        loading_icon(ui, spinner_elapsed, motion);
+                                                                                    } else {
+                                                                                        ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
+                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, react_key, "☺", false, false);
+                                                                                            if hit_rect.2 > 0.0 && hit_rect.3 > 0.0 { action_button_rects.push(hit_rect); }
+                                                                                            if clicked {
+                                                                                                react_used = true;
+                                                                                                reaction = Some((message.clone(), DEFAULT_REACTION));
+                                                                                                picker_target = None;
+                                                                                                picker_left_at.remove(&(card.id, index));
+                                                                                                react_hover_since.remove(&(card.id, index));
+                                                                                                react_hover_lost.remove(&(card.id, index));
+                                                                                            }
+                                                                                        });
+                                                                                        ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
+                                                                                            let (clicked, hit_rect) = grow_icon_button(ui, control_hover, reply_key, "↶", false, false);
+                                                                                            if hit_rect.2 > 0.0 && hit_rect.3 > 0.0 { action_button_rects.push(hit_rect); }
+                                                                                            if clicked {
+                                                                                                quote_target = Some(message.clone());
+                                                                                                open_composer = true;
+                                                                                                focus_composer = true;
+                                                                                            }
+                                                                                        });
+                                                                                    }
+                                                                                });
+                                                                                if let Some(text) = failed {
+                                                                                    ui.text(text).muted().truncate();
+                                                                                }
+                                                                            });
+                                                                        if action_enabled && !busy && !action_button_rects.is_empty() {
+                                                                            action_overlay_rects.insert((card.id, index), action_button_rects);
                                                                         }
+                                                                    }
+
+                                                                    let picker_open = row_open && picker_target.as_ref() == Some(message);
+                                                                    let picker_alpha = ui.animate_with(
+                                                                        ("reaction-picker-overlay", card.id, index),
+                                                                        if picker_open { 1.0 } else { 0.0 },
+                                                                        cpui::Motion::new(0.18).ease_out(),
+                                                                    );
+                                                                    if picker_alpha > 0.0 && message.can_reply() {
+                                                                        const PICKER_WIDTH: f32 = 200.0;
+                                                                        const PICKER_HEIGHT: f32 = 30.0;
+                                                                        let picker_width = bounds.2.min(PICKER_WIDTH);
+                                                                        let picker_button_width = (picker_width - 20.0) / 6.0;
+                                                                        let desired_x = rect.x + rect.w - actions_w;
+                                                                        let desired_y = picker_overlay_y(
+                                                                            rect.y, action_top, CONTROL_HOVER_SIZE,
+                                                                            PICKER_HEIGHT, bounds,
+                                                                        );
+                                                                        let (picker_x, picker_y) = clamp_overlay_position(
+                                                                            desired_x, desired_y, picker_width, PICKER_HEIGHT, bounds,
+                                                                        );
+                                                                        let mut picker_button_rects = Vec::new();
+                                                                        let (_, picker_response) = ui.overlay(Place::At(picker_x, picker_y))
+                                                                            .w(picker_width).h(PICKER_HEIGHT).opacity(picker_alpha)
+                                                                            .disabled(busy || !picker_open)
+                                                                            .children_with_response(|ui| {
+                                                                                let mut picker_theme = ui.theme();
+                                                                                picker_theme.control_height = 30.0;
+                                                                                picker_theme.font_size = 17.0;
+                                                                                ui.with_theme(picker_theme, |ui| {
+                                                                                    ui.row().w(picker_width).h(PICKER_HEIGHT).gap(4.0)
+                                                                                        .children(|ui| {
+                                                                                            for icon in REACTION_PICKER_ICONS {
+                                                                                                let button = ui.button(reaction_glyph(icon)).w(picker_button_width).response();
+                                                                                                let rect = button.rect();
+                                                                                                if rect.w > 0.0 && rect.h > 0.0 {
+                                                                                                    picker_button_rects.push((rect.x, rect.y, rect.w, rect.h));
+                                                                                                }
+                                                                                                if button.clicked() {
+                                                                                                    react_used = true;
+                                                                                                    reaction = Some((message.clone(), icon));
+                                                                                                    react_hover_since.remove(&(card.id, index));
+                                                                                                    react_hover_lost.remove(&(card.id, index));
+                                                                                                }
+                                                                                            }
+                                                                                        });
+                                                                                });
+                                                                            });
+                                                                        let picker_rect = (picker_x, picker_y, picker_width, PICKER_HEIGHT);
+                                                                        if picker_open && !busy && !picker_button_rects.is_empty() {
+                                                                            picker_overlay_rects.insert((card.id, index), picker_button_rects);
+                                                                        }
+                                                                        picker_hover.insert((card.id, index), ui.pointer()
+                                                                            .is_some_and(|p| rect_contains(picker_rect, p)));
+                                                                        let _ = picker_response;
                                                                     }
                                                                 });
                                                             expand |= response.clicked() && !react_used;
@@ -2130,6 +2223,8 @@ impl NotifyApp {
                                             expand |= content.clicked() && !react_used;
                                             content.rect().h
                                         });
+                                    let history_rect = history_scroll.rect();
+                                    next_history_rect = Some((history_rect.x, history_rect.y, history_rect.w, history_rect.h));
                                     // Keep an idle cue: CPUI's native scrollbar appears on
                                     // hover/scroll, while every earlier entry stays reachable.
                                     if !expanded && newest_start > 0 {
@@ -2140,68 +2235,8 @@ impl NotifyApp {
                                     }
                                     });
                                 });
-                                if expanded && can_reply && card.quoted {
-                                    ui.row().gap(6.0).children(|ui| {
-                                        ui.column().w_fill().children(|ui| {
-                                            ui.text(format!(
-                                                "Trích dẫn {}: {}",
-                                                card.quote_message().sender,
-                                                display_text(&card.quote_message().text, 160)
-                                            ))
-                                            .muted();
-                                        });
-                                        if grow_icon_button(
-                                            ui,
-                                            control_hover,
-                                            (card.id, usize::MAX, 4),
-                                            "−",
-                                            false,
-                                            busy,
-                                        ) {
-                                            quote_change = Some(false);
-                                        }
-                                    });
-                                }
-                                // Stable explicit keys keep the composer focused even when
-                                // counts, timestamps or the latest sender change above it.
-                                if expanded {
-                                    ui.key("reply", |ui| {
-                                        if can_reply {
-                                            // The send control is an icon button at the
-                                            // end of the input's own row; collapse
-                                            // lives in the card header ("Thu nhỏ").
-                                            // Fill the card width before sharing the remainder with
-                                            // the input; a fit row reduces its fill child to padding.
-                                            ui.row().w_fill().gap(6.0).children(|ui| {
-                                                ui.column().w_fill().children(|ui| {
-                                                    let resp = ui
-                                                        .text_input(editor)
-                                                        .placeholder("Trả lời…")
-                                                        .max_length(900)
-                                                        .response();
-                                                    if resp.submitted() {
-                                                        send = true;
-                                                    }
-                                                    editor_resp = Some(resp);
-                                                });
-                                                if grow_icon_button(
-                                                    ui,
-                                                    control_hover,
-                                                    (card.id, usize::MAX, 2),
-                                                    ">",
-                                                    true,
-                                                    busy,
-                                                ) {
-                                                    send = true;
-                                                }
-                                            });
-                                        }
-                                        if !card.err.is_empty() {
-                                            ui.text(card.err.clone());
-                                            ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
-                                        }
-                                    });
-                                }
+                                // Reply editing lives in a floating overlay below; it never
+                                // contributes to the card's measured height or text layout.
                                 if card.status == CardStatus::Sending {
                                     ui.row().h(30.0).children(|ui| {
                                         loading_icon(ui, spinner_elapsed, motion);
@@ -2218,10 +2253,138 @@ impl NotifyApp {
                 expand = true;
             }
         });
-        if focus_editor && !exiting {
+        let composer_visible = composer_visible || open_composer;
+        let composer_alpha = ui.animate_with(
+            ("reply-composer-overlay", card.id),
+            if composer_visible { 1.0 } else { 0.0 },
+            cpui::Motion::new(0.18).ease_out(),
+        );
+        if can_reply && (composer_visible || composer_alpha > 0.0) {
+            let (window_w, window_h) = ui.window_size();
+            let bounds = (0.0, 0.0, window_w, window_h);
+            let overlay_w = window_w.min(380.0);
+            let overlay_h = 132.0;
+            let desired_y = history_viewport_rect.map_or(window_h - overlay_h - 8.0, |rect| {
+                rect.1 + rect.3 - overlay_h - 4.0
+            });
+            let (overlay_x, overlay_y) = clamp_overlay_position(
+                (window_w - overlay_w) / 2.0,
+                desired_y,
+                overlay_w,
+                overlay_h,
+                bounds,
+            );
+            let (_, response) = ui
+                .overlay(Place::At(overlay_x, overlay_y))
+                .w(overlay_w)
+                .opacity(composer_alpha)
+                .disabled(busy || !composer_visible)
+                .children_with_response(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .h(overlay_h.min(window_h))
+                        .p(8.0)
+                        .gap(6.0)
+                        .bg(theme.surface)
+                        .border(1, theme.border)
+                        .shadow(12, 2, theme.shadow)
+                        .children(|ui| {
+                            if ui.button("Thu nhỏ").ghost().clicked() {
+                                collapse = true;
+                            }
+                            if card.quoted {
+                                ui.row().w_fill().gap(6.0).children(|ui| {
+                                    ui.column().w_fill().children(|ui| {
+                                        ui.text(format!(
+                                            "Trích dẫn {}: {}",
+                                            card.quote_message().sender,
+                                            display_text(&card.quote_message().text, 160)
+                                        ))
+                                        .muted()
+                                        .truncate();
+                                    });
+                                    if grow_icon_button(
+                                        ui,
+                                        control_hover,
+                                        (card.id, usize::MAX, 4),
+                                        "−",
+                                        false,
+                                        busy,
+                                    )
+                                    .0
+                                    {
+                                        quote_change = Some(false);
+                                    }
+                                });
+                            }
+                            ui.row().w_fill().gap(6.0).children(|ui| {
+                                ui.column().w_fill().children(|ui| {
+                                    let input_state = ui.input();
+                                    let shift_enter = input_state.shift;
+                                    let plain_enter = input_state.keys.contains(&cpui::Key::Enter)
+                                        && !shift_enter;
+                                    let multiline = shift_enter || editor.contains('\n');
+                                    let before_enter = editor.clone();
+                                    let input = ui
+                                        .text_input(editor)
+                                        .placeholder("Trả lời…")
+                                        .max_length(900);
+                                    // CPUI's native editor owns caret, selection and IME.
+                                    // Shift+Enter enables its native multiline path; after
+                                    // that, plain Enter sends instead of appending a line.
+                                    let resp = if multiline {
+                                        input.multiline(2).response()
+                                    } else {
+                                        input.response()
+                                    };
+                                    if multiline && plain_enter {
+                                        *editor = before_enter;
+                                        send = true;
+                                    }
+                                    if resp.submitted() {
+                                        send = true;
+                                    }
+                                    editor_resp = Some(resp);
+                                });
+                                if grow_icon_button(
+                                    ui,
+                                    control_hover,
+                                    (card.id, usize::MAX, 2),
+                                    ">",
+                                    true,
+                                    busy,
+                                )
+                                .0
+                                {
+                                    send = true;
+                                }
+                            });
+                            if !card.err.is_empty() {
+                                ui.text(card.err.clone());
+                                ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
+                            }
+                        });
+                });
+            let rect = response.rect();
+            self.composer_overlay_rects
+                .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
+        }
+        if focus_editor || focus_composer {
             if let Some(resp) = &editor_resp {
                 ui.focus(resp);
             }
+        }
+        if collapse {
+            self.composer_open.remove(&card.id);
+        }
+        if open_composer {
+            self.composer_open.insert(card.id);
+            // Reply owns the release; the retained body-click fallback must
+            // not also expand history and change its text/card geometry.
+            if self.pending_body_expand == Some(card.id) {
+                self.pending_body_expand = None;
+            }
+            expand = false;
         }
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
             if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
@@ -2285,6 +2448,13 @@ impl NotifyApp {
             // Evaluate a completed send only after the editor's buffer above
             // reached the manager; a draft typed in this same frame survives.
             mgr.resolve_completion(card.id);
+            if mgr
+                .snapshot()
+                .iter()
+                .any(|current| current.id == card.id && current.status == CardStatus::Succeeded)
+            {
+                self.composer_open.remove(&card.id);
+            }
         }
         if dismiss && !busy {
             mgr.dismiss(card.id);
@@ -2319,6 +2489,7 @@ impl NotifyApp {
                 }
             }
         }
+        next_history_rect
     }
 
     /// The card stack's width dim for window geometry — except
@@ -2384,6 +2555,41 @@ const HISTORY_ACTION_EDGE: f32 = (CONTROL_HOVER_SIZE - CONTROL_REST_SIZE) / 2.0;
 const COMPACT_HISTORY_HEIGHT: f32 =
     CONTROL_REST_SIZE * 5.0 + HISTORY_ROW_GAP * 4.0 + HISTORY_ACTION_EDGE * 2.0;
 
+fn rect_contains((x, y, w, h): (f32, f32, f32, f32), (px, py): (f32, f32)) -> bool {
+    px >= x && px < x + w && py >= y && py < y + h
+}
+
+fn hit_rects_contains(rects: &[(f32, f32, f32, f32)], pointer: (f32, f32)) -> bool {
+    rects.iter().copied().any(|rect| rect_contains(rect, pointer))
+}
+
+fn picker_overlay_y(
+    row_y: f32,
+    action_top: f32,
+    action_height: f32,
+    picker_height: f32,
+    (_bx, by, _bw, bh): (f32, f32, f32, f32),
+) -> f32 {
+    let below = row_y + action_top + action_height + 4.0;
+    if below + picker_height <= by + bh {
+        below
+    } else {
+        row_y + action_top - picker_height - 4.0
+    }
+}
+
+fn clamp_overlay_position(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    (bx, by, bw, bh): (f32, f32, f32, f32),
+) -> (f32, f32) {
+    let max_x = (bx + bw - w).max(bx);
+    let max_y = (by + bh - h).max(by);
+    (x.clamp(bx, max_x), y.clamp(by, max_y))
+}
+
 fn message_row_hovered(
     (x, y, w, h): (f32, f32, f32, f32),
     pointer: Option<(f32, f32)>,
@@ -2428,7 +2634,7 @@ fn grow_icon_button(
     label: &str,
     primary: bool,
     disabled: bool,
-) -> bool {
+) -> (bool, (f32, f32, f32, f32)) {
     let size = animated_control_size(ui, hover, key, "icon");
     let mut theme = ui.theme();
     theme.control_height_sm = size;
@@ -2460,7 +2666,8 @@ fn grow_icon_button(
             ui.request_repaint();
         }
     }
-    resp.clicked()
+    let hit_rect = (rect.x, rect.y, rect.w, rect.h);
+    (resp.clicked(), hit_rect)
 }
 
 fn grow_text_button(
@@ -2640,7 +2847,12 @@ pub fn run() {
         thread: String::new(),
         trust_http: false,
         reaction_pickers: HashMap::new(),
+        composer_open: HashSet::new(),
+        composer_overlay_rects: HashMap::new(),
         message_rows: HashMap::new(),
+        action_overlay_rects: HashMap::new(),
+        picker_overlay_rects: HashMap::new(),
+        history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
         picker_hover: HashMap::new(),
         picker_left_at: HashMap::new(),
