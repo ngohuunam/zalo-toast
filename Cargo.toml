@@ -1,6 +1,6 @@
 [package]
 name = "zrust-notify-cpui"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 description = "Zrust Notify CPUI — tray chat client with self-drawn popup cards (third variant, Rust + CPUI)"
 license = "Apache-2.0"
