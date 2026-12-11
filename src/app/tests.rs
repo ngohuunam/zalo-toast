@@ -2396,9 +2396,12 @@ fn open_popup_reply(
     context.input.pointer = Some((x + 2.0, (top + bottom) / 2.0));
     for _ in 0..3 { context.frame(target, app); }
     click_label(app, context, target, "↶");
-    for _ in 0..3 { context.frame(target, app); }
+    // The normal-flow footer grows the native surface. Apply its size request
+    // before targeting controls below the previously compact card's bottom.
+    *target = settle(app, context);
     assert!(app.0.composer_open.contains(&id));
-    let draft = &app.0.popup_mgr.snapshot()[0].draft;
+    let cards = app.0.popup_mgr.snapshot();
+    let draft = &cards.iter().find(|card| card.id == id).expect("reply card").draft;
     assert!(context.accessibility().nodes.iter().any(|(_, node)| {
         node.role() == cpui::accesskit::Role::MultilineTextInput
             && if draft.is_empty() {
@@ -2955,6 +2958,7 @@ fn loading_send_closes_composer_and_explicit_reply_restores_exact_draft_quote_er
         let mut target = settle(&mut app, &mut context);
         open_popup_reply(&mut app, &mut context, &mut target, id, 0);
         let expanded_height = app.0.popup_size.1;
+        let original_viewport = app.0.history_viewports[&id];
         click_label(&mut app, &mut context, &mut target, ">");
         assert!(
             !app.0.composer_open.contains(&id),
@@ -2962,8 +2966,10 @@ fn loading_send_closes_composer_and_explicit_reply_restores_exact_draft_quote_er
         );
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         target = settle(&mut app, &mut context);
-        assert_eq!(app.0.popup_size.1, expanded_height,
-            "hiding a zero-footprint composer must not resize the history");
+        assert!(app.0.popup_size.1 < expanded_height,
+            "hiding the normal-flow composer must remove its footer height");
+        assert_eq!(app.0.history_viewports[&id], original_viewport,
+            "hiding the composer must not resize or move the history");
         let &(x, y, w, h) = app.0.history_viewports.get(&id).unwrap();
         assert!(w > 0.0 && h > 0.0,
             "send status needs the measured history viewport, not an unregistered scroll response: {:?}",
@@ -3009,7 +3015,8 @@ fn loading_send_closes_composer_and_explicit_reply_restores_exact_draft_quote_er
         assert_eq!(card.err, error);
         let tree = context.accessibility();
         assert_static_text(&tree, error);
-        assert_static_text(&tree, &format!("Trích dẫn Alice: {quote_body}"));
+        assert_static_text(&tree, &format!("Trích dẫn Alice: {}",
+            quote_body.replace(['\r', '\n'], " ")));
         assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(">")));
         assert!(!tree.nodes.iter().any(|(_, n)| n.value() == Some("◴")));
     }

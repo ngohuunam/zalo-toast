@@ -291,8 +291,15 @@ fn rd_b_composer_open_close_and_input_growth_have_intermediate_geometry() {
     let history = app.app.history_viewports.clone();
     app.app.editors.insert(id, "one\ntwo\nthree".into());
     app.app.popup_mgr.set_draft(id, "one\ntwo\nthree");
-    animated_frame(&mut app, &mut context, &mut target, start, 1000);
-    animated_frame(&mut app, &mut context, &mut target, start, 1064);
+    // CPUI responses expose the preceding layout: the native editor first
+    // lays out its new rows, then the card observes that intrinsic height and
+    // starts easing. Render at the same 16ms cadence as the settling frames,
+    // rather than skipping the frames that feed those retained measurements.
+    for ms in (1000..=1064).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+        assert_eq!(app.app.message_rows, rows, "growth frame {ms} moved source");
+        assert_eq!(app.app.history_viewports, history);
+    }
     let growing_card = app.app.picker_card_rects[&id];
     assert_eq!(app.app.message_rows, rows);
     assert_eq!(app.app.history_viewports, history);
@@ -308,8 +315,11 @@ fn rd_b_composer_open_close_and_input_growth_have_intermediate_geometry() {
         "card/footer reveal must ease: {full_card:?} {growing_card:?} {grown_card:?}"
     );
     app.app.composer_open.remove(&id);
-    animated_frame(&mut app, &mut context, &mut target, start, 1500);
-    animated_frame(&mut app, &mut context, &mut target, start, 1564);
+    for ms in (1500..=1564).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+        assert_eq!(app.app.message_rows, rows, "closing frame {ms} moved source");
+        assert_eq!(app.app.history_viewports, history);
+    }
     let closing = app
         .app
         .composer_overlay_rects
@@ -337,8 +347,11 @@ fn rd_b_composer_open_close_and_input_growth_have_intermediate_geometry() {
     }
     assert!(!app.app.composer_overlay_rects.contains_key(&id));
     app.app.composer_open.insert(id);
-    animated_frame(&mut app, &mut context, &mut target, start, 1900);
-    animated_frame(&mut app, &mut context, &mut target, start, 1964);
+    for ms in (1900..=1964).step_by(16) {
+        animated_frame(&mut app, &mut context, &mut target, start, ms);
+        assert_eq!(app.app.message_rows, rows, "opening frame {ms} moved source");
+        assert_eq!(app.app.history_viewports, history);
+    }
     let opening = app.app.composer_overlay_rects[&id];
     let opening_card = app.app.picker_card_rects[&id];
     assert_eq!(app.app.message_rows, rows);
