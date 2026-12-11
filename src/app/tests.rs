@@ -3139,21 +3139,42 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
     let mut msg = Message::display_only("acct", "room", "Nhóm", "Alice", text, "1", true, 0);
     let start = text.find('@').unwrap();
     msg.mentions = vec![start..start + "@Nguyễn Thị An".len()];
-    // A floating composer may legally cover earlier rows. Sample the newest
-    // row in a five-row history, in the visible strip below the actual editor,
-    // rather than assuming the first row is above an out-of-flow overlay.
-    for index in 2..=5 {
+    // The composer is an out-of-flow overlay: the newest row of a short
+    // history need not fit below it. Give history enough scrollable extent
+    // and expose the first sample above the composer in both modes instead.
+    let id = app.0.popup_mgr.add(msg.clone());
+    let mut expected_messages = vec![msg.clone()];
+    for index in 2..=11 {
         let mut following = msg.clone();
         following.text = format!("following {index}");
         following.message_id = index.to_string();
         following.mentions.clear();
-        app.0.popup_mgr.add(following);
+        app.0.popup_mgr.add(following.clone());
+        expected_messages.push(following);
     }
-    let id = app.0.popup_mgr.add(msg.clone());
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     for expanded in [false, true] {
         assert_eq!(app.0.toasts.items[0].expanded, expanded);
+        let &(hx, hy, hw, hh) = app.0.history_viewports.get(&id).unwrap();
+        assert!(hw > 0.0 && hh > 0.0, "history viewport must be measured");
+        // Route a fresh wheel gesture through exposed history, not through
+        // the higher composer layer. Scrolling changes no message geometry.
+        let scroll_pointer = (hx + hw / 2.0, hy + hh - 2.0);
+        if expanded {
+            assert!(!rect_contains(app.0.composer_overlay_rects[&id], scroll_pointer),
+                "typography scroll must start on exposed history");
+        }
+        context.input.pointer = Some(scroll_pointer);
+        context.input.scroll_began = true;
+        context.input.scroll = -100_000.0;
+        for _ in 0..3 {
+            context.frame(&mut target, &mut app);
+        }
+        context.input.pointer = None;
+        for _ in 0..2 {
+            context.frame(&mut target, &mut app);
+        }
         let tree = context.accessibility();
         let node = tree
             .nodes
@@ -3162,6 +3183,10 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             .unwrap();
         let bounds = node.1.bounds().unwrap();
         let image = target.snapshot();
+        let &(hx, hy, hw, hh) = app.0.history_viewports.get(&id).unwrap();
+        assert!(bounds.x0 >= hx as f64 && bounds.y0 >= hy as f64
+            && bounds.x1 <= (hx + hw) as f64 && bounds.y1 <= (hy + hh) as f64,
+            "typography sample must be fully inside visible history: {bounds:?}");
         assert!(bounds.x0 >= 0.0 && bounds.y0 >= 0.0
             && bounds.x1 <= image.width as f64
             && bounds.y1 <= image.height as f64,
@@ -3238,7 +3263,7 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             target = settle(&mut app, &mut context);
         }
     }
-    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.last(), Some(&msg));
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.as_ref(), &expected_messages);
 }
 
 #[test]
