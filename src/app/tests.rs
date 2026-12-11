@@ -3093,6 +3093,31 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
         .nodes
         .iter()
         .any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+    let id = app.0.toasts.items[0].card.id;
+    let compact_rows = app.0.message_rows.clone();
+    let compact_viewports = app.0.history_viewports.clone();
+    let compact_viewport = compact_viewports[&id];
+    let compact_size = app.0.popup_size;
+    // Isolate composer visibility from history expansion. Keep the same surface
+    // and compact scroll state: a floating editor must not move either message,
+    // even while its visibility is changing. No quote duplicates the labels here.
+    app.0.composer_open.insert(id);
+    for frame in 0..12 {
+        context.frame(&mut target, &mut app);
+        assert!(!app.0.toasts.items[0].expanded);
+        let tree = context.accessibility();
+        assert!(tree.nodes.iter().any(|(_, n)| n.placeholder() == Some("Trả lời…")));
+        for (text, expected) in [(first, first_bounds), (second, second_bounds)] {
+            let actual = tree.nodes.iter().find(|(_, n)| n.value() == Some(text))
+                .expect("composer must retain the message").1.bounds().unwrap();
+            assert_eq!(actual, expected, "composer moved {text} at frame {frame}");
+        }
+        assert_eq!(app.0.message_rows, compact_rows);
+        assert_eq!(app.0.history_viewports, compact_viewports);
+        assert_eq!(app.0.popup_size, compact_size);
+    }
+    app.0.composer_open.remove(&id);
+    target = settle(&mut app, &mut context);
     click_label(&mut app, &mut context, &mut target, first);
     target = settle(&mut app, &mut context);
     assert!(app.0.toasts.items[0].expanded);
@@ -3103,12 +3128,28 @@ fn compact_lists_every_message_without_inputs_and_expand_adds_them() {
     assert_eq!(compact_height, 350.0);
     assert_eq!(app.0.popup_size.1, 360.0);
     let expanded_tree = context.accessibility();
+    let expanded_viewport = app.0.history_viewports[&id];
+    // Compare history content coordinates, not two different scroll positions.
+    // Compact's 144px includes a 6px gap + native cue (19px on CI), leaving
+    // viewport119: stick-to-end offset154-119=35. Expanded viewport154 has
+    // offset0. Thus tin1 is y36 -> y71: 35 = (154-144) + 6 + 19, not composer
+    // footprint. Measure viewport heights instead of hardcoding font metrics.
+    let history_extent = 2.0 * 3.0 * MESSAGE_LINE_HEIGHT + HISTORY_ROW_GAP
+        + 2.0 * HISTORY_ACTION_EDGE;
     for (text, expected) in [(first, first_bounds), (second, second_bounds)] {
         let actual = expanded_tree.nodes.iter()
             .find(|(_, node)| node.value() == Some(text))
-            .expect("composer must retain the message")
+            .expect("expanded history must retain the message")
             .1.bounds().unwrap();
-        assert_eq!(actual, expected, "composer moved {text}");
+        assert_eq!(actual.x0, expected.x0);
+        assert_eq!(actual.x1, expected.x1);
+        assert_eq!(actual.y1 - actual.y0, expected.y1 - expected.y0);
+        let content_y = |y: f64, viewport: (f32, f32, f32, f32)| {
+            y - f64::from(viewport.1)
+                + f64::from((history_extent - viewport.3).max(0.0))
+        };
+        assert_eq!(content_y(actual.y0, expanded_viewport), content_y(expected.y0, compact_viewport),
+            "history expansion changed content position of {text}");
     }
     let tree = context.accessibility();
     for text in [first, second] {
