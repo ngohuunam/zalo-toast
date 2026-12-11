@@ -1795,6 +1795,7 @@ impl NotifyApp {
                 }))
         });
         let message_rows = &mut self.message_rows;
+        let composer_overlay_rects = &mut self.composer_overlay_rects;
         let action_overlay_rects = &mut self.action_overlay_rects;
         let picker_overlay_rects = &mut self.picker_overlay_rects;
         let react_hover_since = &mut self.react_hover_since;
@@ -1867,6 +1868,137 @@ impl NotifyApp {
             ui.request_repaint();
         }
         ui.key(card.id, |ui| {
+            // CPUI orders floating layers by declaration: expose the editor
+            // first so row actions and pickers own overlapping pointer hits.
+            // Keep editor accessibility, focus and draft independent of pickers.
+            let composer_alpha = ui.animate_with(
+                ("reply-composer-overlay", card.id),
+                if composer_visible { 1.0 } else { 0.0 },
+                cpui::Motion::new(0.18).ease_out(),
+            );
+            if can_reply && (composer_visible || composer_alpha > 0.0) {
+                let (window_w, window_h) = ui.window_size();
+                // A short history must never clamp the floating composer over
+                // the card's own close/collapse controls.
+                let composer_top = history_viewport_rect
+                    .map_or(4.0, |rect| rect.1 - 2.0).clamp(0.0, window_h);
+                let bounds = (0.0, composer_top, window_w, (window_h - composer_top).max(0.0));
+                let overlay_w = window_w.min(380.0);
+                let overlay_h = 132.0f32.min((window_h - composer_top).max(0.0));
+                let desired_y = history_viewport_rect.map_or(window_h - overlay_h - 8.0, |rect| {
+                    rect.1 + rect.3 - overlay_h - 4.0
+                });
+                let (overlay_x, overlay_y) = clamp_overlay_position(
+                    (window_w - overlay_w) / 2.0,
+                    desired_y,
+                    overlay_w,
+                    overlay_h,
+                    bounds,
+                );
+                let (_, response) = ui.key(("composer-overlay", card.id), |ui| {
+                ui
+                    .overlay(Place::At(overlay_x, overlay_y))
+                    .w(overlay_w)
+                    .opacity(composer_alpha)
+                    .disabled(busy || !composer_visible)
+                    .children_with_response(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .h(overlay_h.min(window_h))
+                            .p(8.0)
+                            .gap(6.0)
+                            .bg(theme.surface)
+                            .border(1, theme.border)
+                            .shadow(12, 2, theme.shadow)
+                            .children(|ui| {
+                                if ui.button("Thu nhỏ").ghost().clicked() {
+                                    collapse = true;
+                                }
+                                if card.quoted {
+                                    ui.row().w_fill().gap(6.0).children(|ui| {
+                                        ui.column().w_fill().children(|ui| {
+                                            ui.text(format!(
+                                                "Trích dẫn {}: {}",
+                                                card.quote_message().sender,
+                                                display_text(&card.quote_message().text, 160)
+                                            ))
+                                            .muted()
+                                            .truncate();
+                                        });
+                                        if grow_icon_button(
+                                            ui,
+                                            control_hover,
+                                            (card.id, usize::MAX, 4),
+                                            "−",
+                                            false,
+                                            busy,
+                                        )
+                                        .0
+                                        {
+                                            quote_change = Some(false);
+                                        }
+                                    });
+                                }
+                                // Quote chips appear on the pass after opening reply.
+                                // Keep the editor's identity independent of that optional row,
+                                // otherwise the focus request targets the old unquoted input.
+                                ui.key("composer-editor", |ui| {
+                                ui.row().w_fill().gap(6.0).children(|ui| {
+                                    ui.column().w_fill().children(|ui| {
+                                        let input_state = ui.input();
+                                        let shift_enter = input_state.shift;
+                                        let plain_enter = input_state.keys.contains(&cpui::Key::Enter)
+                                            && !shift_enter;
+                                        let multiline = shift_enter || editor.contains('\n');
+                                        let before_enter = editor.clone();
+                                        let input = ui
+                                            .text_input(editor)
+                                            .placeholder("Trả lời…")
+                                            .max_length(900);
+                                        // CPUI's native editor owns caret, selection and IME.
+                                        // Shift+Enter enables its native multiline path; after
+                                        // that, plain Enter sends instead of appending a line.
+                                        let resp = if multiline {
+                                            input.multiline(2).response()
+                                        } else {
+                                            input.response()
+                                        };
+                                        if multiline && plain_enter {
+                                            *editor = before_enter;
+                                            send = true;
+                                        }
+                                        if resp.submitted() {
+                                            send = true;
+                                        }
+                                        editor_resp = Some(resp);
+                                    });
+                                    if grow_icon_button(
+                                        ui,
+                                        control_hover,
+                                        (card.id, usize::MAX, 2),
+                                        ">",
+                                        true,
+                                        busy,
+                                    )
+                                    .0
+                                    {
+                                        send = true;
+                                    }
+                                });
+                                });
+                                if !card.err.is_empty() {
+                                    ui.text(card.err.clone());
+                                    ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
+                                }
+                            })
+                    })
+                });
+                let rect = response.rect();
+                composer_overlay_rects
+                    .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
+            } else {
+                composer_overlay_rects.remove(&card.id);
+            }
             let dim = if highlighted { 0.0 } else { dim };
             let text_opacity = 1.0 - 0.5 * dim;
             // Container opacity multiplies its surface as well as its children.
@@ -2325,151 +2457,27 @@ impl NotifyApp {
                 let top = y.max(header_bottom + 4.0).max(0.0);
                 let right = (x + w).min(window_w);
                 let bottom = (y + h).min(window_h);
-                if right - left >= 30.0 && bottom - top >= 30.0 {
+                // A status glyph is not a 30px action button. Fit its actual
+                // line box so a short history does not silently lose send status.
+                let font = cpui::Font::ui(theme.font_size * theme.text_scale);
+                let metrics = ui.font_system().metrics(font);
+                let glyph_height = (metrics.ascent + metrics.descent).ceil();
+                if right - left >= 30.0 && bottom - top >= glyph_height {
                     ui.key(("send-spinner", card.id), |ui| {
-                        ui.overlay(Place::At(right - 30.0, bottom - 30.0))
-                            .w(30.0)
+                        ui.overlay(Place::At(right - 30.0, bottom - glyph_height))
+                            .w(30.0).h(glyph_height)
                             .opacity(sending_alpha * progress * (1.0 - 0.5 * dim))
                             .disabled(true)
                             .children(|ui| {
-                                ui.column().w(30.0).h(30.0).overflow_hidden().children(|ui| {
-                                    loading_icon(ui, spinner_elapsed, motion);
-                                });
+                                ui.text(loading_glyph(spinner_elapsed, motion))
+                                    .line_height(glyph_height / theme.text_scale).muted();
                             });
                     });
+                    if motion {
+                        ui.request_repaint_after(Duration::from_millis(100));
+                    }
                 }
             }
-        }
-        // The picker is modal over the floating editor, not over history.
-        // Keep the draft/editor state, but retire the later-painted editor's
-        // hit targets while choosing a reaction so it cannot consume the click.
-        let composer_visible = (composer_visible || open_composer) && picker_target.is_none();
-        let composer_alpha = ui.animate_with(
-            ("reply-composer-overlay", card.id),
-            if composer_visible { 1.0 } else { 0.0 },
-            cpui::Motion::new(0.18).ease_out(),
-        );
-        if can_reply && (composer_visible || composer_alpha > 0.0) {
-            let (window_w, window_h) = ui.window_size();
-            // A short history must never clamp the floating composer over
-            // the card's own close/collapse controls.
-            let composer_top = (header_bottom + 4.0).clamp(0.0, window_h);
-            let bounds = (0.0, composer_top, window_w, (window_h - composer_top).max(0.0));
-            let overlay_w = window_w.min(380.0);
-            let overlay_h = 132.0f32.min((window_h - composer_top).max(0.0));
-            let desired_y = history_viewport_rect.map_or(window_h - overlay_h - 8.0, |rect| {
-                rect.1 + rect.3 - overlay_h - 4.0
-            });
-            let (overlay_x, overlay_y) = clamp_overlay_position(
-                (window_w - overlay_w) / 2.0,
-                desired_y,
-                overlay_w,
-                overlay_h,
-                bounds,
-            );
-            let (_, response) = ui.key(("composer-overlay", card.id), |ui| {
-            ui
-                .overlay(Place::At(overlay_x, overlay_y))
-                .w(overlay_w)
-                .opacity(composer_alpha)
-                .disabled(busy || !composer_visible)
-                .children_with_response(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .h(overlay_h.min(window_h))
-                        .p(8.0)
-                        .gap(6.0)
-                        .bg(theme.surface)
-                        .border(1, theme.border)
-                        .shadow(12, 2, theme.shadow)
-                        .children(|ui| {
-                            if ui.button("Thu nhỏ").ghost().clicked() {
-                                collapse = true;
-                            }
-                            if card.quoted {
-                                ui.row().w_fill().gap(6.0).children(|ui| {
-                                    ui.column().w_fill().children(|ui| {
-                                        ui.text(format!(
-                                            "Trích dẫn {}: {}",
-                                            card.quote_message().sender,
-                                            display_text(&card.quote_message().text, 160)
-                                        ))
-                                        .muted()
-                                        .truncate();
-                                    });
-                                    if grow_icon_button(
-                                        ui,
-                                        control_hover,
-                                        (card.id, usize::MAX, 4),
-                                        "−",
-                                        false,
-                                        busy,
-                                    )
-                                    .0
-                                    {
-                                        quote_change = Some(false);
-                                    }
-                                });
-                            }
-                            // Quote chips appear on the pass after opening reply.
-                            // Keep the editor's identity independent of that optional row,
-                            // otherwise the focus request targets the old unquoted input.
-                            ui.key("composer-editor", |ui| {
-                            ui.row().w_fill().gap(6.0).children(|ui| {
-                                ui.column().w_fill().children(|ui| {
-                                    let input_state = ui.input();
-                                    let shift_enter = input_state.shift;
-                                    let plain_enter = input_state.keys.contains(&cpui::Key::Enter)
-                                        && !shift_enter;
-                                    let multiline = shift_enter || editor.contains('\n');
-                                    let before_enter = editor.clone();
-                                    let input = ui
-                                        .text_input(editor)
-                                        .placeholder("Trả lời…")
-                                        .max_length(900);
-                                    // CPUI's native editor owns caret, selection and IME.
-                                    // Shift+Enter enables its native multiline path; after
-                                    // that, plain Enter sends instead of appending a line.
-                                    let resp = if multiline {
-                                        input.multiline(2).response()
-                                    } else {
-                                        input.response()
-                                    };
-                                    if multiline && plain_enter {
-                                        *editor = before_enter;
-                                        send = true;
-                                    }
-                                    if resp.submitted() {
-                                        send = true;
-                                    }
-                                    editor_resp = Some(resp);
-                                });
-                                if grow_icon_button(
-                                    ui,
-                                    control_hover,
-                                    (card.id, usize::MAX, 2),
-                                    ">",
-                                    true,
-                                    busy,
-                                )
-                                .0
-                                {
-                                    send = true;
-                                }
-                            });
-                            });
-                            if !card.err.is_empty() {
-                                ui.text(card.err.clone());
-                                ui.text("Bản nháp vẫn giữ; sửa hoặc gửi lại.").muted();
-                            }
-                        })
-                })
-            });
-            let rect = response.rect();
-            self.composer_overlay_rects
-                .insert(card.id, (rect.x, rect.y, rect.w, rect.h));
-        } else {
-            self.composer_overlay_rects.remove(&card.id);
         }
         if focus_editor || focus_composer {
             if let Some(resp) = &editor_resp {
@@ -2505,7 +2513,8 @@ impl NotifyApp {
                 toast.compact_history_height = newest_height;
                 ui.request_repaint();
             }
-            toast.focus_editor = false;
+            // Reply may reveal the editor only on the next settle pass.
+            toast.focus_editor = focus_composer && editor_resp.is_none();
             if !exiting && !dismiss {
                 if collapse {
                     toast.expanded = false;

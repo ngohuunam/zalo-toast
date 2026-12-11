@@ -479,6 +479,10 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
             "row action hit area should be about 30x30 at rest: {bounds:?}"
         );
     }
+    let editor_before_reply = tree.nodes.iter()
+        .find(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
+        .map(|(node_id, _)| *node_id)
+        .expect("expanded composer must remain accessible beneath row actions");
     click_label(&mut app, &mut context, &mut target, "↶");
     target = settle(&mut app, &mut context);
     let cards = app.0.popup_mgr.snapshot();
@@ -495,6 +499,7 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         .find(|(node_id, _)| *node_id == replied_tree.focus)
         .expect("reply action should focus the composer");
     assert_eq!(focused.1.role(), cpui::accesskit::Role::TextInput);
+    assert_eq!(focused.0, editor_before_reply, "quoting must retain the editor identity");
     let composer_bounds = focused.1.bounds().expect("composer bounds");
     let composer_width = composer_bounds.x1 - composer_bounds.x0;
     eprintln!("quoted composer bounds: {composer_bounds:?}, width={composer_width}");
@@ -722,7 +727,11 @@ fn popup_accessibility_omits_reply_controls_only_for_explicit_false() {
             .iter()
             .filter(|(_, n)| n.role() == cpui::accesskit::Role::TextInput)
             .count();
-        assert_eq!(inputs, usize::from(allowed));
+        assert_eq!(
+            app.0.reaction_pickers.contains_key(&id), allowed,
+            "permission checks must retire only an explicitly forbidden picker"
+        );
+        assert_eq!(inputs, usize::from(allowed), "picker must not remove an allowed composer");
         for label in [">", "↶"] {
             assert_eq!(
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
@@ -2658,11 +2667,12 @@ fn assert_loading_icon_without_sending_text(tree: &cpui::accesskit::TreeUpdate) 
 
 #[test]
 fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_error() {
-    for (code, error) in [
-        ("API_ERROR", "API_ERROR: 119 nguyên văn\nDòng hai  "),
+    for (code, error, quote_body) in [
+        ("API_ERROR", "API_ERROR: 119 nguyên văn\nDòng hai  ", "quote body"),
         (
             "NOT_DELIVERED",
             "NOT_DELIVERED: chưa giao tin\nGiữ nguyên  ",
+            "quote body\nsecond quote line",
         ),
     ] {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -2681,10 +2691,8 @@ fn loading_send_collapses_immediately_and_failure_reopens_exact_draft_quote_erro
         let mgr = Arc::new(Manager::with_actions(Some(reply), None));
         let mut app = popup();
         app.0.popup_mgr = mgr.clone();
-        // The send indicator is a 30px paint-only overlay, not an extra row.
-        // Give it a real two-line history viewport: a one-line viewport may
-        // legitimately omit it rather than cover the header or grow the card.
-        let quote_body = "quote body\nsecond quote line";
+        // Exercise both one- and two-line history. Send status must fit the
+        // existing viewport without reserving a 30px action lane or growing it.
         let mut original =
             Message::display_only("acct", "conv", "Chat", "Alice", quote_body, "1", false, 0);
         original.cli_msg_id = "cli-original".into();
@@ -3068,7 +3076,15 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         .iter()
         .any(|(_, n)| n.label() == Some(">")));
     assert!(visible(&context, "tin 39"));
-    context.input.pointer = Some((100.0, 100.0));
+    // The floating composer covers (100, 100) in this window. CPUI correctly
+    // refuses wheel delivery to a history covered by a higher overlay layer.
+    // Start over the exposed bottom strip of the actual history viewport.
+    let id = app.0.toasts.items[0].card.id;
+    let &(hx, hy, hw, hh) = app.0.history_viewports.get(&id).unwrap();
+    let scroll_pointer = (hx + hw / 2.0, hy + hh - 2.0);
+    assert!(!rect_contains(app.0.composer_overlay_rects[&id], scroll_pointer),
+        "expanded scroll gesture must start on exposed history");
+    context.input.pointer = Some(scroll_pointer);
     // Expansion introduces the nested history. Begin a new wheel gesture so
     // CPUI does not retain the compact outer-stack gesture's target.
     context.input.scroll_began = true;
@@ -3082,7 +3098,9 @@ fn long_history_scrolls_in_compact_and_expanded_modes_without_dropping_entries()
         .iter()
         .find(|(_, n)| n.value() == Some(long_first.as_str()))
         .expect("expanded earlier entry must survive the input controls");
-    assert!(first.1.bounds().unwrap().y0 >= 6.0);
+    assert!(first.1.bounds().unwrap().y0 >= 6.0,
+        "expanded earliest history must be reachable: {:?}; viewport {:?}; composer {:?}",
+        first.1.bounds(), app.0.history_viewports.get(&id), app.0.composer_overlay_rects.get(&id));
     context.input.scroll = 100_000.0;
     for _ in 0..3 {
         context.frame(&mut target, &mut app);
@@ -3101,10 +3119,9 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
     let mut msg = Message::display_only("acct", "room", "Nhóm", "Alice", text, "1", true, 0);
     let start = text.find('@').unwrap();
     msg.mentions = vec![start..start + "@Nguyễn Thị An".len()];
-    let id = app.0.popup_mgr.add(msg.clone());
-    // Expansion opens a floating composer. Keep the typography sample on the
-    // first row of a five-row history, above that overlay, instead of counting
-    // pixels covered by the composer on a single-message card.
+    // A floating composer may legally cover earlier rows. Sample the newest
+    // row in a five-row history, in the visible strip below the actual editor,
+    // rather than assuming the first row is above an out-of-flow overlay.
     for index in 2..=5 {
         let mut following = msg.clone();
         following.text = format!("following {index}");
@@ -3112,6 +3129,7 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
         following.mentions.clear();
         app.0.popup_mgr.add(following);
     }
+    let id = app.0.popup_mgr.add(msg.clone());
     let mut context = static_context();
     let mut target = settle(&mut app, &mut context);
     for expanded in [false, true] {
@@ -3200,7 +3218,7 @@ fn sender_and_mentions_have_visible_emphasis_in_compact_and_expanded_history() {
             target = settle(&mut app, &mut context);
         }
     }
-    assert_eq!(app.0.popup_mgr.snapshot()[0].messages[0], msg);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].messages.last(), Some(&msg));
 }
 
 #[test]
