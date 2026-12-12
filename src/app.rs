@@ -2053,10 +2053,10 @@ impl NotifyApp {
                                         scroll_viewport = scroll_viewport.h_fill();
                                     }
                                     let (extent, history_viewport) = scroll_viewport.children_with_response(|ui| {
-                                    // A newly keyed full-text view opens at its first line,
-                                    // not its tail; subsequent wheel offsets remain native.
-                                    let mut scroll = ui.scroll().w_fill();
-                                    if !expanded { scroll = scroll.stick_to_end(); }
+                                    // Both modes open at the newest messages (law 20).
+                                    // Native sticky scrolling detaches on wheel-up and
+                                    // resumes following only after returning to the tail.
+                                    let mut scroll = ui.scroll().w_fill().stick_to_end();
                                     scroll = if capped_compact {
                                         scroll.h_fill()
                                     } else {
