@@ -1302,6 +1302,28 @@ fn popup_picker_exposes_only_the_six_basic_reactions() {
 }
 use std::time::Duration;
 
+#[test]
+fn desktop_notification_pause_acknowledges_without_replaying_backlog() {
+    let mut app = popup().0;
+    app.notifications_enabled = false;
+    let (ack, received) = mpsc::channel();
+    app.deliver_message(message("muted"), ack);
+    assert!(received.try_recv().unwrap().is_ok());
+    assert!(app.popup_mgr.snapshot().is_empty());
+    app.notifications_enabled = true;
+    let (ack, received) = mpsc::channel();
+    app.deliver_message(message("visible"), ack);
+    assert!(received.try_recv().unwrap().is_ok());
+    assert_eq!(app.popup_mgr.snapshot().len(), 1);
+}
+
+#[test]
+fn desktop_shortcut_combinations_parse_and_are_distinct() {
+    let summon = cpui::Shortcut::parse("ctrl-shift-space").unwrap();
+    let toggle = cpui::Shortcut::parse("ctrl-shift-m").unwrap();
+    assert_ne!(summon, toggle);
+}
+
 struct Popup(NotifyApp);
 
 impl App for Popup {
@@ -1316,6 +1338,10 @@ fn popup() -> Popup {
     let popup_mgr = build_manager(&bus, &conn);
     Popup(NotifyApp {
         bus,
+        desktop_tray: None,
+        instance: None,
+        shortcuts: None,
+        notifications_enabled: true,
         popup_mgr,
         conn,
         session: None,

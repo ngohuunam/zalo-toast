@@ -32,6 +32,7 @@ use crate::winutil;
 
 pub enum AppMsg {
     TrayOpen,
+    ShortcutPopup,
     TrayDemo,
     TrayCheckUpdate,
     InstallUpdate,
@@ -508,6 +509,10 @@ fn decode_qr_bitmap(b64: &str) -> Option<Bitmap> {
 
 pub struct NotifyApp {
     bus: Arc<Bus>,
+    desktop_tray: Option<tray::DesktopTray>,
+    instance: Option<cpui_desktop::SingleInstance>,
+    shortcuts: Option<cpui_desktop::GlobalShortcuts>,
+    notifications_enabled: bool,
     popup_mgr: Arc<Manager>,
     conn: ConnSlot,
     session: Option<Arc<Session>>,
@@ -986,9 +991,56 @@ impl NotifyApp {
     }
 }
 
+impl NotifyApp {
+    /// Pausing intentionally consumes incoming messages; never stall the engine
+    /// or replay a muted backlog on resume. Existing cards/health alerts remain.
+    fn deliver_message(&self, message: Message, ack: mpsc::Sender<Result<(), Error>>) {
+        if self.notifications_enabled {
+            self.popup_mgr.add(message);
+        }
+        let _ = ack.send(Ok(()));
+    }
+}
+
 impl App for NotifyApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.bus.set_waker(app.waker());
+        if let Some(tray) = &self.desktop_tray {
+            tray.wake_with(app.waker());
+            tray.poll();
+        }
+        if let Some(instance) = &self.instance {
+            instance.wake_with(app.waker());
+            for activation in instance.activations() {
+                // The replacement must acquire ownership after this process exits.
+                if !activation.args().iter().any(|arg| arg == "--update-restart") {
+                    self.bus.push(AppMsg::TrayOpen);
+                }
+            }
+        }
+        if let Some(shortcuts) = &self.shortcuts {
+            shortcuts.wake_with(app.waker());
+            for event in shortcuts.events() {
+                match event {
+                    cpui_desktop::Event::Pressed(key) if Some(key) == cpui::Shortcut::parse("ctrl-shift-space") => {
+                        self.bus.push(AppMsg::ShortcutPopup);
+                    }
+                    cpui_desktop::Event::Pressed(key) if Some(key) == cpui::Shortcut::parse("ctrl-shift-m") => {
+                        self.notifications_enabled = !self.notifications_enabled;
+                        if let Some(tray) = &self.desktop_tray {
+                            tray.set_notifications_enabled(self.notifications_enabled);
+                        }
+                        self.bus.push(AppMsg::StatusLine(if self.notifications_enabled {
+                            "Thông báo tin nhắn: bật (Ctrl+Shift+M để đổi).".into()
+                        } else {
+                            "Thông báo tin nhắn: tạm tắt (Ctrl+Shift+M để bật).".into()
+                        }));
+                    }
+                    cpui_desktop::Event::Rejected(key) => self.bus.push(AppMsg::StatusLine(format!("Phím tắt bị từ chối: {key:?}"))),
+                    _ => {}
+                }
+            }
+        }
         let first_update = !self.started;
         if !self.started && self.start() {
             app.open_window(Window::MAIN, main_options());
@@ -996,10 +1048,13 @@ impl App for NotifyApp {
         if first_update {
             start_update_check(self.bus.clone());
         }
+        let mut summon_popup = false;
         for msg in self.bus.drain() {
             match msg {
+                AppMsg::ShortcutPopup => summon_popup = true,
                 AppMsg::TrayOpen => {
                     app.open_window(Window::MAIN, main_options());
+                    app.focus_window(Window::MAIN);
                 }
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayCheckUpdate => {
@@ -1014,8 +1069,7 @@ impl App for NotifyApp {
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
                 AppMsg::Arrived(m, ack) => {
-                    self.popup_mgr.add(m);
-                    let _ = ack.send(Ok(()));
+                    self.deliver_message(m, ack);
                 }
                 AppMsg::Status(epoch, s) => {
                     if self.session_status(epoch, s) && !tray::notify_connected() {
@@ -1111,6 +1165,15 @@ impl App for NotifyApp {
             app.close_window(popup_window());
             self.popup_open = false;
             self.popup_ready = false;
+        }
+        if summon_popup {
+            if has_cards {
+                app.focus_window(popup_window());
+            } else {
+                // No fabricated demo cards when the real stack is empty.
+                app.open_window(Window::MAIN, main_options());
+                app.focus_window(Window::MAIN);
+            }
         }
         if self.want_quit {
             app.quit();
@@ -3291,30 +3354,25 @@ pub fn run() {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 
-    // Single instance: a replacement process waits for the old process to
-    // release the mutex. A normal second launch still activates the owner and
-    // exits immediately.
-    let (mut mutex, mut exists) = winutil::create_mutex("Local\\ZrustNotifyCpui.SingleInstance.v1");
-    if exists && args.iter().any(|a| a == "--update-restart") {
-        winutil::close_mutex(mutex);
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let (next_mutex, next_exists) =
-                winutil::create_mutex("Local\\ZrustNotifyCpui.SingleInstance.v1");
-            if next_exists {
-                winutil::close_mutex(next_mutex);
-            } else {
-                mutex = next_mutex;
-                exists = false;
-                break;
+    // Acquire before starting any windows, tray or sessions. Keep retries for
+    // updater replacements, which are launched before the previous owner exits.
+    let restarting = args.iter().any(|a| a == "--update-restart");
+    let mut instance = None;
+    for attempt in 0..=40 {
+        match cpui_desktop::SingleInstance::acquire("com.deeix.zalo-toast") {
+            Ok(cpui_desktop::Acquired::Held(owner)) => { instance = Some(owner); break; }
+            Ok(cpui_desktop::Acquired::Forwarded) if !restarting => return,
+            Ok(cpui_desktop::Acquired::Forwarded) => {}
+            Err(error) => {
+                if !restarting || attempt == 40 {
+                    eprintln!("Single-instance acquisition failed: {error}");
+                    return;
+                }
             }
         }
+        if attempt < 40 { std::thread::sleep(Duration::from_millis(250)); }
     }
-    if exists {
-        winutil::post_to_window(tray::TRAY_CLASS, tray::MSG_OPEN);
-        return;
-    }
-    let _mutex = mutex;
+    if instance.is_none() { return; }
 
     let bus = Arc::new(Bus::new());
     let conn: ConnSlot = Arc::new(Mutex::new(None));
@@ -3351,7 +3409,7 @@ pub fn run() {
 
     let tray_result = tray::start(bus.clone());
     let (tray_ready, tray_error) = match &tray_result {
-        Ok(()) => (true, None),
+        Ok(_) => (true, None),
         Err(e) => (false, Some(e.clone())),
     };
 
@@ -3363,6 +3421,10 @@ pub fn run() {
         .and_then(|exe| settings::path_for_executable(&exe));
     let mut app = NotifyApp {
         bus,
+        desktop_tray: tray_result.ok(),
+        instance,
+        shortcuts: None,
+        notifications_enabled: true,
         popup_mgr,
         conn,
         session: None,
@@ -3418,10 +3480,21 @@ pub fn run() {
         tray_mode,
     };
     app.load_startup_settings();
+    match cpui_desktop::GlobalShortcuts::new("com.deeix.zalo-toast") {
+        Ok(shortcuts) => {
+            for (keys, description) in [("ctrl-shift-space", "Mở Zalo Toast"), ("ctrl-shift-m", "Bật/tắt thông báo tin nhắn")] {
+                if let Some(shortcut) = cpui::Shortcut::parse(keys) {
+                    if let Err(error) = shortcuts.register(shortcut, description) {
+                        app.bus.push(AppMsg::StatusLine(format!("Không đăng ký được {keys}: {error}")));
+                    }
+                }
+            }
+            app.shortcuts = Some(shortcuts);
+        }
+        Err(error) => app.bus.push(AppMsg::StatusLine(format!("Phím tắt không khả dụng: {error}"))),
+    }
     let _ = cpui::run_in_background(main_options(), app);
-    // The tray thread blocks on its own message pump; end the
-    // process outright once the CPUI loop is done.
-    std::process::exit(0);
+    // Normal return lets CPUI drop desktop handles and their native workers.
 }
 
 /// Why the tray may have been denied, mirroring the Go build's hint:

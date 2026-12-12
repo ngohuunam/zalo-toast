@@ -1,253 +1,169 @@
-//! System-tray icon on a hidden message-only window, ported from
-//! the Go build's tray_windows.go. CPUI (winit) owns the main
-//! thread's event loop, so — exactly like the Go build — the tray
-//! lives on its own thread with its own message pump and talks to
-//! the app through the shared [`Bus`]. The `tray-icon` crate was not
-//! used: it expects to own an event loop or a tao/winit pump, which
-//! does not compose with CPUI's runner.
+//! CPUI owns the persistent tray icon, menu and event queue. Keep DesktopTray
+//! on the application thread for the lifetime of the background application.
+//! Only the startup balloon uses a bounded, separate Win32 compatibility path:
+//! the pinned cpui-desktop API does not expose balloons or its native HWND.
 
-use std::ptr::null_mut;
-use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock, Weak};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_RIGHTBUTTON,
-    WM_COMMAND, WM_DESTROY, WNDCLASSEXW, WNDPROC,
-};
+use cpui::Bitmap;
+use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 
 use crate::app::{AppMsg, Bus};
-use crate::winutil::wide;
 
-pub const TRAY_CLASS: &str = "ZrustNotifyCpuiWindow.v1";
+#[path = "tray_balloon.rs"]
+mod balloon;
 
-const WM_APP: u32 = 0x8000;
-/// Tray callback message (Shell_NotifyIcon uCallbackMessage).
-const MSG_TRAY: u32 = WM_APP + 2;
-/// Posted by a second instance to activate the first.
-pub const MSG_OPEN: u32 = WM_APP + 3;
-/// Ask the tray window to remove its icon and stop pumping.
-const MSG_EXIT: u32 = WM_APP + 4;
-/// Ask the tray thread to announce the successful startup connection.
-const MSG_CONNECTED: u32 = WM_APP + 5;
+const APP_ID: &str = "com.deeix.zalo-toast";
+const OPEN: &str = "open";
+const DEMO: &str = "demo";
+const UPDATE: &str = "update";
+const NEXT_MONITOR: &str = "next-monitor";
+const QUIT: &str = "quit";
 
-const ID_DEMO: usize = 102;
-const ID_OPEN: usize = 103;
-const ID_EXIT: usize = 104;
-const ID_UPDATE: usize = 107;
-const ID_VERSION: usize = 105;
-const ID_NEXT_MONITOR: usize = 106;
+// notify_connected is called by existing connection handling, not necessarily
+// while borrowing DesktopTray. A weak reference does not extend app lifetime.
+static BALLOON_BUS: OnceLock<std::sync::Mutex<Weak<Bus>>> = OnceLock::new();
 
-const WM_LBUTTONDBLCLK: usize = 0x203;
-const WM_RBUTTONUP: usize = 0x205;
-
-static BUS: OnceLock<Arc<Bus>> = OnceLock::new();
-
-fn push(msg: AppMsg) {
-    if let Some(bus) = BUS.get() {
-        bus.push(msg);
-    }
+pub struct DesktopTray {
+    tray: Tray,
+    bus: Arc<Bus>,
+    multiple_monitors: Cell<bool>,
 }
 
-/// Start the tray on its own thread. Returns once the window exists
-/// and the icon was accepted, or with the failure reason.
-pub fn start(bus: Arc<Bus>) -> Result<(), String> {
-    let _ = BUS.set(bus);
-    let (tx, rx) = mpsc::channel::<Result<(), String>>();
-    std::thread::spawn(move || run(tx));
-    rx.recv()
-        .unwrap_or_else(|_| Err("thread khay hệ thống đã dừng".to_string()))
+/// Construct on the app thread and retain the result in the application.
+/// On Windows the pinned backend starts its own message pump, so construction
+/// before the CPUI runner is supported. Other platforms may require App::update.
+pub fn start(bus: Arc<Bus>) -> Result<DesktopTray, String> {
+    let icon = tray_bitmap()?;
+    let tray = Tray::new(APP_ID, &icon).map_err(|error| error.to_string())?;
+    tray.set_tooltip(&format!("{} — nhấp để mở", crate::APP_TITLE));
+    let multiple_monitors = crate::winutil::monitors().len() >= 2;
+    tray.set_menu(&menu(multiple_monitors));
+    *BALLOON_BUS
+        .get_or_init(|| std::sync::Mutex::new(Weak::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::downgrade(&bus);
+    Ok(DesktopTray {
+        tray,
+        bus,
+        multiple_monitors: Cell::new(multiple_monitors),
+    })
+}
+
+impl DesktopTray {
+    pub fn set_notifications_enabled(&self, enabled: bool) {
+        self.tray.set_tooltip(&format!("{} — thông báo {} — Ctrl+Shift+M", crate::APP_TITLE, if enabled { "bật" } else { "tạm tắt" }));
+    }
+
+    /// Register the app waker before draining; queued pre-registration events
+    /// remain available. Safe to repeat from every App::update.
+    pub fn wake_with(&self, waker: cpui::Waker) {
+        self.tray.wake_with(waker);
+    }
+
+    /// Call before draining Bus in App::update, including while no window is open.
+    pub fn poll(&self) {
+        let multiple_monitors = crate::winutil::monitors().len() >= 2;
+        if self.multiple_monitors.replace(multiple_monitors) != multiple_monitors {
+            self.tray.set_menu(&menu(multiple_monitors));
+        }
+        for event in self.tray.events() {
+            if let Some(message) = app_message(event) {
+                self.bus.push(message);
+            }
+        }
+    }
 }
 
 pub fn notify_connected() -> bool {
-    crate::winutil::post_to_window(TRAY_CLASS, MSG_CONNECTED)
-}
-
-fn run(ready: mpsc::Sender<Result<(), String>>) {
-    let class = wide(TRAY_CLASS);
-    let title = wide(crate::APP_TITLE);
-    unsafe {
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: GetModuleHandleW(null_mut()),
-            hIcon: null_mut(),
-            hCursor: null_mut(),
-            hbrBackground: null_mut(),
-            lpszMenuName: null_mut(),
-            lpszClassName: class.as_ptr(),
-            hIconSm: null_mut(),
-        };
-        // A zero return also covers "class already registered".
-        RegisterClassExW(&wc);
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            title.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            -3isize as HWND, // HWND_MESSAGE: message-only window
-            null_mut(),
-            GetModuleHandleW(null_mut()),
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            let _ = ready.send(Err(format!(
-                "CreateWindowEx cho cửa sổ khay lỗi {}",
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            )));
-            return;
-        }
-        let mut data = icon_data(hwnd);
-        data.hIcon = crate::app_icon::tray_icon();
-        if !data.hIcon.is_null() {
-            data.uFlags |= NIF_ICON;
-        }
-        if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
-            let _ = ready.send(Err(format!(
-                "Shell_NotifyIcon bị từ chối (lỗi {})",
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            )));
-            return;
-        }
-        let _ = ready.send(Ok(()));
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        Shell_NotifyIconW(NIM_DELETE, &mut data);
-    }
-}
-
-fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = 1;
-    data.uFlags = NIF_MESSAGE | NIF_TIP;
-    data.uCallbackMessage = MSG_TRAY;
-
-    let tip = wide(&format!("{} — nhấp đúp để mở", crate::APP_TITLE));
-    let n = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
-    data.szTip[..n].copy_from_slice(&tip[..n]);
-    data
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        MSG_TRAY => {
-            match lparam as usize {
-                WM_LBUTTONDBLCLK => push(AppMsg::TrayOpen),
-                event if event == NIN_BALLOONUSERCLICK as usize => push(AppMsg::TrayOpen),
-                WM_RBUTTONUP => show_menu(hwnd),
-                _ => {}
-            }
-            0
-        }
-        WM_COMMAND => {
-            match wparam & 0xffff {
-                ID_OPEN => push(AppMsg::TrayOpen),
-                ID_DEMO => push(AppMsg::TrayDemo),
-                ID_UPDATE => push(AppMsg::TrayCheckUpdate),
-                ID_NEXT_MONITOR => push(AppMsg::TrayNextMonitor),
-                ID_EXIT => push(AppMsg::TrayQuit),
-                _ => {}
-            }
-            0
-        }
-        MSG_OPEN => {
-            push(AppMsg::TrayOpen);
-            0
-        }
-        MSG_CONNECTED => {
-            let mut data = icon_data(hwnd);
-            data.uFlags = NIF_INFO;
-            data.dwInfoFlags = NIIF_INFO;
-            let title = wide(crate::APP_TITLE);
-            let n = title
-                .len()
-                .saturating_sub(1)
-                .min(data.szInfoTitle.len() - 1);
-            data.szInfoTitle[..n].copy_from_slice(&title[..n]);
-            let text = wide("Đã tự kết nối thành công từ .env. Ứng dụng đang chạy nền.");
-            let n = text.len().saturating_sub(1).min(data.szInfo.len() - 1);
-            data.szInfo[..n].copy_from_slice(&text[..n]);
-            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
-                push(AppMsg::StatusLine(
-                    "Đã kết nối, nhưng Windows không nhận thông báo khay.".to_string(),
-                ));
-            }
-            0
-        }
-        MSG_EXIT => {
-            let mut data = icon_data(hwnd);
-            Shell_NotifyIconW(NIM_DELETE, &mut data);
-            PostQuitMessage(0);
-            0
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe fn show_menu(hwnd: HWND) {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
-        return;
-    }
-    AppendMenuW(
-        menu,
-        MF_STRING | MF_GRAYED,
-        ID_VERSION,
-        wide(crate::APP_TITLE).as_ptr(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-    AppendMenuW(menu, MF_STRING, ID_DEMO, wide("Thử thông báo").as_ptr());
-    let monitor_flags = if crate::winutil::monitors().len() < 2 {
-        MF_GRAYED
-    } else {
-        0
+    let Some(bus) = BALLOON_BUS.get().and_then(|bus| {
+        bus.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .upgrade()
+    }) else {
+        return false;
     };
-    AppendMenuW(
-        menu,
-        MF_STRING | monitor_flags,
-        ID_NEXT_MONITOR,
-        wide("Chuyển màn hình thông báo").as_ptr(),
-    );
-    AppendMenuW(menu, MF_STRING, ID_OPEN, wide("Mở Zalo Toast").as_ptr());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        ID_UPDATE,
-        wide("Kiểm tra cập nhật").as_ptr(),
-    );
-    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-    AppendMenuW(menu, MF_STRING, ID_EXIT, wide("Thoát").as_ptr());
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null_mut());
-    DestroyMenu(menu);
+    balloon::notify(bus)
 }
 
-// Keep the WNDPROC type referenced so the signature stays checked
-// against the windows-sys definition.
-#[allow(dead_code)]
-const _WNDPROC_CHECK: WNDPROC = Some(wndproc);
+fn tray_bitmap() -> Result<Bitmap, String> {
+    let icon = crate::app_icon::window_icon_rgba(32)
+        .ok_or_else(|| "Không đọc được biểu tượng khay nhúng.".to_string())?;
+    Bitmap::from_rgba(icon.width, icon.height, icon.rgba)
+        .ok_or_else(|| "Biểu tượng khay không hợp lệ.".to_string())
+}
+
+fn menu(multiple_monitors: bool) -> TrayMenu {
+    TrayMenu::new()
+        .item(TrayItem::new("version", crate::APP_TITLE).disabled(true))
+        .separator()
+        .item(TrayItem::new(DEMO, "Thử thông báo"))
+        .item(TrayItem::new(NEXT_MONITOR, "Chuyển màn hình thông báo").disabled(!multiple_monitors))
+        .item(TrayItem::new(OPEN, "Mở Zalo Toast"))
+        .item(TrayItem::new(UPDATE, "Kiểm tra cập nhật"))
+        .separator()
+        .item(TrayItem::new(QUIT, "Thoát"))
+}
+
+fn app_message(event: TrayEvent) -> Option<AppMsg> {
+    match event {
+        TrayEvent::Clicked => Some(AppMsg::TrayOpen),
+        TrayEvent::Menu(id) => match id.as_str() {
+            OPEN => Some(AppMsg::TrayOpen),
+            DEMO => Some(AppMsg::TrayDemo),
+            UPDATE => Some(AppMsg::TrayCheckUpdate),
+            NEXT_MONITOR => Some(AppMsg::TrayNextMonitor),
+            QUIT => Some(AppMsg::TrayQuit),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpui_events_keep_all_existing_app_actions() {
+        assert!(matches!(
+            app_message(TrayEvent::Clicked),
+            Some(AppMsg::TrayOpen)
+        ));
+        for (id, expected) in [
+            (OPEN, 0),
+            (DEMO, 1),
+            (UPDATE, 2),
+            (NEXT_MONITOR, 3),
+            (QUIT, 4),
+        ] {
+            let message = app_message(TrayEvent::Menu(id.into())).unwrap();
+            let actual = match message {
+                AppMsg::TrayOpen => 0,
+                AppMsg::TrayDemo => 1,
+                AppMsg::TrayCheckUpdate => 2,
+                AppMsg::TrayNextMonitor => 3,
+                AppMsg::TrayQuit => 4,
+                _ => panic!("unexpected tray action"),
+            };
+            assert_eq!(actual, expected);
+        }
+        assert!(app_message(TrayEvent::Menu("version".into())).is_none());
+        assert!(app_message(TrayEvent::Menu("unknown".into())).is_none());
+    }
+
+    #[test]
+    fn monitor_availability_changes_only_menu_state() {
+        assert_ne!(menu(false), menu(true));
+        assert_eq!(menu(false), menu(false));
+    }
+
+    #[test]
+    fn bitmap_uses_embedded_rgba_artwork() {
+        let bitmap = tray_bitmap().unwrap();
+        let source = crate::app_icon::window_icon_rgba(32).unwrap();
+        assert_eq!(bitmap.size(), (32, 32));
+        assert_eq!(bitmap.rgba(), source.rgba.as_slice());
+    }
+}

@@ -611,6 +611,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpui-desktop"
+version = "0.2.1"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+dependencies = [
+ "async-channel",
+ "cpui",
+ "futures-lite",
+ "libc",
+ "objc2 0.6.5",
+ "windows",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
 name = "cpui-icons"
 version = "0.2.1"
 source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
@@ -3546,6 +3561,7 @@ version = "0.1.22"
 dependencies = [
  "base64",
  "cpui",
+ "cpui-desktop",
  "image",
  "rustls",
  "serde",

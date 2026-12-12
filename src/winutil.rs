@@ -1,5 +1,5 @@
 //! Small Win32 helpers shared by the app and tray modules:
-//! single-instance mutex, window lookup, monitor bounds/work areas,
+//! window lookup, monitor bounds/work areas,
 //! local-time formatting and the process integrity level (used by
 //! the tray-failure hint).
 
@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, LPARAM, RECT,
+    CloseHandle, BOOL, FILETIME, HANDLE, LPARAM, RECT,
     SYSTEMTIME,
 };
 use windows_sys::Win32::Graphics::Gdi::{
@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TokenIntegrityLevel, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -34,25 +34,6 @@ pub fn wide(s: &str) -> Vec<u16> {
     v
 }
 
-/// Create the named mutex. The returned flag is true when another
-/// instance already owns it.
-pub fn create_mutex(name: &str) -> (HANDLE, bool) {
-    let w = wide(name);
-    unsafe {
-        let h = CreateMutexW(null_mut(), 0, w.as_ptr());
-        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
-        (h, exists)
-    }
-}
-
-/// Release a mutex handle obtained while probing for another instance.
-pub fn close_mutex(handle: HANDLE) {
-    if !handle.is_null() {
-        unsafe {
-            CloseHandle(handle);
-        }
-    }
-}
 
 /// Post a message to the (hidden) window of the given class, if it
 /// exists. Used by a second instance to activate the first.
