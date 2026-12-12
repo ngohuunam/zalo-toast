@@ -1870,6 +1870,28 @@ impl NotifyApp {
         let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
         let row_pointer_owner = picker_pointer_owner.or_else(||
             message_hover_owner(&hover_candidates, ui.pointer(), current_row));
+        // Explicitly entering another row's text supersedes the old picker.
+        // Otherwise its leave grace lets floating cells reclaim ownership when
+        // the pointer moves from that text to the new row's action buttons.
+        // Actual picker hits still win above; gaps/absence keep their grace.
+        if !self.press_active && picker_pointer_owner.is_none() {
+            let entered_other_row = row_pointer_owner.is_some_and(|index| {
+                picker_target.as_ref().is_some_and(|target| card.messages.get(index) != Some(target))
+                    && self.message_rows.get(&(card.id, index))
+                        .is_some_and(|rect| ui.pointer().is_some_and(|p| rect_contains(*rect, p)))
+            });
+            if entered_other_row {
+                if let Some(index) = picker_target.as_ref()
+                    .and_then(|target| card.messages.iter().position(|message| message == target)) {
+                    self.picker_overlay_rects.remove(&(card.id, index));
+                    self.picker_hover.remove(&(card.id, index));
+                    self.picker_left_at.remove(&(card.id, index));
+                    self.react_hover_since.remove(&(card.id, index));
+                    self.react_hover_lost.remove(&(card.id, index));
+                }
+                picker_target = None;
+            }
+        }
         let picker_card_rect = self.picker_card_rects.get(&card.id).copied();
         let mut next_picker_card_rect = None;
         let message_rows = &mut self.message_rows;
