@@ -2,6 +2,53 @@
 // are shared with Windows tests, but all interactions below use cpui-test.
 use cpui_test::{Harness as ToastHarness, Role as ToastRole, Setup as ToastSetup};
 
+#[test]
+fn headless_f_viewer_panel_preserves_bitmap_and_escape_closes() {
+    struct Viewer;
+    impl App for Viewer {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            image_viewer_ui(ui);
+        }
+    }
+    let media = img_c_media();
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        images.viewer = Some(media.clone());
+        images.viewer_at = (12.0, 12.0);
+        images.viewer_size = (500.0, 350.0);
+        images.bitmaps.insert(media.href.clone(), Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap());
+    });
+    let mut h = ToastHarness::with(ToastSetup::new().size(600, 450), Viewer);
+    for _ in 0..4 { h.frame(); }
+    h.get(ToastRole::Button, "Kéo liên kết ảnh ra ngoài");
+    let r = h.get(ToastRole::Image, "Ảnh kích thước lớn").rect();
+    assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0);
+    assert!(r.x + r.w <= 600.0 && r.y + r.h <= 450.0);
+    h.key(cpui::Key::Escape);
+    TOAST_IMAGES.with(|images| {
+        assert!(images.borrow().viewer.is_none());
+        images.borrow_mut().bitmaps.remove(&media.href);
+    });
+}
+
+#[test]
+fn headless_f_composer_drop_inserts_once_at_caret() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.show_demo();
+    app.0.composer_open.insert(id);
+    let mut h = headless_popup(app);
+    let editor = h.only(ToastRole::MultilineTextInput);
+    h.click_at(editor.center());
+    h.type_text("AB");
+    h.key(cpui::Key::Home);
+    // A drop at the left of the real native editor must not append or duplicate.
+    let r = h.only(ToastRole::MultilineTextInput).rect();
+    h.move_to((r.x + 3.0, r.y + r.h / 2.0));
+    h.ctx.input.dropped_text = Some("X".to_owned());
+    h.frame();
+    assert_eq!(h.app.0.popup_mgr.snapshot()[0].draft, "XAB");
+}
+
 fn headless_frames(h: &mut ToastHarness<Popup>) {
     // Advance presentation time as well as rendering; explicit per-control
     // Motion animations do not settle on repeated zero-time frames.

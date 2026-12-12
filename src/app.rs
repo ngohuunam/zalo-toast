@@ -103,6 +103,8 @@ struct ToastImages {
     cache: zrust_notify_cpui::media::MediaCache,
     bitmaps: HashMap<String, Bitmap>,
     viewer: Option<zrust_notify_cpui::engine::Media>,
+    viewer_at: (f32, f32),
+    viewer_size: (f32, f32),
 }
 thread_local! {
     static TOAST_IMAGES: std::cell::RefCell<ToastImages> =
@@ -160,6 +162,7 @@ fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, vis
         } else {
             ui.text(&status).muted().line_clamp(2);
             if visible && status == "Đang tải ảnh…" {
+                ui.progress(None).w_fill();
                 ui.request_repaint_after(Duration::from_millis(100));
             }
         }
@@ -167,7 +170,12 @@ fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, vis
 }
 
 fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
-    TOAST_IMAGES.with(|images| images.borrow_mut().viewer = Some(media));
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        images.viewer = Some(media);
+        images.viewer_at = (12.0, 12.0);
+        images.viewer_size = (876.0, 676.0);
+    });
     ui.open_window(image_window(), Options::new("Xem ảnh — Esc để đóng")
         .size(900.0, 700.0).min_size(320.0, 240.0).appearance(Appearance::Dark));
 }
@@ -180,27 +188,59 @@ fn image_viewer_ui(ui: &mut Ui<'_>) {
     }
     let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
     let Some(media) = media else { ui.close_window(); return; };
-    ui.column().w_fill().h_fill().p(12.0).gap(8.0).children(|ui| {
-        if ui.button("Đóng ảnh (Esc)").clicked() {
-            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
-            ui.close_window();
-        }
+    // Float only in the dedicated viewer window: never change toast/card layout.
+    let (mut at, mut size) = TOAST_IMAGES.with(|images| {
+        let images = images.borrow();
+        (images.viewer_at, images.viewer_size)
+    });
+    let (window_width, window_height) = ui.window_size();
+    size.0 = size.0.min((window_width - 24.0).max(160.0));
+    size.1 = size.1.min((window_height - 24.0).max(96.0));
+    let image_height = (size.1 - 72.0).max(1.0);
+    let (_, panel) = ui.floating_panel(&mut at)
+        .title("Xem ảnh — Esc để đóng").closable()
+        .resizable(&mut size).min_size(160.0, 96.0)
+        .children_with_response(|ui| {
+        // Export is separate from title-bar move and toast react/reply zones.
+        // Publish URL text, not a fabricated local file or decoded image path.
+        let export = ui.button("Kéo liên kết ảnh ra ngoài").ghost().response();
+        ui.drag_out(&export, || cpui::DragOut::text(&media.href));
         let (bitmap, status) = image_bitmap(&media.href, true);
         if let Some(bitmap) = bitmap {
             let (width, height) = bitmap.size();
-            let (_, window_height) = ui.window_size();
             let scale = (ui.available_width() / width as f32)
-                .min((window_height - 80.0).max(1.0) / height as f32);
+                .min(image_height / height as f32);
             ui.image(&bitmap).size(width as f32 * scale, height as f32 * scale).alt("Ảnh kích thước lớn");
         } else {
             ui.text(&status).muted();
-            if status == "Đang tải ảnh…" { ui.request_repaint_after(Duration::from_millis(100)); }
+            if status == "Đang tải ảnh…" {
+                ui.progress(None).w_fill();
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
         }
     });
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        images.viewer_at = at;
+        images.viewer_size = size;
+        if panel.closed() { images.viewer = None; }
+    });
+    if panel.closed() { ui.close_window(); }
 }
 
 fn popup_window() -> Window {
     Window::named("popup")
+}
+
+/// Pinned CPUI caps tooltip layout at 320 logical px (also for children).
+/// Accessibility receives complete detail, not the truncated visible label.
+fn detail_tooltip(ui: &mut Ui<'_>, response: &cpui::Response, title: &str, detail: &str) {
+    ui.tooltip_with(response, format!("{title}: {detail}")).children(|ui| {
+        ui.text(title).font_medium();
+        ui.column().w_fill().muted().children(|ui| {
+            ui.text(detail);
+        });
+    });
 }
 
 fn dark_theme() -> Theme {
@@ -292,6 +332,21 @@ fn login_panel_ui(
     busy: bool,
 ) {
     ui.column().gap(6.0).children(|ui| {
+        // The protocol, not a timer, advances these stages. Expired/error
+        // states retain their explicit detail below, never pretend success.
+        let step = match phase {
+            "qr" | "expired" => 1,
+            "scanned" => 2,
+            "confirmed" => 3,
+            "success" => 4,
+            _ => 0,
+        };
+        ui.steps(step).vertical().children(|steps| {
+            steps.item("Tạo mã QR");
+            steps.item("Quét bằng Zalo");
+            steps.item("Xác nhận trên điện thoại");
+            steps.item("Hoàn tất đăng nhập");
+        });
         match phase {
             "qr" => {
                 if let Some(bmp) = qr_bitmap {
@@ -1343,13 +1398,19 @@ impl NotifyApp {
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
                     ui.heading("Cập nhật");
                     ui.text(update_status);
+                    // Worker ownership is authoritative; no status-string matching.
+                    let updating = update_running().load(std::sync::atomic::Ordering::SeqCst);
+                    if updating {
+                        ui.progress(None).w_fill();
+                        ui.request_repaint_after(Duration::from_millis(100));
+                    }
                     ui.row().gap(8.0).children(|ui| {
-                        if ui.button("Kiểm tra cập nhật").clicked() {
+                        if ui.button("Kiểm tra cập nhật").disabled(updating).clicked() {
                             check_update = true;
                         }
                         if ui
                             .button("Cập nhật")
-                            .disabled(self.pending_update.is_none())
+                            .disabled(updating || self.pending_update.is_none())
                             .clicked()
                         {
                             install_update = true;
@@ -2665,8 +2726,19 @@ impl NotifyApp {
                                                                 ui.text(&card.err).text_color(theme.danger)
                                                                     .line_clamp(1).truncate().w_fill();
                                                             }
-                                                            ui.text(quote.replace(['\r', '\n'], " "))
-                                                                .muted().truncate().w_fill();
+                                                            // Text has no retained hit rect: use a keyed
+                                                            // container as the tooltip's hover anchor.
+                                                            let (_, quote_response) = ui.column().w_fill().muted()
+                                                                .children_with_response(|ui| {
+                                                                    ui.text(quote.replace(['\r', '\n'], " "))
+                                                                        .truncate().w_fill();
+                                                                });
+                                                            let detail = if card.quoted {
+                                                                format!("{}: {}", card.quote_message().sender, card.quote_message().text)
+                                                            } else {
+                                                                "Nhập để trả lời; Enter gửi, Shift+Enter xuống dòng. Thả văn bản vào đúng vị trí muốn chèn.".to_owned()
+                                                            };
+                                                            detail_tooltip(ui, &quote_response, "Trả lời", &detail);
                                                         });
                                                     });
                                                     let mut chip_theme = ui.theme();
@@ -2686,7 +2758,10 @@ impl NotifyApp {
                                                         let plain_enter = ui.input().keys.contains(&cpui::Key::Enter)
                                                             && !ui.input().shift;
                                                         let before_enter = editor.clone();
-                                                        // Verified against pinned CPUI 3ac89d9:
+                                                        // Pinned fb46286 text_input handles dropped_text itself:
+                                                        // hit-tests the drop to a caret and inserts exactly once.
+                                                        // Do NOT append Ui::dropped_text() here: that duplicates
+                                                        // insertion and loses native caret/selection semantics.
                                                         // native wrapping/IME and internal scroll after 3 rows.
                                                         // Explicit .h() would disable native auto-grow.
                                                         let resp = ui.text_input(editor)
