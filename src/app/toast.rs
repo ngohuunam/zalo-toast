@@ -7,6 +7,29 @@ use cpui::{Font, FontSystem, TextDirection, Ui};
 use zrust_notify_cpui::cards::Card;
 use zrust_notify_cpui::engine::Message;
 
+/// Metadata, not decoder/network state, owns the reserved thumbnail geometry.
+/// Fit extreme portraits/landscapes without distorting their aspect ratio.
+pub(super) fn image_slot(width: u32, height: u32, available: f32) -> (f32, f32) {
+    let available = available.max(1.0);
+    let (width, height) = if width == 0 || height == 0 {
+        (4.0, 3.0)
+    } else {
+        (width as f32, height as f32)
+    };
+    let scale = (available / width).min(110.0 / height);
+    ((width * scale).min(available), (height * scale).min(110.0))
+}
+
+pub(super) fn image_visible(
+    row: Option<(f32, f32, f32, f32)>,
+    viewport: Option<(f32, f32, f32, f32)>,
+) -> bool {
+    row.zip(viewport).is_some_and(|((x, y, w, h), (vx, vy, vw, vh))| {
+        w > 0.0 && h > 0.0 && vw > 0.0 && vh > 0.0
+            && x < vx + vw && x + w > vx && y < vy + vh && y + h > vy
+    })
+}
+
 #[derive(Clone, Default)]
 pub(super) struct MessageBody {
     pub text: String,

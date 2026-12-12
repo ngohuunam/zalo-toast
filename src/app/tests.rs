@@ -28,7 +28,12 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
         .nodes
         .iter()
         .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-        .unwrap_or_else(|| panic!("missing {label}"))
+        .unwrap_or_else(|| panic!(
+            "missing {label}; hover={:?}; rows={:?}; history={:?}; actions={:?}; reaction_status={:?}",
+            app.0.hover_row, app.0.message_rows, app.0.history_viewports,
+            app.0.action_overlay_rects, app.0.popup_mgr.snapshot().iter()
+                .map(|c| (c.id, c.react_status)).collect::<Vec<_>>()
+        ))
         .1
         .bounds()
         .unwrap();
@@ -43,6 +48,20 @@ fn hover_label(app: &mut Popup, context: &mut Context, target: &mut Offscreen, l
 
 // Compare the actual retained text bounds and row geometry through all
 // four hover states, at both popup widths and in expanded/compact mode.
+#[test]
+fn hc_d_retained_row_keeps_live_anchor_but_real_scroll_occlusion_wins() {
+    let body = (0.0, 40.0, 320.0, 40.0);
+    let row = (10.0, 49.0, 300.0, 22.0);
+    let retained = retained_row_rect((0.0, 0.0, 0.0, 0.0), Some(row));
+    assert_eq!(retained, row);
+    assert!(first_line_visible(retained, body));
+    assert!(action_overlay_rect(retained, -9.0, 82.0, 40.0, body).is_some());
+    let scrolled = (10.0, 39.0, 300.0, 22.0);
+    assert_eq!(retained_row_rect(scrolled, Some(row)), scrolled);
+    assert!(!first_line_visible(scrolled, body));
+    assert!(picker_overlay_rect(scrolled, -9.0, 82.0, body, (320.0, 200.0)).is_none());
+}
+
 #[test]
 fn compact_layout_budget_includes_action_edges() {
     assert_eq!(CONTROL_REST_SIZE, 30.0);
@@ -189,10 +208,30 @@ fn compact_layout_picker_full_multiline_row_never_overlaps_when_flipped() {
 }
 
 #[test]
-fn compact_layout_picker_impossible_nonoverlap_or_width_hides_explicitly() {
-    assert_eq!(picker_overlay_rect((10.0, 8.0, 360.0, 84.0), -9.0, 82.0, (0.0, 0.0, 380.0, 100.0), (380.0, 100.0)), None);
+fn compact_layout_picker_short_body_overlaps_text_but_invalid_width_hides_explicitly() {
+    // Law 19 replaces the old impossible-nonoverlap => None contract.
+    assert_eq!(picker_overlay_rect((10.0, 8.0, 360.0, 84.0), -9.0, 82.0,
+        (0.0, 0.0, 380.0, 100.0), (380.0, 100.0)), Some((172.0, 62.0, 200.0, 30.0)));
     assert_eq!(picker_overlay_rect((10.0, 60.0, 140.0, 22.0), -9.0, 82.0, (0.0, 0.0, 160.0, 240.0), (380.0, 300.0)), None);
     assert_eq!(picker_overlay_rect((0.0, 0.0, 0.0, 0.0), -9.0, 82.0, (0.0, 0.0, 380.0, 300.0), (380.0, 300.0)), None);
+}
+
+#[test]
+fn hc_c_picker_body40_overlaps_only_visible_body_and_hides_occluded_anchor() {
+    let body = (10.0, 60.0, 360.0, 40.0);
+    let row = (10.0, 69.0, 360.0, 22.0);
+    let (x, y, w, h) = picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0))
+        .expect("law 19: a body40 picker must not be dropped");
+    assert_eq!((y, h), (65.0, 30.0));
+    assert!(x >= body.0 && x + w <= body.0 + body.2);
+    assert!(y >= body.1 && y + h <= body.1 + body.3);
+    assert!(y < row.1 + row.3 && y + h > row.1, "short body deliberately overlaps text");
+    for row_y in [59.0, 50.0, 38.0] {
+        assert_eq!(picker_overlay_rect((row.0, row_y, row.2, row.3), -9.0, 82.0,
+            body, (380.0, 300.0)), None, "header-hidden anchor cannot use overlap fallback");
+    }
+    assert_eq!(picker_overlay_rect((10.0, 60.0, 360.0, 22.0), -9.0, 82.0,
+        (10.0, 60.0, 360.0, 29.0), (380.0, 300.0)), None);
 }
 
 #[test]
@@ -211,6 +250,10 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
     };
     let normal_text = bounds(&context);
     let normal_row = app.0.message_rows[&(id, 0)];
+    let normal_card = app.0.picker_card_rects[&id];
+    let normal_history = app.0.history_viewports[&id];
+    let normal_popup_size = app.0.popup_size;
+    assert!((normal_history.3 - 40.0).abs() < 0.01, "one-line BODY must stay 40px");
     assert!(!normal_text.is_empty());
 
     hover_message_row(&mut app, &mut context, &mut target, id, 0);
@@ -232,6 +275,24 @@ fn compact_layout_overlay_preserves_one_line_geometry_across_hover_and_shrink() 
     assert_eq!(normal_text, picker_text);
     assert_eq!(normal_row, picker_row);
     assert!(app.0.picker_overlay_rects.contains_key(&(id, 0)));
+    assert_eq!(app.0.picker_card_rects[&id], normal_card, "picker cannot grow the card");
+    assert_eq!(app.0.history_viewports[&id], normal_history, "picker cannot grow BODY");
+    assert_eq!(app.0.popup_size, normal_popup_size);
+    let cells = &app.0.picker_overlay_rects[&(id, 0)];
+    assert_eq!(cells.len(), PICKER_CELL_COUNT);
+    let (cx, cy, cw, ch) = normal_card;
+    let (hx, hy, hw, hh) = normal_history;
+    let image = target.snapshot();
+    let left = cx.max(hx).max(0.0);
+    let top = cy.max(hy).max(0.0);
+    let right = (cx + cw).min(hx + hw).min(image.width as f32);
+    let bottom = (cy + ch).min(hy + hh).min(image.height as f32);
+    assert!(top > cy, "header must be above the measured body");
+    for &(x, y, w, h) in cells {
+        assert!(w > 0.0 && h > 0.0);
+        assert!(x >= left && y >= top && x + w <= right && y + h <= bottom,
+            "short-card picker cell crosses body/header/window");
+    }
 
     context.input.pointer = None;
     app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
@@ -275,6 +336,44 @@ fn hc_a_geometry_body_intersection_hides_occluded_anchors_and_contains_overlays(
     let row = (10.0, 69.0, 360.0, 22.0);
     assert_eq!(action_overlay_rect(row, -9.0, 82.0, 40.0, body), Some((288.0, 60.0, 82.0, 40.0)));
     assert!(picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0)).is_some());
+}
+
+#[test]
+fn hc_g_huge_visible_fulltext_clamps_overlays_but_header_hidden_rows_stay_hidden() {
+    // Exact HC-G Windows CI geometry: the first line is far above the header,
+    // but the fulltext tail still occupies almost the entire visible BODY.
+    let body = (16.0, 62.0, 348.0, 216.0);
+    let row = (16.0, -1975.0, 348.0, 2244.0);
+    assert!(!first_line_visible(row, body));
+    let pointer = (body.0 + 2.0, body.1 + body.3 / 2.0);
+    assert!(rect_contains(row, pointer) && rect_contains(body, pointer));
+    let anchor = message_overlay_anchor(row, body)
+        .expect("visible fulltext must provide the same BODY anchor used by production");
+    assert_eq!(anchor, (16.0, 62.0, 348.0, 207.0));
+    assert_eq!(message_hover_owner(&[(0, anchor, true, false)], Some(pointer), None), Some(0));
+    let action = action_overlay_rect(anchor, -9.0, 82.0, 40.0, body)
+        .expect("visible huge fulltext must retain actions despite its hidden first line");
+    assert_eq!(action.1, body.1, "offscreen action anchor must clamp below header");
+    let picker = picker_overlay_rect(anchor, -9.0, 82.0, body, (380.0, 720.0))
+        .expect("visible huge fulltext must retain its BODY-only picker");
+    for (x, y, w, h) in [action, picker] {
+        assert!(w > 0.0 && h > 0.0);
+        assert!(x >= body.0 && x + w <= body.0 + body.2);
+        assert!(y >= body.1 && y + h <= body.1 + body.3,
+            "huge-row overlay must never cross header or BODY bottom");
+    }
+    // Law 18 is not a blanket intersection test: a normal row whose first
+    // line is partially hidden still suppresses both overlays. Even the huge
+    // exception must not resurrect a row ending exactly at the BODY top.
+    for hidden in [
+        (16.0, 61.0, 348.0, 22.0),
+        (16.0, 40.0, 348.0, 22.0),
+        (16.0, body.1 - row.3, row.2, row.3),
+    ] {
+        assert!(message_overlay_anchor(hidden, body).is_none());
+        assert!(action_overlay_rect(hidden, -9.0, 82.0, 40.0, body).is_none());
+        assert!(picker_overlay_rect(hidden, -9.0, 82.0, body, (380.0, 720.0)).is_none());
+    }
 }
 
 // HC-A exercises the actual nested history scroller and retained overlay hit
@@ -392,7 +491,11 @@ fn hc_a_scrolled_first_line_hides_overlays_and_visible_rows_stay_in_body_without
         assert!(row.1 >= body.1 && row.1 + MESSAGE_LINE_HEIGHT <= body.1 + body.3);
         hover_message_row(&mut app, &mut context, &mut target, id, index);
         hover_label(&mut app, &mut context, &mut target, "☺");
-        let actions = app.0.action_overlay_rects.get(&(id, index)).expect("visible row needs actions");
+        let actions = app.0.action_overlay_rects.get(&(id, index)).unwrap_or_else(|| panic!(
+            "visible row needs actions; index={index}; row={row:?}; body={body:?}; pointer={:?}; owner={:?}; all_actions={:?}; labels={:?}",
+            context.input.pointer, app.0.hover_row, app.0.action_overlay_rects,
+            context.accessibility().nodes.iter().filter_map(|(_, n)| n.label().map(str::to_owned)).collect::<Vec<_>>()
+        ));
         assert_eq!(actions.len(), 2);
         for &rect in actions { assert_contained(rect, body); }
         let react = actions[0];
@@ -433,6 +536,22 @@ fn hc_b_clamped_action_hit_keeps_owner_over_underlying_row() {
     assert_eq!(message_hover_owner(&forbidden, Some((330.0, 96.0)), Some(0)), Some(1));
     let no_hit = [(0, rows[0].1, true, false), rows[1]];
     assert_eq!(message_hover_owner(&no_hit, Some((330.0, 96.0)), Some(0)), Some(1));
+}
+
+#[test]
+fn hc_c_retained_action_ownership_respects_locked_text_in_either_order() {
+    let upper = (0, (10.0, 69.0, 360.0, 22.0), true, true);
+    let pointer = Some((330.0, 96.0));
+    for allowed in [false, true] {
+        let lower = (1, (10.0, 95.0, 360.0, 22.0), allowed, false);
+        let expected = Some(if allowed { 0 } else { 1 });
+        for rows in [[upper, lower], [lower, upper]] {
+            for current in [None, Some(0), Some(1)] {
+                assert_eq!(message_hover_owner(&rows, pointer, current), expected,
+                    "locked text beats adjacent controls; allowed text preserves retained hit");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2550,7 +2669,12 @@ fn click_label(
         .nodes
         .iter()
         .find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
-        .unwrap_or_else(|| panic!("missing {label}"))
+        .unwrap_or_else(|| panic!(
+            "missing {label}; hover={:?}; rows={:?}; history={:?}; actions={:?}; reaction_status={:?}",
+            app.0.hover_row, app.0.message_rows, app.0.history_viewports,
+            app.0.action_overlay_rects, app.0.popup_mgr.snapshot().iter()
+                .map(|c| (c.id, c.react_status)).collect::<Vec<_>>()
+        ))
         .1
         .bounds()
         .unwrap();

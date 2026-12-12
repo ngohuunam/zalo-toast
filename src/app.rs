@@ -94,6 +94,109 @@ impl Bus {
 // ---------------------------------------------------------------------------
 // Helpers.
 
+// UI-thread/session ownership avoids coupling CDN loading to the authenticated
+// node session. Decoded bitmaps are constructed once, not on every paint.
+#[derive(Default)]
+struct ToastImages {
+    cache: zrust_notify_cpui::media::MediaCache,
+    bitmaps: HashMap<String, Bitmap>,
+    viewer: Option<zrust_notify_cpui::engine::Media>,
+}
+thread_local! {
+    static TOAST_IMAGES: std::cell::RefCell<ToastImages> =
+        std::cell::RefCell::new(ToastImages::default());
+}
+
+fn image_window() -> Window { Window::named("toast-image") }
+
+fn image_bitmap(url: &str, visible: bool) -> (Option<Bitmap>, String) {
+    use zrust_notify_cpui::media::MediaState;
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        if let Some(bitmap) = images.bitmaps.get(url) {
+            return (Some(bitmap.clone()), String::new());
+        }
+        if !visible { return (None, "Ảnh — chưa tải".into()); }
+        images.cache.request(url);
+        match images.cache.state(url) {
+            MediaState::Ready { width, height, rgba } => {
+                match Bitmap::from_rgba(width, height, rgba.as_ref().clone()) {
+                    Some(bitmap) => {
+                        // Native copies must obey the same session memory budget
+                        // as decoded media; otherwise the UI defeats cache eviction.
+                        let bytes = width as u64 * height as u64 * 4;
+                        while !images.bitmaps.is_empty() && (images.bitmaps.len() >= 64
+                            || images.bitmaps.values().map(|bitmap| {
+                                let (w, h) = bitmap.size(); w as u64 * h as u64 * 4
+                            }).sum::<u64>() + bytes > 64 * 1024 * 1024) {
+                            let key = images.bitmaps.keys().next().cloned().unwrap();
+                            images.bitmaps.remove(&key);
+                        }
+                        images.bitmaps.insert(url.to_owned(), bitmap.clone());
+                        (Some(bitmap), String::new())
+                    }
+                    None => (None, "Không đọc được ảnh".into()),
+                }
+            }
+            MediaState::Error(error) => (None, error),
+            MediaState::Loading => (None, "Đang tải ảnh…".into()),
+        }
+    })
+}
+
+fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool) {
+    let url = if media.thumb.is_empty() { &media.href } else { &media.thumb };
+    let (width, height) = toast::image_slot(media.width, media.height, ui.available_width());
+    let (bitmap, status) = image_bitmap(url, visible);
+    // The exact same slot exists before, during and after a failed request.
+    // No card/bubble surface is attached to the image itself.
+    ui.column().w(width).h(height).overflow_hidden().center().children(|ui| {
+        if let Some(bitmap) = bitmap {
+            let (bw, bh) = bitmap.size();
+            let scale = (width / bw as f32).min(height / bh as f32);
+            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
+        } else {
+            ui.text(&status).muted().line_clamp(2);
+            if visible && status == "Đang tải ảnh…" {
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
+    TOAST_IMAGES.with(|images| images.borrow_mut().viewer = Some(media));
+    ui.open_window(image_window(), Options::new("Xem ảnh — Esc để đóng")
+        .size(900.0, 700.0).min_size(320.0, 240.0).appearance(Appearance::Dark));
+}
+
+fn image_viewer_ui(ui: &mut Ui<'_>) {
+    if ui.input().keys.contains(&cpui::Key::Escape) {
+        TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        ui.close_window();
+        return;
+    }
+    let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
+    let Some(media) = media else { ui.close_window(); return; };
+    ui.column().w_fill().h_fill().p(12.0).gap(8.0).children(|ui| {
+        if ui.button("Đóng ảnh (Esc)").clicked() {
+            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+            ui.close_window();
+        }
+        let (bitmap, status) = image_bitmap(&media.href, true);
+        if let Some(bitmap) = bitmap {
+            let (width, height) = bitmap.size();
+            let (_, window_height) = ui.window_size();
+            let scale = (ui.available_width() / width as f32)
+                .min((window_height - 80.0).max(1.0) / height as f32);
+            ui.image(&bitmap).size(width as f32 * scale, height as f32 * scale).alt("Ảnh kích thước lớn");
+        } else {
+            ui.text(&status).muted();
+            if status == "Đang tải ảnh…" { ui.request_repaint_after(Duration::from_millis(100)); }
+        }
+    });
+}
+
 fn popup_window() -> Window {
     Window::named("popup")
 }
@@ -1015,6 +1118,9 @@ impl App for NotifyApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == image_window() {
+            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        }
         if window == popup_window() {
             self.popup_open = false;
             self.popup_ready = false;
@@ -1033,6 +1139,8 @@ impl App for NotifyApp {
         self.bus.set_waker(ui.waker());
         if ui.window() == popup_window() {
             self.popup_ui(ui);
+        } else if ui.window() == image_window() {
+            image_viewer_ui(ui);
         } else {
             self.main_ui(ui);
         }
@@ -1423,7 +1531,14 @@ impl NotifyApp {
                                     && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
                         if moved <= 6.0 && on_row {
-                            self.pending_body_expand = Some((cid, idx));
+                            let media = cards.iter().find(|card| card.id == cid)
+                                .and_then(|card| card.messages.get(idx))
+                                .and_then(|message| message.media.clone());
+                            if let Some(media) = media {
+                                open_image(ui, media);
+                            } else {
+                                self.pending_body_expand = Some((cid, idx));
+                            }
                         }
                     }
                 }
@@ -1802,6 +1917,11 @@ impl NotifyApp {
         history_viewport_rect: Option<(f32, f32, f32, f32)>,
     ) -> Option<(f32, f32, f32, f32)> {
         let mgr = self.popup_mgr.clone();
+        let images_ready = self.popup_ready;
+        // card_ui owns its measurement contract, including direct renderers
+        // which do not pass the previous frame's returned history viewport.
+        let history_viewport_rect = history_viewport_rect
+            .or_else(|| self.history_viewports.get(&card.id).copied());
         let highlighted = self.toasts.highlighted();
         let presentation_now = self.toasts.time(now);
         let motion = motion && ui.theme().motion > 0.0;
@@ -1848,19 +1968,54 @@ impl NotifyApp {
         // select the last row or let a fading overlay steal its neighbour.
         let hover_candidates = card.messages.iter().enumerate().filter_map(|(index, message)| {
             let rect = self.message_rows.get(&(card.id, index)).copied()?;
-            let anchor_visible = self.picker_card_rects.get(&card.id).copied()
+            let anchor = self.picker_card_rects.get(&card.id).copied()
                 .zip(history_viewport_rect)
                 .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()))
-                .is_some_and(|body| first_line_visible(rect, body));
+                .and_then(|body| message_overlay_anchor(rect, body));
+            let anchor_visible = anchor.is_some();
             let overlay_hit = anchor_visible && ui.pointer().is_some_and(|pointer| {
                 self.action_overlay_rects.get(&(card.id, index))
                     .is_some_and(|rects| hit_rects_contains(rects, pointer))
             });
-            Some((index, rect, message.can_reply(), overlay_hit))
+            // Occluded anchors cannot own a protruding action lane. Their
+            // visible text still accepts the ordinary body/read gesture.
+            if !anchor_visible && !ui.pointer().is_some_and(|p| rect_contains(rect, p)) {
+                return None;
+            }
+            // A re-anchored long row owns only its visible BODY text or its
+            // real overlay hits, never the raw offscreen row/header action lane.
+            if anchor.is_some_and(|visible| visible != rect
+                && !ui.pointer().is_some_and(|p| rect_contains(visible, p))
+                && !overlay_hit) {
+                return None;
+            }
+            Some((index, anchor.unwrap_or(rect), message.can_reply(), overlay_hit))
         }).collect::<Vec<_>>();
         let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
         let row_pointer_owner = picker_pointer_owner.or_else(||
             message_hover_owner(&hover_candidates, ui.pointer(), current_row));
+        // Explicitly entering another row's text supersedes the old picker.
+        // Otherwise its leave grace lets floating cells reclaim ownership when
+        // the pointer moves from that text to the new row's action buttons.
+        // Actual picker hits still win above; gaps/absence keep their grace.
+        if !self.press_active && picker_pointer_owner.is_none() {
+            let entered_other_row = row_pointer_owner.is_some_and(|index| {
+                picker_target.as_ref().is_some_and(|target| card.messages.get(index) != Some(target))
+                    && self.message_rows.get(&(card.id, index))
+                        .is_some_and(|rect| ui.pointer().is_some_and(|p| rect_contains(*rect, p)))
+            });
+            if entered_other_row {
+                if let Some(index) = picker_target.as_ref()
+                    .and_then(|target| card.messages.iter().position(|message| message == target)) {
+                    self.picker_overlay_rects.remove(&(card.id, index));
+                    self.picker_hover.remove(&(card.id, index));
+                    self.picker_left_at.remove(&(card.id, index));
+                    self.react_hover_since.remove(&(card.id, index));
+                    self.react_hover_lost.remove(&(card.id, index));
+                }
+                picker_target = None;
+            }
+        }
         let picker_card_rect = self.picker_card_rects.get(&card.id).copied();
         let mut next_picker_card_rect = None;
         let message_rows = &mut self.message_rows;
@@ -2022,6 +2177,9 @@ impl NotifyApp {
                                         scroll_viewport = scroll_viewport.h_fill();
                                     }
                                     let (extent, history_viewport) = scroll_viewport.children_with_response(|ui| {
+                                    // Both modes open at the newest messages (law 20).
+                                    // Native sticky scrolling detaches on wheel-up and
+                                    // resumes following only after returning to the tail.
                                     let mut scroll = ui.scroll().w_fill().stick_to_end();
                                     scroll = if capped_compact {
                                         scroll.h_fill()
@@ -2183,7 +2341,28 @@ impl NotifyApp {
                                                                                 "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
                                                                                 cpui::Motion::new(0.18).ease_out(),
                                                                             );
-                                                                            if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
+                                                                            if let Some(media) = &message.media {
+                                                                                if preview_lines == 1 && !read_messages.iter().any(|read| toast::same_read_message(read, message)) {
+                                                                                    let description = toast::MessageBody::new(message);
+                                                                                    let mut description = description;
+                                                                                    if message.text.trim().is_empty() {
+                                                                                        description.text.push_str("[Ảnh]");
+                                                                                    }
+                                                                                    let preview = description.compact_lines(ui.available_width(), ui.font_system(),
+                                                                                        cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
+                                                                                    preview.render_lines(ui, Some(1));
+                                                                                } else {
+                                                                                    let visible = images_ready && !exiting && toast::image_visible(
+                                                                                        message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
+                                                                                    toast_image_ui(ui, media, visible);
+                                                                                    if !message.text.trim().is_empty() {
+                                                                                        let preview = body.compact_lines(ui.available_width(), ui.font_system(),
+                                                                                            cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
+                                                                                        preview.render_lines(ui, Some(1));
+                                                                                    }
+                                                                                    if history_viewport_rect.is_none() { ui.request_repaint(); }
+                                                                                }
+                                                                            } else if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
                                                                                 body.render(ui, true);
                                                                             } else {
                                                                                 let preview = body.compact_lines(
@@ -2196,8 +2375,16 @@ impl NotifyApp {
                                                                         });
                                                                     // Retained press/release owns body clicks exactly once.
                                                                     let rect = row.rect();
-                                                                    let row_rect = (rect.x, rect.y, rect.w, rect.h);
-                                                                    let previous_rect = message_rows.insert((card.id, index), row_rect);
+                                                                    let measured_row = (rect.x, rect.y, rect.w, rect.h);
+                                                                    let row_rect = retained_row_rect(measured_row,
+                                                                        message_rows.get(&(card.id, index)).copied());
+                                                                    // Measurement passes can return a zero placeholder.
+                                                                    // Do not destroy the last real hover snapshot with it.
+                                                                    let previous_rect = if row_rect.2 > 0.0 && row_rect.3 > 0.0 {
+                                                                        message_rows.insert((card.id, index), row_rect)
+                                                                    } else {
+                                                                        message_rows.get(&(card.id, index)).copied()
+                                                                    };
                                                                     let hovered_now = message_row_hovered(row_rect, ui.pointer(), message.can_reply());
                                                                     let was_hovered = previous_rect.is_some_and(|old|
                                                                         message_row_hovered(old, ui.pointer(), message.can_reply()));
@@ -2207,7 +2394,8 @@ impl NotifyApp {
                                                                     // substitute the window/card for the body while measuring.
                                                                     let body_bounds = picker_card_rect.zip(history_viewport_rect)
                                                                         .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
-                                                                    let anchor_visible = body_bounds.is_some_and(|body| first_line_visible(row_rect, body));
+                                                                    let overlay_anchor = body_bounds.and_then(|body| message_overlay_anchor(row_rect, body));
+                                                                    let anchor_visible = overlay_anchor.is_some();
                                                                     // Missing retained bounds and zero measurement-pass rows
                                                                     // are not evidence that a real anchor is occluded. Hide
                                                                     // provisional paint/hits, but preserve its live intent.
@@ -2216,7 +2404,6 @@ impl NotifyApp {
                                                                     if !anchor_visible {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                         picker_overlay_rects.remove(&(card.id, index));
-                                                                        if !anchor_measured { ui.request_repaint(); }
                                                                     }
                                                                     if anchor_measured && !anchor_visible {
                                                                         control_hover.insert(react_key, false);
@@ -2232,9 +2419,14 @@ impl NotifyApp {
                                                                             (state.status == CardStatus::Failed)
                                                                                 .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
                                                                         });
-                                                                        let action_h = CONTROL_HOVER_SIZE + if failed.is_some() { 20.0 } else { 0.0 };
+                                                                        // Failure text is optional; it must never remove retry
+                                                                        // controls or enlarge the card's resting geometry.
+                                                                        let action_h = CONTROL_HOVER_SIZE;
+                                                                        let show_failure = failed.is_some()
+                                                                            && body_bounds.unwrap().3 >= action_h + 20.0;
                                                                         if let Some((action_x, action_y, _, _)) = action_overlay_rect(
-                                                                            row_rect, action_top, actions_w, action_h, body_bounds.unwrap(),
+                                                                            overlay_anchor.unwrap(), action_top, actions_w,
+                                                                            action_h + if show_failure { 20.0 } else { 0.0 }, body_bounds.unwrap(),
                                                                         ) {
                                                                         let mut action_button_rects = Vec::new();
                                                                         ui.key("row-action-overlay", |ui| { ui.overlay(Place::At(action_x, action_y))
@@ -2270,8 +2462,10 @@ impl NotifyApp {
                                                                                         });
                                                                                     }
                                                                                 });
-                                                                                if let Some(text) = failed {
-                                                                                    ui.text(text).muted().truncate();
+                                                                                if show_failure {
+                                                                                    if let Some(text) = failed {
+                                                                                        ui.text(text).muted().truncate();
+                                                                                    }
                                                                                 }
                                                                             });
                                                                         });
@@ -2293,7 +2487,7 @@ impl NotifyApp {
                                                                         // Until it exists (or when no non-overlapping slot fits),
                                                                         // explicitly hide and retire stale picker hit targets.
                                                                         let placement = body_bounds.and_then(|body|
-                                                                            picker_overlay_rect(row_rect, action_top, actions_w, body, ui.window_size()));
+                                                                            picker_overlay_rect(overlay_anchor.unwrap(), action_top, actions_w, body, ui.window_size()));
                                                                         if let Some((picker_x, picker_y, picker_width, _)) = placement {
                                                                         let picker_button_width = picker_cell_width(picker_width);
                                                                         let mut picker_button_rects = Vec::new();
@@ -2483,6 +2677,12 @@ impl NotifyApp {
         if let Some(rect) = next_picker_card_rect {
             if picker_card_rect != Some(rect) { ui.request_repaint(); }
             self.picker_card_rects.insert(card.id, rect);
+        }
+        if let Some(rect) = next_history_rect.filter(|rect| rect.2 > 0.0 && rect.3 > 0.0) {
+            // Follow up only when retained geometry advances, not forever
+            // whenever a caller omits its optional measurement argument.
+            if history_viewport_rect != Some(rect) { ui.request_repaint(); }
+            self.history_viewports.insert(card.id, rect);
         }
         // Send status is paint-only: never add a lane or change preview width.
         let sending = card.status == CardStatus::Sending;
@@ -2760,12 +2960,42 @@ fn overlay_body_bounds(
     (right > x && bottom > y).then_some((x, y, right - x, bottom - y))
 }
 
+// Measurement-only passes must use the same valid row snapshot as ownership.
+// A real nonzero measurement always wins, including a newly occluded anchor.
+fn retained_row_rect(
+    measured: (f32, f32, f32, f32),
+    retained: Option<(f32, f32, f32, f32)>,
+) -> (f32, f32, f32, f32) {
+    if measured.2 > 0.0 && measured.3 > 0.0 { measured }
+    else { retained.unwrap_or(measured) }
+}
+
 fn first_line_visible(
     (x, y, w, h): (f32, f32, f32, f32),
     (bx, by, bw, bh): (f32, f32, f32, f32),
 ) -> bool {
     w > 0.0 && h > 0.0 && x < bx + bw && x + w > bx
         && y >= by && y + h.min(MESSAGE_LINE_HEIGHT) <= by + bh
+}
+
+// Keep a partly occluded first line suppressed (law 18). Once it has scrolled
+// away entirely, a long message can anchor to a complete line still in BODY.
+// This is overlay-only geometry: retained rows and native scroll layout stay raw.
+fn message_overlay_anchor(
+    row: (f32, f32, f32, f32),
+    body: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    if first_line_visible(row, body) { return Some(row); }
+    if row.2 <= 0.0 || row.3 <= 0.0
+        || row.1 + row.3.min(MESSAGE_LINE_HEIGHT) > body.1 {
+        return None;
+    }
+    let x = row.0.max(body.0);
+    let y = row.1.max(body.1);
+    let right = (row.0 + row.2).min(body.0 + body.2);
+    let bottom = (row.1 + row.3).min(body.1 + body.3);
+    (right > x && bottom - y >= MESSAGE_LINE_HEIGHT)
+        .then_some((x, y, right - x, bottom - y))
 }
 
 fn action_overlay_rect(
@@ -2782,7 +3012,8 @@ fn action_overlay_rect(
     Some((x, y, width, height))
 }
 
-// None is an explicit hidden-picker case: never clamp back across hovered text.
+// Prefer clear space above/below the anchor. In a short body, law 19 permits
+// temporary text overlap, but never header overlap or growth of the body.
 fn picker_overlay_rect(
     (rx, ry, rw, rh): (f32, f32, f32, f32),
     action_top: f32,
@@ -2790,10 +3021,25 @@ fn picker_overlay_rect(
     (cx, cy, cw, ch): (f32, f32, f32, f32),
     (vw, vh): (f32, f32),
 ) -> Option<(f32, f32, f32, f32)> {
-    let left = cx.max(0.0) + PICKER_SAFE_INSET;
-    let top = cy.max(0.0) + PICKER_SAFE_INSET;
-    let right = (cx + cw).min(vw) - PICKER_SAFE_INSET;
-    let bottom = (cy + ch).min(vh) - PICKER_SAFE_INSET;
+    let body_top = cy.max(0.0);
+    let body_bottom = (cy + ch).min(vh);
+    let body_left = cx.max(0.0);
+    let body_right = (cx + cw).min(vw);
+    // Production also checks horizontal anchor visibility before painting.
+    // Keep off-edge rows horizontally clampable, but never rescue an anchor
+    // whose first line has scrolled above the body/header boundary.
+    if rw <= 0.0 || rh <= 0.0 || ry < body_top
+        || ry + rh.min(MESSAGE_LINE_HEIGHT) > body_bottom {
+        return None;
+    }
+    let left = body_left + PICKER_SAFE_INSET;
+    let right = body_right - PICKER_SAFE_INSET;
+    // Keep the normal inset when possible; body40 needs 5px rather than 8px
+    // on each side of a 30px picker. The body itself never changes size.
+    let vertical_inset = ((body_bottom - body_top - PICKER_HEIGHT) / 2.0)
+        .clamp(0.0, PICKER_SAFE_INSET);
+    let top = body_top + vertical_inset;
+    let bottom = body_bottom - vertical_inset;
     let width = PICKER_WIDTH.min(right - left);
     // Below 24px per icon, hide explicitly rather than clip the six glyphs.
     if picker_cell_width(width) < 24.0 || bottom - top < PICKER_HEIGHT || rw <= 0.0 || rh <= 0.0 {
@@ -2808,7 +3054,9 @@ fn picker_overlay_rect(
     } else if above >= top && above + PICKER_HEIGHT <= bottom {
         above
     } else {
-        return None;
+        // Tooltip-like overlap is preferable to dropping the picker on short
+        // cards. Clamp strictly to BODY; never borrow space from the header.
+        below.clamp(top, bottom - PICKER_HEIGHT)
     };
     Some((x, y, width, PICKER_HEIGHT))
 }
@@ -2844,9 +3092,10 @@ fn message_row_hovered(
     })
 }
 
-/// Prefer the row actually under the pointer, then the nearest first-line
-/// action anchor. Retain the current owner only on an exact distance tie;
-/// stable index order breaks initial ties independently of HashMap order.
+/// Locked text interiors take precedence over neighbouring controls; otherwise
+/// retained action hits precede text, then the nearest first-line action anchor.
+/// Retain the current owner only on an exact distance tie; stable index order
+/// breaks initial ties independently of HashMap order.
 fn message_hover_owner(
     rows: &[(usize, (f32, f32, f32, f32), bool, bool)],
     pointer: Option<(f32, f32)>,
@@ -2860,9 +3109,11 @@ fn message_hover_owner(
         .min_by(|a, b| {
             let in_a = rect_contains(a.1, pointer);
             let in_b = rect_contains(b.1, pointer);
-            // A clamped, already visible action owns its pixels before
-            // the neighbouring text beneath it, just like the picker does.
-            (b.2 && b.3).cmp(&(a.2 && a.3))
+            // An explicitly locked row owns its text interior: adjacent
+            // controls must not be borrowed into a forbidden message. On an
+            // allowed neighbour, actual retained action pixels keep ownership.
+            (in_b && !b.2).cmp(&(in_a && !a.2))
+                .then_with(|| (b.2 && b.3).cmp(&(a.2 && a.3)))
                 .then_with(|| in_b.cmp(&in_a))
                 .then_with(|| {
                     let da = (pointer.1 - (a.1.1 + MESSAGE_LINE_HEIGHT / 2.0)).abs();
@@ -3001,6 +3252,7 @@ fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
 
 #[cfg(test)]
 mod tests {
+    include!("app/img_c_tests.rs");
     include!("app/tests.rs");
     include!("app/rd_a_tests.rs");
     include!("app/rd_b_tests.rs");

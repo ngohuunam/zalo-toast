@@ -502,6 +502,7 @@ impl Session {
             message.quote_msg_type = Some(1);
         }
         message.mentions = mentions;
+        message.media = parse_media(&env, &payload, &msg);
         message.advisory_update_only = exists;
         if on_message(message).is_err() {
             return Err(failure(
@@ -510,6 +511,70 @@ impl Session {
             ));
         }
         self.acknowledge(cursor, &key)
+    }
+}
+
+// The normalized record puts media on the envelope/payload; older live frames
+// carry the same href/thumb/params in msg.content. Do not treat file/video URLs
+// as images merely because they have an href.
+fn parse_media(env: &Value, payload: &Value, msg: &Value) -> Option<super::Media> {
+    let media = env.get("media").or_else(|| payload.get("media"))
+        .or_else(|| msg.get("media"));
+    let source = media.or_else(|| msg.get("content"))?;
+    let kind = string_field(source, "kind");
+    let photo = matches!(string_field(msg, "msgType").as_str(), "chat.photo" | "chat.gif")
+        || matches!(kind.as_str(), "image" | "photo" | "gif" | "chat.photo" | "chat.gif");
+    if !source.is_object() || !photo { return None; }
+    let href = string_field(source, "href");
+    let thumb = string_field(source, "thumb");
+    if href.is_empty() && thumb.is_empty() { return None; }
+    let params = match source.get("params") {
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
+    };
+    let dimension = |name: &str| {
+        source.get(name).or_else(|| params.get(name))
+            .and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+    };
+    Some(super::Media { href, thumb, width: dimension("width"), height: dimension("height") })
+}
+
+#[cfg(test)]
+mod media_pipeline_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn envelope_media_preserves_urls_and_parsed_dimensions() {
+        let env = json!({"media":{"kind":"image","href":"https://cdn.test/a?sig=x", "thumb":"https://cdn.test/t", "params":{"width":640,"height":480}}});
+        let result = parse_media(&env, &Value::Null, &json!({})).unwrap();
+        assert_eq!((result.width,result.height), (640,480));
+        assert_eq!(result.href,"https://cdn.test/a?sig=x");
+        assert_eq!(result.thumb,"https://cdn.test/t");
+    }
+
+    #[test]
+    fn legacy_photo_content_supports_string_params() {
+        let msg = json!({"msgType":"chat.photo","content":{"href":"https://cdn.test/a","params":"{\"width\":123,\"height\":456}"}});
+        let media = parse_media(&Value::Null, &Value::Null, &msg).unwrap();
+        assert_eq!((media.width,media.height),(123,456));
+        assert_eq!(media.thumb, "");
+    }
+
+    #[test]
+    fn files_and_text_are_not_decoded_as_images() {
+        for kind in ["share.file", "chat.video", "webchat"] {
+            assert!(parse_media(&Value::Null, &Value::Null, &json!({"msgType":kind,"content":{"href":"https://cdn.test/a"}})).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_dimensions_remain_unknown_without_losing_errorable_url() {
+        let payload = json!({"media":{"kind":"photo","href":"http://bad.test/a", "width":-1,"height":4294967296u64}});
+        let media = parse_media(&Value::Null, &payload, &json!({})).unwrap();
+        assert_eq!((media.width,media.height),(0,0));
+        assert_eq!(media.href,"http://bad.test/a");
     }
 }
 

@@ -5,6 +5,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(windows)]
+pub use zrust_notify_cpui::media;
+
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod app_icon;

@@ -257,6 +257,16 @@ pub struct LoginUpdate {
     pub error: Option<String>,
 }
 
+/// Public CDN image descriptor; URLs are fetched anonymously, never with node credentials.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub href: String,
+    pub thumb: String,
+    /// Zero means wire dimensions are unknown; UI reserves its default aspect slot.
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.
@@ -267,6 +277,7 @@ pub struct Message {
     pub conversation_name: String,
     pub sender: String,
     pub text: String,
+    pub media: Option<Media>,
     /// Validated UTF-8 byte ranges in `text`; wire offsets are UTF-16 units.
     pub mentions: Vec<std::ops::Range<usize>>,
     pub message_id: String,
@@ -365,6 +376,7 @@ impl Message {
             conversation_name,
             sender,
             text,
+            media: None,
             msg_id: message_id.clone(),
             cli_msg_id: String::new(),
             owner_uid: String::new(),
@@ -418,6 +430,7 @@ impl Message {
             conversation_name: conversation_name.to_string(),
             sender: sender.to_string(),
             text: text.to_string(),
+            media: None,
             mentions: Vec::new(),
             message_id: message_id.to_string(),
             msg_id: message_id.to_string(),
