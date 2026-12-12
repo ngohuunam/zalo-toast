@@ -94,6 +94,109 @@ impl Bus {
 // ---------------------------------------------------------------------------
 // Helpers.
 
+// UI-thread/session ownership avoids coupling CDN loading to the authenticated
+// node session. Decoded bitmaps are constructed once, not on every paint.
+#[derive(Default)]
+struct ToastImages {
+    cache: zrust_notify_cpui::media::MediaCache,
+    bitmaps: HashMap<String, Bitmap>,
+    viewer: Option<zrust_notify_cpui::engine::Media>,
+}
+thread_local! {
+    static TOAST_IMAGES: std::cell::RefCell<ToastImages> =
+        std::cell::RefCell::new(ToastImages::default());
+}
+
+fn image_window() -> Window { Window::named("toast-image") }
+
+fn image_bitmap(url: &str, visible: bool) -> (Option<Bitmap>, String) {
+    use zrust_notify_cpui::media::MediaState;
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        if let Some(bitmap) = images.bitmaps.get(url) {
+            return (Some(bitmap.clone()), String::new());
+        }
+        if !visible { return (None, "Ảnh — chưa tải".into()); }
+        images.cache.request(url);
+        match images.cache.state(url) {
+            MediaState::Ready { width, height, rgba } => {
+                match Bitmap::from_rgba(width, height, rgba.as_ref().clone()) {
+                    Some(bitmap) => {
+                        // Native copies must obey the same session memory budget
+                        // as decoded media; otherwise the UI defeats cache eviction.
+                        let bytes = width as u64 * height as u64 * 4;
+                        while !images.bitmaps.is_empty() && (images.bitmaps.len() >= 64
+                            || images.bitmaps.values().map(|bitmap| {
+                                let (w, h) = bitmap.size(); w as u64 * h as u64 * 4
+                            }).sum::<u64>() + bytes > 64 * 1024 * 1024) {
+                            let key = images.bitmaps.keys().next().cloned().unwrap();
+                            images.bitmaps.remove(&key);
+                        }
+                        images.bitmaps.insert(url.to_owned(), bitmap.clone());
+                        (Some(bitmap), String::new())
+                    }
+                    None => (None, "Không đọc được ảnh".into()),
+                }
+            }
+            MediaState::Error(error) => (None, error),
+            MediaState::Loading => (None, "Đang tải ảnh…".into()),
+        }
+    })
+}
+
+fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool) {
+    let url = if media.thumb.is_empty() { &media.href } else { &media.thumb };
+    let (width, height) = toast::image_slot(media.width, media.height, ui.available_width());
+    let (bitmap, status) = image_bitmap(url, visible);
+    // The exact same slot exists before, during and after a failed request.
+    // No card/bubble surface is attached to the image itself.
+    ui.column().w(width).h(height).overflow_hidden().center().children(|ui| {
+        if let Some(bitmap) = bitmap {
+            let (bw, bh) = bitmap.size();
+            let scale = (width / bw as f32).min(height / bh as f32);
+            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
+        } else {
+            ui.text(&status).muted().line_clamp(2);
+            if visible && status == "Đang tải ảnh…" {
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
+    TOAST_IMAGES.with(|images| images.borrow_mut().viewer = Some(media));
+    ui.open_window(image_window(), Options::new("Xem ảnh — Esc để đóng")
+        .size(900.0, 700.0).min_size(320.0, 240.0).appearance(Appearance::Dark));
+}
+
+fn image_viewer_ui(ui: &mut Ui<'_>) {
+    if ui.input().keys.contains(&cpui::Key::Escape) {
+        TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        ui.close_window();
+        return;
+    }
+    let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
+    let Some(media) = media else { ui.close_window(); return; };
+    ui.column().w_fill().h_fill().p(12.0).gap(8.0).children(|ui| {
+        if ui.button("Đóng ảnh (Esc)").clicked() {
+            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+            ui.close_window();
+        }
+        let (bitmap, status) = image_bitmap(&media.href, true);
+        if let Some(bitmap) = bitmap {
+            let (width, height) = bitmap.size();
+            let (_, window_height) = ui.window_size();
+            let scale = (ui.available_width() / width as f32)
+                .min((window_height - 80.0).max(1.0) / height as f32);
+            ui.image(&bitmap).size(width as f32 * scale, height as f32 * scale).alt("Ảnh kích thước lớn");
+        } else {
+            ui.text(&status).muted();
+            if status == "Đang tải ảnh…" { ui.request_repaint_after(Duration::from_millis(100)); }
+        }
+    });
+}
+
 fn popup_window() -> Window {
     Window::named("popup")
 }
@@ -1015,6 +1118,9 @@ impl App for NotifyApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == image_window() {
+            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        }
         if window == popup_window() {
             self.popup_open = false;
             self.popup_ready = false;
@@ -1033,6 +1139,8 @@ impl App for NotifyApp {
         self.bus.set_waker(ui.waker());
         if ui.window() == popup_window() {
             self.popup_ui(ui);
+        } else if ui.window() == image_window() {
+            image_viewer_ui(ui);
         } else {
             self.main_ui(ui);
         }
@@ -1423,7 +1531,14 @@ impl NotifyApp {
                                     && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
                         if moved <= 6.0 && on_row {
-                            self.pending_body_expand = Some((cid, idx));
+                            let media = cards.iter().find(|card| card.id == cid)
+                                .and_then(|card| card.messages.get(idx))
+                                .and_then(|message| message.media.clone());
+                            if let Some(media) = media {
+                                open_image(ui, media);
+                            } else {
+                                self.pending_body_expand = Some((cid, idx));
+                            }
                         }
                     }
                 }
@@ -1802,6 +1917,7 @@ impl NotifyApp {
         history_viewport_rect: Option<(f32, f32, f32, f32)>,
     ) -> Option<(f32, f32, f32, f32)> {
         let mgr = self.popup_mgr.clone();
+        let images_ready = self.popup_ready;
         // card_ui owns its measurement contract, including direct renderers
         // which do not pass the previous frame's returned history viewport.
         let history_viewport_rect = history_viewport_rect
@@ -2225,7 +2341,28 @@ impl NotifyApp {
                                                                                 "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
                                                                                 cpui::Motion::new(0.18).ease_out(),
                                                                             );
-                                                                            if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
+                                                                            if let Some(media) = &message.media {
+                                                                                if preview_lines == 1 && !read_messages.iter().any(|read| toast::same_read_message(read, message)) {
+                                                                                    let description = toast::MessageBody::new(message);
+                                                                                    let mut description = description;
+                                                                                    if message.text.trim().is_empty() {
+                                                                                        description.text.push_str("[Ảnh]");
+                                                                                    }
+                                                                                    let preview = description.compact_lines(ui.available_width(), ui.font_system(),
+                                                                                        cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
+                                                                                    preview.render_lines(ui, Some(1));
+                                                                                } else {
+                                                                                    let visible = images_ready && !exiting && toast::image_visible(
+                                                                                        message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
+                                                                                    toast_image_ui(ui, media, visible);
+                                                                                    if !message.text.trim().is_empty() {
+                                                                                        let preview = body.compact_lines(ui.available_width(), ui.font_system(),
+                                                                                            cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
+                                                                                        preview.render_lines(ui, Some(1));
+                                                                                    }
+                                                                                    if history_viewport_rect.is_none() { ui.request_repaint(); }
+                                                                                }
+                                                                            } else if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
                                                                                 body.render(ui, true);
                                                                             } else {
                                                                                 let preview = body.compact_lines(
@@ -3115,6 +3252,7 @@ fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
 
 #[cfg(test)]
 mod tests {
+    include!("app/img_c_tests.rs");
     include!("app/tests.rs");
     include!("app/rd_a_tests.rs");
     include!("app/rd_b_tests.rs");
