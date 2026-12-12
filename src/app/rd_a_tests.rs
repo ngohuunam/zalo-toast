@@ -167,15 +167,23 @@ fn rd_a_reaction_and_picker_do_not_open_either_layer() {
     // before asserting that retry/dwell controls are available again.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        target = settle(&mut app, &mut context);
+        settle(&mut app, &mut context);
         let card = app.0.popup_mgr.snapshot().into_iter().find(|c| c.id == id).unwrap();
         if card.react_status != CardStatus::Sending { break; }
         assert!(Instant::now() < deadline, "reaction worker did not finish: {:?}", card.react_status);
         std::thread::sleep(Duration::from_millis(1));
     }
+    // The worker can finish after settle's last frame but before snapshot().
+    // A completed Manager status does not mean the accessibility tree has left
+    // its Sending frame. Render after observing completion before finding ☺.
+    target = settle(&mut app, &mut context);
     rd_a_assert_composer(&app, &context, id, false);
     rd_a_assert_reading(&app, id, false);
     assert!(!rd_a_has_value(&context, &full));
+    assert!(
+        app.0.action_overlay_rects.contains_key(&(id, 0)),
+        "completed reaction must restore rendered retry controls"
+    );
     dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
     assert!(app.0.picker_overlay_rects.contains_key(&(id, 0)));
     rd_a_assert_composer(&app, &context, id, false);
