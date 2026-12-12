@@ -51,6 +51,40 @@ fn act_message(session: &Session, event: Value) -> Message {
 }
 
 #[test]
+fn cr3_query_two_cold_messages_locks_first_without_new_arrival() {
+    let server = start_server(Arc::new(|rec, stream| {
+        assert!(rec.path().ends_with("/interaction-state"));
+        let body: Value = serde_json::from_slice(&rec.body).unwrap();
+        assert_eq!(body["group"], "peer-42");
+        respond_json(stream, 200,
+            r#"{"ok":true,"data":{"can_reply":false,"reason":"group_locked","basis":"group_state"}}"#);
+    }));
+    let s = test_session(&server.url, &temp_dir("cr3-two-cold"));
+    let first = act_message(&s, act_event("group"));
+    let mut second = first.clone();
+    second.message_id = "second".into();
+    second.msg_id = "second".into();
+    let manager = crate::cards::Manager::new(None);
+    let id = manager.add(first.clone());
+    manager.add(second);
+    manager.set_quote_message(id, &first);
+    manager.set_draft(id, "retained composer draft");
+    let cursor = s.cursor();
+    let metadata = s.interaction_state(&first).unwrap();
+    assert!(metadata.advisory_update_only);
+    manager.add(metadata);
+    let card = manager.snapshot().remove(0);
+    assert_eq!(card.message_count, 2);
+    assert_eq!(card.messages.len(), 2);
+    assert!(!card.messages[0].can_reply(), "hover first must have no reply action");
+    assert!(!card.message.can_reply());
+    assert!(!card.quote_message().can_reply(), "composer target must close");
+    assert!(manager.begin_send(id).is_none());
+    assert_eq!(card.draft, "retained composer draft");
+    assert_eq!(s.cursor(), cursor);
+}
+
+#[test]
 fn act_sse_preserves_original_metadata_and_precision() {
     let s = test_session("http://127.0.0.1:1", &temp_dir("act-metadata"));
     let mut e = act_event("group");

@@ -58,6 +58,7 @@ pub enum AppMsg {
     RunEnded(u64, Option<Error>),
     /// The popup card set changed.
     PopupChanged,
+    InteractionState(u64, String, Result<Message, Error>),
     Update(UpdateEvent),
     /// Update-only status, including attempts made while an operation is busy.
     UpdateStatus(String),
@@ -573,6 +574,7 @@ pub struct NotifyApp {
     conn: ConnSlot,
     session: Option<Arc<Session>>,
     epoch: u64,
+    interaction_queries: HashMap<String, (Instant, bool)>,
     // Form state (mirrors the Gio build's fields).
     node_url: String,
     token: String,
@@ -660,6 +662,7 @@ impl NotifyApp {
     fn disconnect(&mut self, announce: bool) {
         self.auto_connect_epoch = None;
         self.epoch += 1;
+        self.interaction_queries.clear();
         if let Some(s) = self.session.take() {
             s.cancel_run();
             s.close();
@@ -1159,6 +1162,14 @@ impl App for NotifyApp {
                 AppMsg::RunEnded(epoch, err) => {
                     if self.session_ended(epoch, err) {
                         app.open_window(Window::MAIN, main_options());
+                    }
+                }
+                AppMsg::InteractionState(epoch, key, result) => {
+                    if epoch == self.epoch {
+                        self.interaction_queries.insert(key, (Instant::now(), false));
+                        if let Ok(message) = result {
+                            self.popup_mgr.add(message);
+                        }
                     }
                 }
                 AppMsg::PopupChanged => {}
@@ -2041,6 +2052,28 @@ impl NotifyApp {
         motion: bool,
         history_viewport_rect: Option<(f32, f32, f32, f32)>,
     ) -> Option<(f32, f32, f32, f32)> {
+        // Query on card presentation, not just latest-row hover: an older unknown
+        // message must not remain fail-open when a second arrival replaces it.
+        if !card.demo {
+            if let Some(message) = card.messages.iter().find(|m|
+                m.is_group && m.interaction.as_ref().and_then(|i| i.can_reply).is_none()) {
+                let key = format!("{}:{}:{}", message.account.len(), message.account, message.conversation_id);
+                let due = self.interaction_queries.get(&key)
+                    .map_or(true, |(at, pending)| !pending && now.duration_since(*at) >= Duration::from_secs(5));
+                if due {
+                    if let Some(session) = self.session.clone() {
+                        self.interaction_queries.insert(key.clone(), (now, true));
+                        let bus = self.bus.clone();
+                        let epoch = self.epoch;
+                        let message = message.clone();
+                        std::thread::spawn(move || {
+                            let result = session.interaction_state(&message);
+                            bus.push(AppMsg::InteractionState(epoch, key, result));
+                        });
+                    }
+                }
+            }
+        }
         let mgr = self.popup_mgr.clone();
         let images_ready = self.popup_ready;
         // card_ui owns its measurement contract, including direct renderers
@@ -3507,6 +3540,7 @@ pub fn run() {
         conn,
         session: None,
         epoch: 0,
+        interaction_queries: HashMap::new(),
         node_url: "http://127.0.0.1:8790".to_string(),
         token: String::new(),
         account: String::new(),

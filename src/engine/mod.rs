@@ -1224,6 +1224,29 @@ impl Session {
             .map(|_| ())
     }
 
+    /// Read advisory state without sending a message or changing delivery cursors.
+    /// The returned message is metadata-only; Manager must not count it as arrival.
+    pub fn interaction_state(&self, msg: &Message) -> Result<Message, Error> {
+        self.validate_address(msg)?;
+        if self.is_closed() { return Err(cancelled_error()); }
+        let relative = format!("v1/accounts/{}/interaction-state", path_escape_segment(&msg.account));
+        let body = if msg.is_group {
+            serde_json::json!({"group": msg.conversation_id})
+        } else {
+            serde_json::json!({"to": msg.conversation_id})
+        };
+        let payload = serde_json::to_vec(&body).map_err(|_| failure("INTERACTION", "Invalid query."))?;
+        let data = self.request_json(&self.client, "POST", &relative, None, &payload)?;
+        let mut updated = msg.clone();
+        updated.interaction = Some(Interaction {
+            can_reply: data.get("can_reply").and_then(Value::as_bool),
+            reason: data.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+            basis: data.get("basis").and_then(Value::as_str).unwrap_or("").to_string(),
+        });
+        updated.advisory_update_only = true;
+        Ok(updated)
+    }
+
     /// Read the node's current QR-login state for the
     /// configured account (the same shape the `login_progress`
     /// events carry). 404 when no login session exists yet.

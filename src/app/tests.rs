@@ -1346,6 +1346,7 @@ fn popup() -> Popup {
         conn,
         session: None,
         epoch: 0,
+        interaction_queries: HashMap::new(),
         node_url: String::new(),
         token: String::new(),
         account: String::new(),
