@@ -29,7 +29,7 @@ url = "2"
 # AppControl, which the tray-resident design requires and which the reviewed
 # upstream source (dev branch, post-v0.1.3) provides. Pinned to the dev HEAD
 # whose tree is a superset of the reviewed copy in ~/workspace/cpui-review.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "3ac89d9de3731486b237d6e0e9f94f44f1484bc8" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fb462866f490e5253b2f502cec19ff2bcefcd983" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
