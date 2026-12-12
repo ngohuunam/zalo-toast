@@ -42,5 +42,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Linux-only integration tests reuse the production popup renderer offscreen;
+# this does not enable a supported Linux desktop application.
+[dev-dependencies]
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fb462866f490e5253b2f502cec19ff2bcefcd983" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "fb462866f490e5253b2f502cec19ff2bcefcd983" }
+cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "fb462866f490e5253b2f502cec19ff2bcefcd983" }
+
 [profile.release]
 opt-level = 3

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "app/toast.rs"]
 mod toast;
 use toast::ToastStack;
 
@@ -3319,6 +3320,8 @@ mod tests {
     include!("app/tests.rs");
     include!("app/rd_a_tests.rs");
     include!("app/rd_b_tests.rs");
+    #[cfg(not(windows))]
+    include!("app/headless_tests.rs");
 }
 
 // ---------------------------------------------------------------------------

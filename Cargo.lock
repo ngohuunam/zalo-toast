@@ -665,6 +665,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpui-test"
+version = "0.2.1"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+dependencies = [
+ "cpui",
+ "cpui-render",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3562,6 +3571,7 @@ dependencies = [
  "base64",
  "cpui",
  "cpui-desktop",
+ "cpui-test",
  "image",
  "rustls",
  "serde",
