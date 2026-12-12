@@ -1852,10 +1852,11 @@ impl NotifyApp {
         // select the last row or let a fading overlay steal its neighbour.
         let hover_candidates = card.messages.iter().enumerate().filter_map(|(index, message)| {
             let rect = self.message_rows.get(&(card.id, index)).copied()?;
-            let anchor_visible = self.picker_card_rects.get(&card.id).copied()
+            let anchor = self.picker_card_rects.get(&card.id).copied()
                 .zip(history_viewport_rect)
                 .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()))
-                .is_some_and(|body| first_line_visible(rect, body));
+                .and_then(|body| message_overlay_anchor(rect, body));
+            let anchor_visible = anchor.is_some();
             let overlay_hit = anchor_visible && ui.pointer().is_some_and(|pointer| {
                 self.action_overlay_rects.get(&(card.id, index))
                     .is_some_and(|rects| hit_rects_contains(rects, pointer))
@@ -1865,7 +1866,14 @@ impl NotifyApp {
             if !anchor_visible && !ui.pointer().is_some_and(|p| rect_contains(rect, p)) {
                 return None;
             }
-            Some((index, rect, message.can_reply(), overlay_hit))
+            // A re-anchored long row owns only its visible BODY text or its
+            // real overlay hits, never the raw offscreen row/header action lane.
+            if anchor.is_some_and(|visible| visible != rect
+                && !ui.pointer().is_some_and(|p| rect_contains(visible, p))
+                && !overlay_hit) {
+                return None;
+            }
+            Some((index, anchor.unwrap_or(rect), message.can_reply(), overlay_hit))
         }).collect::<Vec<_>>();
         let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
         let row_pointer_owner = picker_pointer_owner.or_else(||
@@ -2249,7 +2257,8 @@ impl NotifyApp {
                                                                     // substitute the window/card for the body while measuring.
                                                                     let body_bounds = picker_card_rect.zip(history_viewport_rect)
                                                                         .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
-                                                                    let anchor_visible = body_bounds.is_some_and(|body| first_line_visible(row_rect, body));
+                                                                    let overlay_anchor = body_bounds.and_then(|body| message_overlay_anchor(row_rect, body));
+                                                                    let anchor_visible = overlay_anchor.is_some();
                                                                     // Missing retained bounds and zero measurement-pass rows
                                                                     // are not evidence that a real anchor is occluded. Hide
                                                                     // provisional paint/hits, but preserve its live intent.
@@ -2279,7 +2288,7 @@ impl NotifyApp {
                                                                         let show_failure = failed.is_some()
                                                                             && body_bounds.unwrap().3 >= action_h + 20.0;
                                                                         if let Some((action_x, action_y, _, _)) = action_overlay_rect(
-                                                                            row_rect, action_top, actions_w,
+                                                                            overlay_anchor.unwrap(), action_top, actions_w,
                                                                             action_h + if show_failure { 20.0 } else { 0.0 }, body_bounds.unwrap(),
                                                                         ) {
                                                                         let mut action_button_rects = Vec::new();
@@ -2341,7 +2350,7 @@ impl NotifyApp {
                                                                         // Until it exists (or when no non-overlapping slot fits),
                                                                         // explicitly hide and retire stale picker hit targets.
                                                                         let placement = body_bounds.and_then(|body|
-                                                                            picker_overlay_rect(row_rect, action_top, actions_w, body, ui.window_size()));
+                                                                            picker_overlay_rect(overlay_anchor.unwrap(), action_top, actions_w, body, ui.window_size()));
                                                                         if let Some((picker_x, picker_y, picker_width, _)) = placement {
                                                                         let picker_button_width = picker_cell_width(picker_width);
                                                                         let mut picker_button_rects = Vec::new();
@@ -2830,6 +2839,26 @@ fn first_line_visible(
 ) -> bool {
     w > 0.0 && h > 0.0 && x < bx + bw && x + w > bx
         && y >= by && y + h.min(MESSAGE_LINE_HEIGHT) <= by + bh
+}
+
+// Keep a partly occluded first line suppressed (law 18). Once it has scrolled
+// away entirely, a long message can anchor to a complete line still in BODY.
+// This is overlay-only geometry: retained rows and native scroll layout stay raw.
+fn message_overlay_anchor(
+    row: (f32, f32, f32, f32),
+    body: (f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    if first_line_visible(row, body) { return Some(row); }
+    if row.2 <= 0.0 || row.3 <= 0.0
+        || row.1 + row.3.min(MESSAGE_LINE_HEIGHT) > body.1 {
+        return None;
+    }
+    let x = row.0.max(body.0);
+    let y = row.1.max(body.1);
+    let right = (row.0 + row.2).min(body.0 + body.2);
+    let bottom = (row.1 + row.3).min(body.1 + body.3);
+    (right > x && bottom - y >= MESSAGE_LINE_HEIGHT)
+        .then_some((x, y, right - x, bottom - y))
 }
 
 fn action_overlay_rect(

@@ -338,6 +338,44 @@ fn hc_a_geometry_body_intersection_hides_occluded_anchors_and_contains_overlays(
     assert!(picker_overlay_rect(row, -9.0, 82.0, body, (380.0, 300.0)).is_some());
 }
 
+#[test]
+fn hc_g_huge_visible_fulltext_clamps_overlays_but_header_hidden_rows_stay_hidden() {
+    // Exact HC-G Windows CI geometry: the first line is far above the header,
+    // but the fulltext tail still occupies almost the entire visible BODY.
+    let body = (16.0, 62.0, 348.0, 216.0);
+    let row = (16.0, -1975.0, 348.0, 2244.0);
+    assert!(!first_line_visible(row, body));
+    let pointer = (body.0 + 2.0, body.1 + body.3 / 2.0);
+    assert!(rect_contains(row, pointer) && rect_contains(body, pointer));
+    let anchor = message_overlay_anchor(row, body)
+        .expect("visible fulltext must provide the same BODY anchor used by production");
+    assert_eq!(anchor, (16.0, 62.0, 348.0, 207.0));
+    assert_eq!(message_hover_owner(&[(0, anchor, true, false)], Some(pointer), None), Some(0));
+    let action = action_overlay_rect(anchor, -9.0, 82.0, 40.0, body)
+        .expect("visible huge fulltext must retain actions despite its hidden first line");
+    assert_eq!(action.1, body.1, "offscreen action anchor must clamp below header");
+    let picker = picker_overlay_rect(anchor, -9.0, 82.0, body, (380.0, 720.0))
+        .expect("visible huge fulltext must retain its BODY-only picker");
+    for (x, y, w, h) in [action, picker] {
+        assert!(w > 0.0 && h > 0.0);
+        assert!(x >= body.0 && x + w <= body.0 + body.2);
+        assert!(y >= body.1 && y + h <= body.1 + body.3,
+            "huge-row overlay must never cross header or BODY bottom");
+    }
+    // Law 18 is not a blanket intersection test: a normal row whose first
+    // line is partially hidden still suppresses both overlays. Even the huge
+    // exception must not resurrect a row ending exactly at the BODY top.
+    for hidden in [
+        (16.0, 61.0, 348.0, 22.0),
+        (16.0, 40.0, 348.0, 22.0),
+        (16.0, body.1 - row.3, row.2, row.3),
+    ] {
+        assert!(message_overlay_anchor(hidden, body).is_none());
+        assert!(action_overlay_rect(hidden, -9.0, 82.0, 40.0, body).is_none());
+        assert!(picker_overlay_rect(hidden, -9.0, 82.0, body, (380.0, 720.0)).is_none());
+    }
+}
+
 // HC-A exercises the actual nested history scroller and retained overlay hit
 // rectangles, not just the placement helpers. Keep this filter Windows-only
 // with the rest of app::tests; a Linux run cannot validate this regression.
