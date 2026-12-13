@@ -582,8 +582,8 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.2.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+version = "0.3.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -612,8 +612,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-desktop"
-version = "0.2.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+version = "0.3.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
 dependencies = [
  "async-channel",
  "cpui",
@@ -627,13 +627,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.2.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+version = "0.3.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
 
 [[package]]
 name = "cpui-render"
-version = "0.2.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+version = "0.3.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -666,8 +666,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-test"
-version = "0.2.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fb462866f490e5253b2f502cec19ff2bcefcd983#fb462866f490e5253b2f502cec19ff2bcefcd983"
+version = "0.3.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
 dependencies = [
  "cpui",
  "cpui-render",
@@ -3566,7 +3566,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zrust-notify-cpui"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "base64",
  "cpui",
