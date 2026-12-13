@@ -102,7 +102,7 @@ fn cr_b_missing_row_metadata_refreshes_retained_card_without_arrival_or_resurrec
     assert_eq!(card.messages.len(), 1);
     assert_eq!(card.draft, "retained draft");
     assert_eq!(changes.load(Ordering::SeqCst), 1, "metadata must repaint existing toast");
-    m.dismiss_all_except_sending();
+    m.dismiss_all_except_sending(|_| {});
     assert!(m.snapshot().is_empty());
     m.add(row_message("after-bulk-dismiss"));
     assert!(!m.snapshot()[0].message.can_reply());
@@ -1019,6 +1019,44 @@ fn demo_send_never_touches_network() {
 }
 
 #[test]
+fn dismiss_all_except_sending_keeps_shared_and_sending_only_images() {
+    let m = Manager::new(None);
+    let shared = "https://example.org/shared";
+    let private = "https://example.org/sending";
+    let dismissed = "https://example.org/dismissed";
+    let image = |mut msg: Message, href: &str, thumb: &str| {
+        msg.media = Some(crate::engine::Media {
+            href: href.into(),
+            thumb: thumb.into(),
+            width: 0,
+            height: 0,
+        });
+        msg
+    };
+    // The older Sending row owns the shared URL via the href fallback.
+    let id = m.add(image(row_message("older"), shared, ""));
+    assert_eq!(m.add(image(row_message("newer"), private, "")), id);
+    m.set_draft(id, "reply");
+    m.begin_send(id).unwrap();
+    m.add(image(test_message("other"), "https://example.org/full", shared));
+    m.add(image(test_message("gone"), dismissed, ""));
+
+    let mut cancelled = None;
+    m.dismiss_all_except_sending(|urls| {
+        assert!(matches!(m.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        cancelled = Some(urls.clone());
+    });
+    assert_eq!(cancelled, Some(HashSet::from([dismissed.to_owned()])));
+    let cards = m.snapshot();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].status, Status::Sending);
+    let retained: Vec<_> = cards[0].messages.iter()
+        .map(|msg| msg.media.as_ref().unwrap().thumbnail_url())
+        .collect();
+    assert_eq!(retained, [shared, private]);
+}
+
+#[test]
 fn dismiss_all_except_sending_preserves_draft_quote_and_resets_overflow() {
     let m = Manager::new(None);
     for key in ["idle-a", "idle-b", "idle-c", "idle-d"] {
@@ -1040,7 +1078,7 @@ fn dismiss_all_except_sending_preserves_draft_quote_and_resets_overflow() {
     // Overflow is still reset as it was for the old bulk clear.
     m.add(test_message("overflow"));
     assert_eq!(m.overflow(), 1);
-    m.dismiss_all_except_sending();
+    m.dismiss_all_except_sending(|_| {});
 
     let cards = m.snapshot();
     assert_eq!(cards.len(), 1);
@@ -1059,7 +1097,7 @@ fn dismiss_all_except_sending_without_sending_clears_every_card() {
         m.add(test_message(&index.to_string()));
     }
     assert_eq!(m.overflow(), 1);
-    m.dismiss_all_except_sending();
+    m.dismiss_all_except_sending(|_| {});
     assert!(m.snapshot().is_empty());
     assert_eq!(m.overflow(), 0);
 }
@@ -1528,7 +1566,7 @@ fn alert_is_not_a_card_and_never_consumes_card_quota() {
     assert_eq!(a.attempt, 3);
 
     // Bulk dismiss clears cards but never the alert.
-    m.dismiss_all_except_sending();
+    m.dismiss_all_except_sending(|_| {});
     assert!(m.snapshot().is_empty());
     assert!(m.alert(1_000_600).is_some());
 

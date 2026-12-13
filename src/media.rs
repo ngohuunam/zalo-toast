@@ -41,6 +41,9 @@ struct Cache {
     entries: HashMap<CacheKey, MediaState>,
     order: VecDeque<CacheKey>,
     queue: VecDeque<CacheKey>,
+    // A worker holds its own Arc until completion, so a retry of the same
+    // key can never reuse a cancelled request's identity.
+    in_flight: HashMap<CacheKey, Arc<()>>,
     active: usize,
     visible: HashSet<CacheKey>,
     viewer: Option<CacheKey>,
@@ -97,6 +100,27 @@ impl MediaCache {
                     cache.entries.insert(key, MediaState::Error("Không khởi tạo được luồng tải ảnh.".into()));
                 }
             }
+        }
+    }
+
+    /// Cancel only unfinished thumbnails. Full-size viewer requests have
+    /// independent keys even when the card used the same URL as a fallback.
+    pub fn cancel_thumbnails(&self, dismissed: &HashSet<String>) {
+        if dismissed.is_empty() { return; }
+        let mut cache = self.inner.lock().unwrap();
+        let cancelled = |key: &CacheKey| {
+            key.variant == MediaVariant::Thumbnail && dismissed.contains(&key.url)
+        };
+        // Dequeue and cancellation serialize on this lock. A job already
+        // claimed by a worker loses permission to publish its completion.
+        cache.queue.retain(|key| !cancelled(key));
+        let loading: Vec<_> = cache.entries.iter().filter_map(|(key, state)| {
+            (cancelled(key) && matches!(state, MediaState::Loading)).then(|| key.clone())
+        }).collect();
+        for key in loading {
+            cache.in_flight.remove(&key);
+            cache.visible.remove(&key);
+            remove_key(&mut cache, &key);
         }
     }
 
@@ -174,19 +198,33 @@ fn evict_one(cache: &mut Cache, protected: Option<&[(&str, MediaVariant)]>) -> b
 }
 
 fn worker(inner: Arc<Mutex<Cache>>) {
+    worker_with(inner, fetch_variant);
+}
+
+fn worker_with(
+    inner: Arc<Mutex<Cache>>,
+    fetch: impl Fn(&str, MediaVariant) -> Result<MediaState, String> + std::panic::RefUnwindSafe,
+) {
     loop {
-        let key = {
+        let (key, token) = {
             let mut cache = inner.lock().unwrap();
             match cache.queue.pop_front() {
-                Some(key) => key,
+                Some(key) => {
+                    let token = Arc::new(());
+                    cache.in_flight.insert(key.clone(), token.clone());
+                    (key, token)
+                }
                 None => { cache.active -= 1; return; }
             }
         };
-        let result = std::panic::catch_unwind(|| fetch_variant(&key.url, key.variant))
+        let result = std::panic::catch_unwind(|| fetch(&key.url, key.variant))
             .unwrap_or_else(|_| Err("Không giải mã được ảnh.".into()));
         let state = result.unwrap_or_else(MediaState::Error);
         let mut cache = inner.lock().unwrap();
-        complete(&mut cache, key, state);
+        if cache.in_flight.get(&key).is_some_and(|current| Arc::ptr_eq(current, &token)) {
+            cache.in_flight.remove(&key);
+            complete(&mut cache, key, state);
+        }
     }
 }
 
@@ -322,6 +360,88 @@ fn decode_variant(bytes: &[u8], variant: MediaVariant) -> Result<MediaState, Str
 #[cfg(test)]
 mod media_pipeline_tests {
     use super::*;
+
+    #[test]
+    fn dismiss_cancels_pending_thumbnails_and_preserves_viewer_and_new_requests() {
+        use MediaVariant::{Full, Thumbnail};
+        let cache = MediaCache::default();
+        // Reserve all slots so request_variant queues work without spawning network workers.
+        cache.inner.lock().unwrap().active = WORKERS;
+        let ready = "https://example.test/ready";
+        let running = "https://example.test/running";
+        let queued = "https://example.test/queued";
+        let sending = "https://example.test/sending";
+        let new = "https://example.test/new";
+        cache.set_viewer(Some(running));
+        cache.request(running);
+        for url in [ready, running, queued, sending] {
+            cache.request_thumbnail(url);
+        }
+        let calls = Mutex::new(Vec::new());
+        worker_with(cache.inner.clone(), |url, variant| {
+            calls.lock().unwrap().push(CacheKey::new(url, variant));
+            if url == running && variant == Thumbnail {
+                cache.cancel_thumbnails(&[ready, running, queued].map(String::from).into());
+                cache.request_thumbnail(new);
+            }
+            Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![1; 4].into() })
+        });
+
+        assert_eq!(calls.into_inner().unwrap(), [
+            CacheKey::new(running, Full), CacheKey::new(ready, Thumbnail),
+            CacheKey::new(running, Thumbnail), CacheKey::new(sending, Thumbnail),
+            CacheKey::new(new, Thumbnail),
+        ]);
+        for url in [running, queued] {
+            assert!(!cache.contains_variant(url, Thumbnail));
+        }
+        for url in [ready, sending, new] {
+            assert!(matches!(cache.state_variant(url, Thumbnail), MediaState::Ready { .. }));
+        }
+        assert!(matches!(cache.state(running), MediaState::Ready { .. }));
+        assert_eq!(cache.inner.lock().unwrap().viewer, Some(CacheKey::new(running, Full)));
+    }
+
+    #[test]
+    fn dismiss_late_completion_cannot_overwrite_same_url_retry() {
+        let cache = MediaCache::default();
+        cache.inner.lock().unwrap().active = WORKERS;
+        let url = "https://example.test/retry";
+        cache.request_thumbnail(url);
+        let calls = Mutex::new(Vec::new());
+        // Hold the old response until the retry has claimed the same key. Joining
+        // inside the retry fetch forces stale completion while its new token is live.
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let release_rx = Mutex::new(release_rx);
+            let inner = cache.inner.clone();
+            let log = &calls;
+            let first = scope.spawn(move || worker_with(inner, |old, variant| {
+                log.lock().unwrap().push(CacheKey::new(old, variant));
+                claimed_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+                Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![1; 4].into() })
+            }));
+            claimed_rx.recv().unwrap();
+            cache.cancel_thumbnails(&HashSet::from([url.to_owned()]));
+            cache.request_thumbnail(url);
+            let first = Mutex::new(Some(first));
+            let pending = Mutex::new(false);
+            worker_with(cache.inner.clone(), |retry, variant| {
+                log.lock().unwrap().push(CacheKey::new(retry, variant));
+                release_tx.send(()).unwrap();
+                first.lock().unwrap().take().unwrap().join().unwrap();
+                *pending.lock().unwrap() = cache.contains_variant(retry, variant)
+                    && matches!(cache.state_variant(retry, variant), MediaState::Loading);
+                Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![2; 4].into() })
+            });
+            assert!(pending.into_inner().unwrap());
+        });
+        assert_eq!(calls.into_inner().unwrap(), vec![CacheKey::new(url, MediaVariant::Thumbnail); 2]);
+        assert!(matches!(cache.state_variant(url, MediaVariant::Thumbnail),
+            MediaState::Ready { rgba, .. } if rgba.as_ref() == [2; 4]));
+    }
 
     #[test]
     fn real_tls_failure_is_explicit_without_leaking_signed_url() {

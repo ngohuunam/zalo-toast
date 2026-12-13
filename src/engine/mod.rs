@@ -267,6 +267,12 @@ pub struct Media {
     pub height: u32,
 }
 
+impl Media {
+    pub fn thumbnail_url(&self) -> &str {
+        if self.thumb.is_empty() { &self.href } else { &self.thumb }
+    }
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.

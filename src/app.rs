@@ -177,7 +177,7 @@ fn bitmap_for(url: &str, visible: bool, variant: MediaVariant) -> (Option<Bitmap
 }
 
 fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool) {
-    let url = if media.thumb.is_empty() { &media.href } else { &media.thumb };
+    let url = media.thumbnail_url();
     let (width, height) = toast::image_slot(media.width, media.height, ui.available_width());
     let (bitmap, status) = image_bitmap(url, visible);
     // The exact same slot exists before, during and after a failed request.
@@ -1971,7 +1971,9 @@ impl NotifyApp {
         }
         if dismiss_all {
             // Dismiss the rest of the stack, but leave every reply in flight untouched.
-            self.popup_mgr.dismiss_all_except_sending();
+            self.popup_mgr.dismiss_all_except_sending(|dismissed| {
+                TOAST_IMAGES.with(|images| images.borrow().cache.cancel_thumbnails(dismissed));
+            });
             ui.request_repaint();
         }
         if open_main {

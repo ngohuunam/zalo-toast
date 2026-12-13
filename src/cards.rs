@@ -8,7 +8,7 @@
 //! click anywhere can lose a draft — cards leave only through an
 //! explicit dismiss, a successful send, the card cap, or Clear.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Local presentation filter; nonmatching messages remain retained until explicitly removed.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
@@ -1146,10 +1146,26 @@ impl Manager {
     /// it belongs to the node's health state, not to the message
     /// flow the user is clearing.
     /// Their draft, quote target and in-flight state remain owned by the manager.
-    pub fn dismiss_all_except_sending(&self) {
+    /// Cancel before removing cards. The callback must not re-enter the manager.
+    pub fn dismiss_all_except_sending(&self, cancel: impl FnOnce(&HashSet<String>)) {
+        let mut dismissed = HashSet::new();
         {
             let mut g = self.inner.lock().unwrap();
-            g.cards.retain(|c| c.status == Status::Sending);
+            // Use the full histories under the dismissal lock. The UI snapshot
+            // may omit filtered messages or entire overflow cards.
+            for card in g.cards.iter().filter(|c| c.status != Status::Sending) {
+                for media in card.messages.iter().filter_map(|m| m.media.as_ref()) {
+                    dismissed.insert(media.thumbnail_url().to_owned());
+                }
+            }
+            for card in g.cards.iter().filter(|c| c.status == Status::Sending) {
+                for media in card.messages.iter().filter_map(|m| m.media.as_ref()) {
+                    dismissed.remove(media.thumbnail_url());
+                }
+            }
+            // Serialize with dequeue and completion while owners are still present.
+            cancel(&dismissed);
+            g.cards.retain(|card| card.status == Status::Sending);
             g.overflow = 0;
         }
         self.changed();
