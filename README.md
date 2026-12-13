@@ -25,6 +25,12 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Lưu/nạp `.env` tùy chọn**: tự nạp file cạnh executable; đủ node/token thì tự kết nối ẩn và báo một lần qua khay khi SSE mở thành công. Lỗi cấu hình/kết nối ban đầu hoặc khay không sẵn sàng mở form. Token được che trên form nhưng file lưu là **plaintext**; chỉ bấm **Lưu .env** mới ghi token ra đĩa.
 - **Đo CPU/RAM ngoài app**: script PowerShell theo PID hoặc tên, không cần build/restart, không đọc credential; xem [resource monitor](docs/resource-monitor.md).
 
+### Danh bạ — Unreleased (contacts-a)
+
+1. Chọn **Danh bạ** trong menu khay hệ thống. Bảng mở dọc cạnh trái màn hình mà không lấy focus. Rời chuột để bảng tự thu, đưa chuột vào dải mỏng bên trái để mở lại. Nhấn **Esc** để thu ngay.
+2. Bấm ô tìm kiếm rồi nhập tên, ID hội thoại, tài khoản, **Nhóm** hoặc **Đã khóa trả lời**. Danh sách chỉ gồm tối đa 256 hội thoại gần nhất nhận từ node trong phiên. Với tin SSE cá nhân không có tên hội thoại (tên bằng ID), danh bạ hiện và tìm được theo tên người gửi; tên hội thoại thật được giữ nguyên. Trạng thái khóa đã biết vẫn còn khi dòng bị đẩy khỏi giới hạn rồi quay lại thiếu `can_reply`; chỉ `can_reply=true` tường minh mở khóa, nhóm khóa vẫn không thể tương tác. Khi trượt, nội dung trượt trong khung bị clip thay vì co ô tìm kiếm/danh sách. Bảng vẫn dock trái theo work area, không lấy focus, không tràn màn hình kế bên, **Esc** thu ngay. Chưa có thông tin từ node để tải toàn bộ danh bạ hoặc hiện ảnh đại diện.
+3. Bấm một dòng để bật **Lọc thông báo**. Ứng dụng điền ID hội thoại và tài khoản, thay từ khóa cũ bằng mã `@pin:` rồi lưu bộ lọc vào `.env`. Mã này chỉ hiện đúng hội thoại đã chọn theo tài khoản, ID hội thoại và loại cá nhân/nhóm. Thao tác này không ghim thẻ. Xóa mã trong ô từ khóa để lọc thủ công theo chuỗi con không phân biệt hoa/thường. Để tắt, bỏ chọn **Lọc thông báo** trong cửa sổ chính hoặc bấm **Lọc: N — tắt** khi có tin bị lọc.
+
 ### Ghim và lọc toast — Unreleased (pinfilter-a)
 
 **Hành vi dự kiến, chưa nghiệm thu Windows UX:**

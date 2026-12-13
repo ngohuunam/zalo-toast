@@ -4,6 +4,18 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — danh bạ (contacts-a)
+
+- Thêm **Danh bạ** vào menu khay hệ thống. Bảng ở cạnh trái tự thu khi chuột rời, hiện lại khi chạm dải mỏng và thu ngay bằng **Esc**. Tìm trong tối đa 256 hội thoại gần nhất từ node trong phiên theo tên, ID, tài khoản, loại cá nhân/nhóm hoặc trạng thái khóa trả lời khi có. Chưa xác định được endpoint danh bạ đầy đủ hay trường ảnh đại diện.
+- Chọn một dòng để lọc toast chính xác theo tài khoản, ID hội thoại và loại cá nhân/nhóm. Mã `@pin:` thay từ khóa cũ và được lưu cùng bộ lọc vào `.env`. Xóa mã để lọc thủ công theo chuỗi con. Bỏ chọn **Lọc thông báo** để tắt.
+
+### Fixed — danh bạ (contacts-b)
+
+- Khi SSE cá nhân không có tên hội thoại (`thread.name` bằng ID), danh bạ hiển thị và tìm được theo `sender`; tên hội thoại thực không bị thay thế.
+- Giữ trạng thái khóa đã biết khi hội thoại rời giới hạn 256 dòng rồi quay lại mà thiếu `can_reply`. Chỉ `can_reply=true` rõ ràng mở khóa; nhóm khóa vẫn không có tương tác.
+- Bảng danh bạ trượt bằng cách dịch nội dung trong layout cố định bị clip theo cửa sổ, không co ô tìm kiếm/danh sách. Giữ dock trái full-height work area, dải mở lại, không lấy focus, Esc ẩn ngay và không tràn màn hình kế bên.
+- Giới hạn giữ nguyên: tối đa 256 hội thoại gần nhất từ luồng tin trong phiên; chưa có endpoint danh bạ đầy đủ hoặc trường avatar được xác nhận.
+
 ### Added — ghim hội thoại và lọc toast (pinfilter-a)
 
 - Contract ghim/bỏ ghim bằng nút trên header card, lưu trạng thái qua settings `.env`: card ghim đứng trước card thường, không tự shrink sau 7 giây, không bị cap stack 5 đẩy đi; tin mới cùng hội thoại cập nhật card ghim thay vì tạo bản sao. Bỏ ghim trở lại quy tắc thông thường; không lưu history/nháp qua restart.

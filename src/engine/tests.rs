@@ -32,6 +32,30 @@ fn act_event(route: &str) -> Value {
     event
 }
 
+#[test]
+fn sse_personal_missing_thread_name_uses_sender_for_contacts_search() {
+    let session = test_session("http://127.0.0.1:1", &temp_dir("contacts-sse-name"));
+    let mut event: Value = serde_json::from_str(&event_json(
+        "work",
+        "user-42",
+        "m1",
+        "user",
+        "live",
+        false,
+        "hello",
+    ))
+    .unwrap();
+    event["thread"]["name"] = Value::String("user-42".into());
+    event["payload"]["msg"]["dName"] = Value::String("Duyên Nguyễn".into());
+
+    let message = act_message(&session, event);
+    assert_eq!(message.conversation_name, "Duyên Nguyễn");
+    let mut directory = crate::contacts::Directory::default();
+    directory.observe(&message);
+    assert_eq!(directory.search("duyên nguyễn")[0].name, "Duyên Nguyễn");
+    session.close();
+}
+
 fn act_message(session: &Session, event: Value) -> Message {
     let mut received = None;
     session

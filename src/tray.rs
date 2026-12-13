@@ -16,6 +16,7 @@ mod balloon;
 
 const APP_ID: &str = "com.deeix.zalo-toast";
 const OPEN: &str = "open";
+const CONTACTS: &str = "contacts";
 const DEMO: &str = "demo";
 const UPDATE: &str = "update";
 const NEXT_MONITOR: &str = "next-monitor";
@@ -101,6 +102,7 @@ fn menu(multiple_monitors: bool) -> TrayMenu {
         .item(TrayItem::new(DEMO, "Thử thông báo"))
         .item(TrayItem::new(NEXT_MONITOR, "Chuyển màn hình thông báo").disabled(!multiple_monitors))
         .item(TrayItem::new(OPEN, "Mở Zalo Toast"))
+        .item(TrayItem::new(CONTACTS, "Danh bạ"))
         .item(TrayItem::new(UPDATE, "Kiểm tra cập nhật"))
         .separator()
         .item(TrayItem::new(QUIT, "Thoát"))
@@ -111,6 +113,7 @@ fn app_message(event: TrayEvent) -> Option<AppMsg> {
         TrayEvent::Clicked => Some(AppMsg::TrayOpen),
         TrayEvent::Menu(id) => match id.as_str() {
             OPEN => Some(AppMsg::TrayOpen),
+            CONTACTS => Some(AppMsg::Contacts),
             DEMO => Some(AppMsg::TrayDemo),
             UPDATE => Some(AppMsg::TrayCheckUpdate),
             NEXT_MONITOR => Some(AppMsg::TrayNextMonitor),
@@ -137,6 +140,7 @@ mod tests {
             (UPDATE, 2),
             (NEXT_MONITOR, 3),
             (QUIT, 4),
+            (CONTACTS, 5),
         ] {
             let message = app_message(TrayEvent::Menu(id.into())).unwrap();
             let actual = match message {
@@ -145,6 +149,7 @@ mod tests {
                 AppMsg::TrayCheckUpdate => 2,
                 AppMsg::TrayNextMonitor => 3,
                 AppMsg::TrayQuit => 4,
+                AppMsg::Contacts => 5,
                 _ => panic!("unexpected tray action"),
             };
             assert_eq!(actual, expected);

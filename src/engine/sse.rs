@@ -458,8 +458,14 @@ impl Session {
             sender = id_field(&msg, "uidFrom");
         }
         let mut name = string_field(&thread, "name");
-        if name.is_empty() {
-            name = conversation.clone();
+        if name.is_empty()
+            || (route != "group" && name == conversation && !sender.is_empty())
+        {
+            name = if route != "group" && !sender.is_empty() {
+                sender.clone()
+            } else {
+                conversation.clone()
+            };
         }
         let mentions = mention_ranges(&msg, &text);
         let mut message = Message::incoming(

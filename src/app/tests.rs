@@ -1378,6 +1378,57 @@ fn popup_picker_exposes_only_the_six_basic_reactions() {
 use std::time::Duration;
 
 #[test]
+fn contacts_selection_restores_filtered_delivery_and_persists_only_preferences() {
+    let mut app = popup().0;
+    app.show_demo();
+    assert!(app.contacts.lock().unwrap().search("").is_empty());
+    app.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+        enabled: true,
+        account: "unrelated-account".into(),
+        ..Default::default()
+    });
+    let (ack, received) = mpsc::channel();
+    app.deliver_message(
+        Message::display_only("work", "room-37", "Team", "A", "hello", "m1", true, 1),
+        ack,
+    );
+    assert!(received.try_recv().unwrap().is_ok());
+    assert!(app.popup_mgr.snapshot().iter().all(|card| card.demo));
+    let mut rows = app.contacts.lock().unwrap().search("");
+    assert_eq!(rows.len(), 1);
+    let contact = rows.pop().unwrap();
+    let path = std::env::temp_dir().join(format!("contacts-{}.env", std::process::id()));
+    let mut saved = Settings::default();
+    saved.token = "synthetic-saved".into();
+    settings::save(&path, &saved).unwrap();
+    app.env_path = Some(path.clone());
+    app.token = "synthetic-unsaved".into();
+    let expected = contact.filter();
+    app.bus
+        .push(AppMsg::ContactSelected(app.epoch, contact.clone()));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.popup_mgr.snapshot().iter().any(|card| !card.demo));
+    let loaded = settings::load(&path).unwrap().unwrap();
+    assert_eq!(loaded.token, saved.token);
+    assert_eq!(loaded.toast_filter, expected);
+    assert_eq!(loaded.toast_filter, app.popup_mgr.filter());
+
+    // A selection already queued by the old panel must not change the new filter.
+    let old_directory = app.contacts.clone();
+    app.bus.push(AppMsg::ContactSelected(app.epoch, contact));
+    app.disconnect(false);
+    assert!(!Arc::ptr_eq(&old_directory, &app.contacts));
+    assert!(app.contacts.lock().unwrap().search("").is_empty());
+    let reset = zrust_notify_cpui::cards::ToastFilter::default();
+    app.popup_mgr.set_filter(reset.clone());
+    assert!(app.save_toast_preferences());
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.popup_mgr.filter(), reset);
+    assert_eq!(settings::load(&path).unwrap().unwrap().toast_filter, reset);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn desktop_notification_pause_acknowledges_without_replaying_backlog() {
     let mut app = popup().0;
     app.notifications_enabled = false;
@@ -1414,6 +1465,9 @@ fn popup() -> Popup {
     Popup(NotifyApp {
         bus,
         desktop_tray: None,
+        contacts: Arc::default(),
+        #[cfg(windows)]
+        contacts_panel: Default::default(),
         instance: None,
         shortcuts: None,
         notifications_enabled: true,

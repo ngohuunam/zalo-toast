@@ -19,6 +19,7 @@ use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
+use zrust_notify_cpui::contacts::{Contact, Directory};
 use zrust_notify_cpui::engine::{
     failure, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
 };
@@ -33,6 +34,9 @@ use crate::winutil;
 
 pub enum AppMsg {
     TrayOpen,
+    #[cfg(windows)]
+    Contacts,
+    ContactSelected(u64, Contact),
     ShortcutPopup,
     TrayDemo,
     TrayCheckUpdate,
@@ -567,6 +571,9 @@ fn decode_qr_bitmap(b64: &str) -> Option<Bitmap> {
 pub struct NotifyApp {
     bus: Arc<Bus>,
     desktop_tray: Option<tray::DesktopTray>,
+    contacts: Arc<Mutex<Directory>>,
+    #[cfg(windows)]
+    contacts_panel: crate::contacts_panel::Panel,
     instance: Option<cpui_desktop::SingleInstance>,
     shortcuts: Option<cpui_desktop::GlobalShortcuts>,
     notifications_enabled: bool,
@@ -659,9 +666,19 @@ impl NotifyApp {
         self.status = "Đã hiện popup thử. Reply ở popup này không gửi lên node.".to_string();
     }
 
+    fn advance_epoch(&mut self) {
+        self.epoch += 1;
+        // Dropping the panel joins its worker. Hold no directory or bus lock here.
+        #[cfg(windows)]
+        {
+            self.contacts_panel = Default::default();
+        }
+        self.contacts = Arc::default();
+    }
+
     fn disconnect(&mut self, announce: bool) {
         self.auto_connect_epoch = None;
-        self.epoch += 1;
+        self.advance_epoch();
         self.interaction_queries.clear();
         if let Some(s) = self.session.take() {
             s.cancel_run();
@@ -698,7 +715,7 @@ impl NotifyApp {
             }
         };
         // Keep the masked form available for explicit saving/reconnecting.
-        self.epoch += 1;
+        self.advance_epoch();
         let epoch = self.epoch;
         *self.conn.lock().unwrap() = Some(session.clone());
         self.session = Some(session.clone());
@@ -788,21 +805,22 @@ impl NotifyApp {
     }
 
     /// Preference gestures never implicitly save edited credentials.
-    fn save_toast_preferences(&mut self) {
-        let Some(path) = &self.env_path else {
-            self.settings_status = "Không xác định được .env; ghim/lọc chưa lưu.".to_string();
-            return;
-        };
-        let mut saved = match settings::load(path) {
-            Ok(value) => value.unwrap_or_default(),
-            Err(message) => { self.settings_status = message.to_string(); return; }
-        };
-        saved.pinned_conversations = self.popup_mgr.pinned_conversations();
-        saved.toast_filter = self.popup_mgr.filter();
-        self.settings_status = match settings::save(path, &saved) {
+    fn save_toast_preferences(&mut self) -> bool {
+        let result = self.persist_toast_preferences();
+        self.settings_status = match result {
             Ok(()) => "Đã lưu ghim/lọc.".to_string(),
             Err(message) => message.to_string(),
         };
+        result.is_ok()
+    }
+
+    fn persist_toast_preferences(&self) -> Result<(), &'static str> {
+        let path = self.env_path.as_ref()
+            .ok_or("Không xác định được .env; ghim/lọc chưa lưu.")?;
+        let mut saved = settings::load(path)?.unwrap_or_default();
+        saved.pinned_conversations = self.popup_mgr.pinned_conversations();
+        saved.toast_filter = self.popup_mgr.filter();
+        settings::save(path, &saved)
     }
 
     fn load_settings(&mut self) -> bool {
@@ -1073,9 +1091,24 @@ impl NotifyApp {
 }
 
 impl NotifyApp {
+    // Observe node traffic independently of notification pause and toast filters.
+    // Demo cards bypass this path. Release the directory lock before manager callbacks.
+    fn observe_contact(&self, message: &Message) {
+        self.contacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observe(message);
+    }
+
+    fn select_contact(&mut self, contact: Contact) -> bool {
+        self.popup_mgr.set_filter(contact.filter());
+        self.save_toast_preferences()
+    }
+
     /// Pausing intentionally consumes incoming messages; never stall the engine
     /// or replay a muted backlog on resume. Existing cards/health alerts remain.
     fn deliver_message(&self, message: Message, ack: mpsc::Sender<Result<(), Error>>) {
+        self.observe_contact(&message);
         if self.notifications_enabled {
             self.popup_mgr.add(message);
         }
@@ -1137,6 +1170,23 @@ impl App for NotifyApp {
                     app.open_window(Window::MAIN, main_options());
                     app.focus_window(Window::MAIN);
                 }
+                #[cfg(windows)]
+                AppMsg::Contacts => {
+                    let bus = self.bus.clone();
+                    let epoch = self.epoch;
+                    let on_select = Arc::new(move |contact| {
+                        bus.push(AppMsg::ContactSelected(epoch, contact));
+                    });
+                    if let Err(error) = self.contacts_panel.open(self.contacts.clone(), on_select) {
+                        self.status = format!("Không mở được danh bạ: {error}");
+                        app.open_window(Window::MAIN, main_options());
+                    }
+                }
+                AppMsg::ContactSelected(epoch, contact) => {
+                    if epoch == self.epoch && !self.select_contact(contact) {
+                        app.open_window(Window::MAIN, main_options());
+                    }
+                }
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayCheckUpdate => {
                     app.open_window(Window::MAIN, main_options());
@@ -1190,6 +1240,7 @@ impl App for NotifyApp {
                     if epoch == self.epoch {
                         self.interaction_queries.insert(key, (Instant::now(), false));
                         if let Ok(message) = result {
+                            self.observe_contact(&message);
                             self.popup_mgr.add(message);
                         }
                     }
@@ -3590,6 +3641,9 @@ pub fn run() {
     let mut app = NotifyApp {
         bus,
         desktop_tray: tray_result.ok(),
+        contacts: Arc::default(),
+        #[cfg(windows)]
+        contacts_panel: Default::default(),
         instance,
         shortcuts: None,
         notifications_enabled: true,

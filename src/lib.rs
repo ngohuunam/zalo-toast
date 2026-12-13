@@ -6,6 +6,8 @@
 //! Popups package). The Windows UI lives in the binary.
 
 pub mod cards;
+pub mod contacts;
+pub mod contacts_dock;
 pub mod engine;
 pub mod media;
 pub mod image_viewer;

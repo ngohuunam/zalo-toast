@@ -21,12 +21,29 @@ pub struct ToastFilter {
 }
 
 impl ToastFilter {
+    const EXACT_PREFIX: &'static str = "@pin:";
+
+    /// Keep both editable IDs visible. Clearing the selector restores substring mode.
+    pub(crate) fn for_contact(account: &str, conversation: &str, is_group: bool) -> Self {
+        let key = pin_identity(account, conversation, is_group);
+        Self {
+            enabled: true,
+            keyword: format!("{}{key}", Self::EXACT_PREFIX),
+            conversation: conversation.to_owned(),
+            account: account.to_owned(),
+        }
+    }
+
     fn matches(&self, message: &Message) -> bool {
         if !self.enabled { return true; }
         let contains = |value: &str, query: &str| {
             value.to_lowercase().contains(&query.trim().to_lowercase())
         };
-        contains(&message.text, &self.keyword)
+        let keyword_matches = match self.keyword.strip_prefix(Self::EXACT_PREFIX) {
+            Some(key) if valid_pin_key(key) => pin_key(message).as_deref() == Some(key),
+            _ => contains(&message.text, &self.keyword),
+        };
+        keyword_matches
             && (contains(&message.conversation_id, &self.conversation)
                 || contains(&message.conversation_name, &self.conversation))
             && contains(&message.account, &self.account)
@@ -39,9 +56,13 @@ impl ToastFilter {
 
 /// Versioned JSON identity is delimiter-safe and survives node-session restarts.
 /// Transport routing and display names deliberately do not define permanent pins.
+fn pin_identity(account: &str, conversation: &str, is_group: bool) -> String {
+    serde_json::to_string(&(1u8, account, conversation, is_group)).unwrap()
+}
+
 fn pin_key(message: &Message) -> Option<String> {
     if message.account.is_empty() || message.conversation_id.is_empty() { return None; }
-    Some(serde_json::to_string(&(1u8, &message.account, &message.conversation_id, message.is_group)).unwrap())
+    Some(pin_identity(&message.account, &message.conversation_id, message.is_group))
 }
 
 fn valid_pin_key(key: &str) -> bool {
