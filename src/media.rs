@@ -1,28 +1,51 @@
 //! Anonymous CDN image loading. No node session, credentials, disk cache or UI I/O.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const IMAGE_MEMORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+pub const THUMBNAIL_MAX_EDGE: u32 = 768;
 const CACHE_ENTRIES: usize = 64;
 const WORKERS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MediaVariant {
+    Thumbnail,
+    Full,
+}
 
 #[derive(Clone, Debug)]
 pub enum MediaState {
     Loading,
-    Ready { width: u32, height: u32, rgba: Arc<Vec<u8>> },
+    Ready { width: u32, height: u32, rgba: Arc<[u8]> },
     Error(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct CacheKey {
+    url: String,
+    variant: MediaVariant,
+}
+
+impl CacheKey {
+    fn new(url: &str, variant: MediaVariant) -> Self {
+        Self { url: url.to_owned(), variant }
+    }
 }
 
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<String, MediaState>,
-    order: VecDeque<String>,
-    queue: VecDeque<String>,
+    entries: HashMap<CacheKey, MediaState>,
+    order: VecDeque<CacheKey>,
+    queue: VecDeque<CacheKey>,
     active: usize,
+    visible: HashSet<CacheKey>,
+    viewer: Option<CacheKey>,
+    // Only a single over-budget image can be live, owned by the open viewer.
+    oversized: Option<MediaState>,
 }
 
 /// A bounded, in-memory session cache. Call request only for visible images.
@@ -33,22 +56,36 @@ pub struct MediaCache { inner: Arc<Mutex<Cache>> }
 
 impl MediaCache {
     pub fn contains(&self, url: &str) -> bool {
-        self.inner.lock().unwrap().entries.contains_key(url)
+        self.contains_variant(url, MediaVariant::Full)
     }
 
     pub fn request(&self, url: &str) {
+        self.request_variant(url, MediaVariant::Full);
+    }
+
+    pub fn request_thumbnail(&self, url: &str) {
+        self.request_variant(url, MediaVariant::Thumbnail);
+    }
+
+    pub fn request_variant(&self, url: &str, variant: MediaVariant) {
         let mut cache = self.inner.lock().unwrap();
-        if cache.entries.contains_key(url) { return; }
+        let key = CacheKey::new(url, variant);
+        if cache.viewer.as_ref() == Some(&key) && cache.oversized.is_some() { return; }
+        if cache.entries.contains_key(&key) {
+            touch(&mut cache, &key);
+            return;
+        }
         if cache.entries.len() >= CACHE_ENTRIES {
             if !evict_one(&mut cache, None) { return; }
         }
-        cache.order.push_back(url.to_owned());
         if let Err(error) = https_url(url) {
-            cache.entries.insert(url.to_owned(), MediaState::Error(error));
+            cache.order.push_back(key.clone());
+            cache.entries.insert(key, MediaState::Error(error));
             return;
         }
-        cache.entries.insert(url.to_owned(), MediaState::Loading);
-        cache.queue.push_back(url.to_owned());
+        cache.order.push_back(key.clone());
+        cache.entries.insert(key.clone(), MediaState::Loading);
+        cache.queue.push_back(key);
         if cache.active >= WORKERS { return; }
         cache.active += 1;
         let inner = self.inner.clone();
@@ -64,14 +101,72 @@ impl MediaCache {
     }
 
     pub fn state(&self, url: &str) -> MediaState {
+        self.state_variant(url, MediaVariant::Full)
+    }
+
+    pub fn state_variant(&self, url: &str, variant: MediaVariant) -> MediaState {
+        let mut cache = self.inner.lock().unwrap();
+        let key = CacheKey::new(url, variant);
+        if cache.viewer.as_ref() == Some(&key) {
+            if let Some(state) = &cache.oversized { return state.clone(); }
+        }
+        touch(&mut cache, &key);
+        cache.entries.get(&key).cloned().unwrap_or(MediaState::Loading)
+    }
+
+    pub fn contains_variant(&self, url: &str, variant: MediaVariant) -> bool {
+        let mut cache = self.inner.lock().unwrap();
+        let key = CacheKey::new(url, variant);
+        let found = cache.entries.contains_key(&key);
+        if found { touch(&mut cache, &key); }
+        found
+    }
+
+    pub fn memory_bytes(&self) -> usize {
         let cache = self.inner.lock().unwrap();
-        cache.entries.get(url).cloned().unwrap_or(MediaState::Loading)
+        cache.entries.values().map(|state| match state {
+            MediaState::Ready { rgba, .. } => rgba.len(),
+            MediaState::Loading | MediaState::Error(_) => 0,
+        }).sum()
+    }
+
+    pub fn set_viewer(&self, url: Option<&str>) {
+        let mut cache = self.inner.lock().unwrap();
+        let viewer = url.map(|url| CacheKey::new(url, MediaVariant::Full));
+        if cache.viewer != viewer {
+            cache.oversized = None;
+            cache.viewer = viewer;
+        }
+    }
+
+    pub fn pin_thumbnail(&self, url: &str) {
+        self.inner.lock().unwrap().visible.insert(CacheKey::new(url, MediaVariant::Thumbnail));
+    }
+
+    pub fn finish_frame(&self, visible: &HashSet<String>) {
+        self.inner.lock().unwrap().visible.retain(|key| visible.contains(&key.url));
     }
 }
 
-fn evict_one(cache: &mut Cache, keep: Option<&str>) -> bool {
+fn touch(cache: &mut Cache, key: &CacheKey) {
+    if let Some(index) = cache.order.iter().position(|candidate| candidate == key) {
+        let key = cache.order.remove(index).unwrap();
+        cache.order.push_back(key);
+    }
+}
+
+fn remove_key(cache: &mut Cache, key: &CacheKey) -> Option<MediaState> {
+    if let Some(index) = cache.order.iter().position(|candidate| candidate == key) {
+        cache.order.remove(index);
+    }
+    cache.entries.remove(key)
+}
+
+fn evict_one(cache: &mut Cache, protected: Option<&[(&str, MediaVariant)]>) -> bool {
     let Some(index) = cache.order.iter().position(|key| {
-        Some(key.as_str()) != keep && !matches!(cache.entries.get(key), Some(MediaState::Loading))
+        let kept = protected.is_some_and(|keys| keys.iter()
+            .any(|(url, variant)| *url == key.url && *variant == key.variant));
+        cache.viewer.as_ref() != Some(key) && !cache.visible.contains(key) && !kept && !matches!(cache.entries.get(key), Some(MediaState::Loading))
     }) else { return false; };
     let key = cache.order.remove(index).unwrap();
     cache.entries.remove(&key);
@@ -87,17 +182,33 @@ fn worker(inner: Arc<Mutex<Cache>>) {
                 None => { cache.active -= 1; return; }
             }
         };
-        let result = std::panic::catch_unwind(|| fetch(&key))
+        let result = std::panic::catch_unwind(|| fetch_variant(&key.url, key.variant))
             .unwrap_or_else(|_| Err("Không giải mã được ảnh.".into()));
         let state = result.unwrap_or_else(MediaState::Error);
         let mut cache = inner.lock().unwrap();
-        cache.entries.insert(key.clone(), state);
-        while cache.entries.values().map(|state| match state {
-            MediaState::Ready { rgba, .. } => rgba.len(), _ => 0,
-        }).sum::<usize>() > CACHE_BYTES {
-            if !evict_one(&mut cache, Some(&key)) { break; }
+        complete(&mut cache, key, state);
+    }
+}
+
+fn complete(cache: &mut Cache, key: CacheKey, state: MediaState) {
+    let bytes = match &state { MediaState::Ready { rgba, .. } => rgba.len(), _ => 0 };
+    if bytes > IMAGE_MEMORY_BUDGET_BYTES {
+        remove_key(cache, &key);
+        if cache.viewer.as_ref() == Some(&key) {
+            cache.oversized = Some(state);
+        }
+        return;
+    }
+    while cache.entries.values().map(|entry| match entry {
+        MediaState::Ready { rgba, .. } => rgba.len(), _ => 0,
+    }).sum::<usize>() + bytes > IMAGE_MEMORY_BUDGET_BYTES {
+        if !evict_one(cache, None) {
+            // Keep the current display intact when every candidate is pinned.
+            cache.entries.insert(key, MediaState::Error("Không đủ bộ nhớ để hiển thị ảnh.".into()));
+            return;
         }
     }
+    cache.entries.insert(key, state);
 }
 
 fn https_url(raw: &str) -> Result<url::Url, String> {
@@ -122,7 +233,12 @@ fn redirect_url(base: &url::Url, location: &str) -> Result<url::Url, String> {
     https_url(target.as_str())
 }
 
+#[cfg(test)]
 fn fetch(raw: &str) -> Result<MediaState, String> {
+    fetch_variant(raw, MediaVariant::Full)
+}
+
+fn fetch_variant(raw: &str, variant: MediaVariant) -> Result<MediaState, String> {
     let mut url = https_url(raw)?;
     // Disable automatic redirects: every hop is validated BEFORE any request.
     // This agent has no cookies, proxy auth or node Authorization header.
@@ -152,7 +268,7 @@ fn fetch(raw: &str) -> Result<MediaState, String> {
             return Err("Ảnh vượt giới hạn 8 MiB.".into());
         }
         let bytes = read_capped(response.into_reader())?;
-        return decode(&bytes);
+        return decode_variant(&bytes, variant);
     }
     unreachable!()
 }
@@ -172,7 +288,12 @@ fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<MediaState, String> {
+    decode_variant(bytes, MediaVariant::Full)
+}
+
+fn decode_variant(bytes: &[u8], variant: MediaVariant) -> Result<MediaState, String> {
     let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
         .map_err(|_| "Định dạng ảnh không hợp lệ.")?;
     let (width, height) = reader.into_dimensions().map_err(|_| "Không đọc được kích thước ảnh.")?;
@@ -185,8 +306,17 @@ fn decode(bytes: &[u8]) -> Result<MediaState, String> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     // GIF/WebP show the first frame; no unbounded animation frame collection.
-    let rgba = reader.decode().map_err(|_| "Không giải mã được ảnh hoặc ảnh vượt giới hạn bộ nhớ.")?.to_rgba8();
-    Ok(MediaState::Ready { width, height, rgba: Arc::new(rgba.into_raw()) })
+    let rgba = reader.decode().map_err(|_| "Không giải mã được ảnh hoặc ảnh vượt giới hạn bộ nhớ.")?;
+    let rgba = match variant {
+        MediaVariant::Thumbnail if width.max(height) > THUMBNAIL_MAX_EDGE =>
+            rgba.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE).into_rgba8(),
+        _ => rgba.into_rgba8(),
+    };
+    Ok(MediaState::Ready {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw().into(),
+    })
 }
 
 #[cfg(test)]
@@ -213,7 +343,7 @@ mod media_pipeline_tests {
 
     #[test]
     fn https_only_no_credentials_or_url_repair() {
-        for bad in ["http://cdn.test/a", "file:///a", "https://u:p@cdn.test/a", "https://cdn.test/a#x", " https://cdn.test/a", "https://cdn.test/\\a"] {
+        for bad in ["http://cdn.test/a", "file:///a", "https://u:***@cdn.test/a", "https://cdn.test/a#x", " https://cdn.test/a", "https://cdn.test/\\a"] {
             assert!(https_url(bad).is_err(), "{bad}");
         }
         assert!(https_url("https://cdn.test/a?sig=x%20y").is_ok());
@@ -265,10 +395,106 @@ mod media_pipeline_tests {
     }
 
     #[test]
+    fn shared_pixels_stay_bounded_with_visible_thumbnail_and_viewer() {
+        let cache = MediaCache::default();
+        cache.pin_thumbnail("card");
+        cache.set_viewer(Some("viewer"));
+        let load = |url: &str, variant, side| {
+            let key = CacheKey::new(url, variant);
+            let mut inner = cache.inner.lock().unwrap();
+            inner.order.push_back(key.clone());
+            inner.entries.insert(key.clone(), MediaState::Loading);
+            complete(&mut inner, key, MediaState::Ready {
+                width: side, height: side, rgba: vec![0; (side * side * 4) as usize].into(),
+            });
+        };
+        load("card", MediaVariant::Thumbnail, 768);
+        load("viewer", MediaVariant::Full, 1024);
+        let MediaState::Ready { rgba, .. } = cache.state("viewer") else { panic!() };
+        let bitmap = cpui::Bitmap::from_rgba(1024, 1024, rgba.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&rgba), 3);
+        for i in 0..24 {
+            load(&i.to_string(), MediaVariant::Full, 1024);
+            assert!(cache.memory_bytes() <= 32 * 1024 * 1024);
+        }
+        assert!(cache.contains_variant("card", MediaVariant::Thumbnail));
+        assert!(cache.contains("viewer"));
+        assert!(!cache.contains("0"));
+        assert_eq!(bitmap.size(), (1024, 1024));
+        cache.finish_frame(&HashSet::new());
+        assert!(cache.inner.lock().unwrap().visible.is_empty());
+    }
+
+    #[test]
+    fn oversized_full_is_released_on_close_and_late_completion() {
+        let cache = MediaCache::default();
+        let key = CacheKey::new("large", MediaVariant::Full);
+        let pixels: Arc<[u8]> = vec![0; 4096 * 2049 * 4].into();
+        let state = MediaState::Ready { width: 4096, height: 2049, rgba: pixels.clone() };
+        cache.set_viewer(Some("large"));
+        complete(&mut cache.inner.lock().unwrap(), key.clone(), state.clone());
+        assert!(matches!(cache.state("large"), MediaState::Ready { width: 4096, .. }));
+        assert_eq!(cache.memory_bytes(), 0);
+        cache.set_viewer(None);
+        complete(&mut cache.inner.lock().unwrap(), key, state);
+        assert_eq!(Arc::strong_count(&pixels), 1);
+        assert!(!cache.contains("large"));
+    }
+
+    #[test]
+    fn cache_access_refreshes_true_lru_order() {
+        let mut cache = Cache::default();
+        for url in ["a", "b", "c"] {
+            let key = CacheKey::new(url, MediaVariant::Full);
+            cache.order.push_back(key.clone());
+            cache.entries.insert(key, MediaState::Ready {
+                width: 1, height: 1, rgba: vec![0; 4].into(),
+            });
+        }
+        touch(&mut cache, &CacheKey::new("a", MediaVariant::Full));
+        touch(&mut cache, &CacheKey::new("b", MediaVariant::Full));
+        assert_eq!(cache.order.front().map(|key| key.url.as_str()), Some("c"));
+        assert!(evict_one(&mut cache, None));
+        assert!(!cache.entries.contains_key(&CacheKey::new("c", MediaVariant::Full)));
+        assert!(cache.entries.contains_key(&CacheKey::new("a", MediaVariant::Full)));
+    }
+
+    #[test]
+    fn thumbnail_decode_preserves_ratio_and_caps_long_edge() {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1200, 600)
+            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let full = decode_variant(bytes.get_ref(), MediaVariant::Full).unwrap();
+        let thumb = decode_variant(bytes.get_ref(), MediaVariant::Thumbnail).unwrap();
+        match (full, thumb) {
+            (MediaState::Ready { width: fw, height: fh, .. },
+             MediaState::Ready { width: tw, height: th, .. }) => {
+                assert_eq!((fw, fh), (1200, 600));
+                assert_eq!((tw, th), (768, 384));
+                assert!(tw.max(th) <= THUMBNAIL_MAX_EDGE);
+                assert!((tw as f32 / th as f32 - fw as f32 / fh as f32).abs() < 0.01);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_and_thumbnail_requests_have_independent_cache_entries() {
+        let cache = MediaCache::default();
+        cache.request_variant("http://bad.test/image", MediaVariant::Full);
+        cache.request_variant("http://bad.test/image", MediaVariant::Thumbnail);
+        let state = cache.inner.lock().unwrap();
+        assert_eq!(state.entries.len(), 2);
+        assert!(state.entries.contains_key(&CacheKey::new("http://bad.test/image", MediaVariant::Full)));
+        assert!(state.entries.contains_key(&CacheKey::new("http://bad.test/image", MediaVariant::Thumbnail)));
+    }
+
+    #[test]
     fn eviction_never_removes_loading_entries() {
         let mut cache = Cache::default();
-        cache.entries.insert("a".into(),MediaState::Loading);
-        cache.order.push_back("a".into());
+        let key = CacheKey::new("a", MediaVariant::Full);
+        cache.entries.insert(key.clone(),MediaState::Loading);
+        cache.order.push_back(key);
         assert!(!evict_one(&mut cache,None));
     }
 

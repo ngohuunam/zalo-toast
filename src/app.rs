@@ -101,13 +101,30 @@ impl Bus {
 // ---------------------------------------------------------------------------
 // Helpers.
 
-// UI-thread/session ownership avoids coupling CDN loading to the authenticated
-// node session. Decoded bitmaps are constructed once, not on every paint.
+use zrust_notify_cpui::media::{MediaVariant, MediaState};
+
+// CPUI clones the same Arc<[u8]> held by MediaCache. Keep bitmap handles
+// only while pinned, dropping them before allowing eviction of the pixels.
 #[derive(Default)]
 struct ToastImages {
     cache: zrust_notify_cpui::media::MediaCache,
     bitmaps: HashMap<String, Bitmap>,
+    visible: HashSet<String>,
+    full: Option<Bitmap>,
     viewer: Option<zrust_notify_cpui::engine::Media>,
+}
+impl ToastImages {
+    fn close_viewer(&mut self) {
+        self.full = None;
+        self.viewer = None;
+        self.cache.set_viewer(None);
+    }
+
+    fn finish_frame(&mut self) {
+        self.bitmaps.retain(|url, _| self.visible.contains(url));
+        self.cache.finish_frame(&self.visible);
+        self.visible.clear();
+    }
 }
 thread_local! {
     static TOAST_IMAGES: std::cell::RefCell<ToastImages> =
@@ -117,33 +134,41 @@ thread_local! {
 fn image_window() -> Window { Window::named("toast-image") }
 
 fn image_bitmap(url: &str, visible: bool) -> (Option<Bitmap>, String) {
-    use zrust_notify_cpui::media::MediaState;
+    bitmap_for(url, visible, MediaVariant::Thumbnail)
+}
+
+fn bitmap_for(url: &str, visible: bool, variant: MediaVariant) -> (Option<Bitmap>, String) {
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
-        if let Some(bitmap) = images.bitmaps.get(url) {
+        if !visible {
+            return match images.bitmaps.get(url) {
+                Some(bitmap) => (Some(bitmap.clone()), String::new()),
+                None => (None, "Ảnh — chưa tải".into()),
+            };
+        }
+        let handle = match variant {
+            MediaVariant::Thumbnail => {
+                images.visible.insert(url.to_owned());
+                images.cache.pin_thumbnail(url);
+                images.bitmaps.get(url)
+            }
+            MediaVariant::Full => images.full.as_ref(),
+        };
+        if let Some(bitmap) = handle {
+            images.cache.contains_variant(url, variant);
             return (Some(bitmap.clone()), String::new());
         }
-        if !visible { return (None, "Ảnh — chưa tải".into()); }
-        images.cache.request(url);
-        match images.cache.state(url) {
+        images.cache.request_variant(url, variant);
+        match images.cache.state_variant(url, variant) {
             MediaState::Ready { width, height, rgba } => {
-                match Bitmap::from_rgba(width, height, rgba.as_ref().clone()) {
-                    Some(bitmap) => {
-                        // Native copies must obey the same session memory budget
-                        // as decoded media; otherwise the UI defeats cache eviction.
-                        let bytes = width as u64 * height as u64 * 4;
-                        while !images.bitmaps.is_empty() && (images.bitmaps.len() >= 64
-                            || images.bitmaps.values().map(|bitmap| {
-                                let (w, h) = bitmap.size(); w as u64 * h as u64 * 4
-                            }).sum::<u64>() + bytes > 64 * 1024 * 1024) {
-                            let key = images.bitmaps.keys().next().cloned().unwrap();
-                            images.bitmaps.remove(&key);
-                        }
-                        images.bitmaps.insert(url.to_owned(), bitmap.clone());
-                        (Some(bitmap), String::new())
-                    }
-                    None => (None, "Không đọc được ảnh".into()),
+                let Some(bitmap) = Bitmap::from_rgba(width, height, rgba) else {
+                    return (None, "Không đọc được ảnh".into());
+                };
+                match variant {
+                    MediaVariant::Thumbnail => { images.bitmaps.insert(url.to_owned(), bitmap.clone()); }
+                    MediaVariant::Full => images.full = Some(bitmap.clone()),
                 }
+                (Some(bitmap), String::new())
             }
             MediaState::Error(error) => (None, error),
             MediaState::Loading => (None, "Đang tải ảnh…".into()),
@@ -176,8 +201,12 @@ fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
     // Prefer decoded dimensions if already available; wire dimensions can be unknown.
     let dimensions = TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
-        let dimensions = images.bitmaps.get(&media.href)
-            .map(|bitmap| bitmap.size()).unwrap_or((media.width, media.height));
+        images.close_viewer();
+        images.cache.set_viewer(Some(&media.href));
+        let dimensions = match images.cache.state(&media.href) {
+            MediaState::Ready { width, height, .. } => (width, height),
+            _ => (media.width, media.height),
+        };
         images.viewer = Some(media);
         (dimensions.0 as f32, dimensions.1 as f32)
     });
@@ -192,14 +221,14 @@ fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
 
 fn image_viewer_ui(ui: &mut Ui<'_>) {
     if ui.input().keys.contains(&cpui::Key::Escape) {
-        TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        TOAST_IMAGES.with(|images| images.borrow_mut().close_viewer());
         ui.close_window();
         return;
     }
     let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
     let Some(media) = media else { ui.close_window(); return; };
     let window = ui.window_size();
-    let (bitmap, status) = image_bitmap(&media.href, true);
+    let (bitmap, status) = bitmap_for(&media.href, true, MediaVariant::Full);
     let dimensions = bitmap.as_ref().map(|bitmap| bitmap.size())
         .unwrap_or((media.width, media.height));
     let rect = zrust_notify_cpui::image_viewer::image_rect(
@@ -208,7 +237,7 @@ fn image_viewer_ui(ui: &mut Ui<'_>) {
     if ui.input().pressed && ui.input().pointer.is_some_and(|point| {
         zrust_notify_cpui::image_viewer::outside_image(point, rect)
     }) {
-        TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        TOAST_IMAGES.with(|images| images.borrow_mut().close_viewer());
         ui.close_window();
         return;
     }
@@ -1304,6 +1333,7 @@ impl App for NotifyApp {
             self.popup_pos = (0.0, 0.0);
         } else if !has_cards && self.popup_open {
             app.close_window(popup_window());
+            TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
             self.popup_open = false;
             self.popup_ready = false;
         }
@@ -1323,9 +1353,10 @@ impl App for NotifyApp {
 
     fn close_requested(&mut self, window: Window) -> bool {
         if window == image_window() {
-            TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+            TOAST_IMAGES.with(|images| images.borrow_mut().close_viewer());
         }
         if window == popup_window() {
+            TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
             self.popup_open = false;
             self.popup_ready = false;
             self.popup_mgr.clear();
@@ -1587,6 +1618,11 @@ impl NotifyApp {
     }
 
     fn popup_ui_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
+        self.render_popup_at(ui, now, motion);
+        TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
+    }
+
+    fn render_popup_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
         let cards = self.popup_mgr.snapshot();
         let overflow = self.popup_mgr.overflow();
         let filtered = self.popup_mgr.filtered_count();
@@ -1605,6 +1641,7 @@ impl NotifyApp {
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_card_rects.retain(|id, _| ids.contains(id));
         if toasts.is_empty() && alert.is_none() && filtered == 0 {
+            TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
             self.popup_open = false;
             self.popup_ready = false;
             ui.close_window();

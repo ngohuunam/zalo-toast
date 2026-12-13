@@ -39,7 +39,7 @@ fn imgview_a_headless_viewer_preserves_bitmap_and_escape_closes() {
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         images.viewer = Some(media.clone());
-        images.bitmaps.insert(media.href.clone(), Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap());
+        images.full = Some( Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap());
     });
     let mut h = ToastHarness::with(ToastSetup::new().size(600, 450), Viewer);
     for _ in 0..4 { h.frame(); }
@@ -52,7 +52,7 @@ fn imgview_a_headless_viewer_preserves_bitmap_and_escape_closes() {
     h.key(cpui::Key::Escape);
     TOAST_IMAGES.with(|images| {
         assert!(images.borrow().viewer.is_none());
-        images.borrow_mut().bitmaps.remove(&media.href);
+        assert!(images.borrow().full.is_none());
     });
 }
 

@@ -4,6 +4,10 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed — bộ nhớ ảnh (imgbudget-a)
+
+- Ảnh giải mã và bitmap dùng chung cache 32 MiB theo LRU, giữ ảnh đang hiển thị. Thumbnail trên thẻ tối đa 768 px cạnh dài, giữ tỉ lệ và vị trí. Viewer vẫn dùng ảnh gốc, chỉ giữ ảnh vượt trần trong lúc xem.
+
 ### Added — danh bạ (contacts-a)
 
 - Thêm **Danh bạ** vào menu khay hệ thống. Bảng ở cạnh trái tự thu khi chuột rời, hiện lại khi chạm dải mỏng và thu ngay bằng **Esc**. Tìm trong tối đa 256 hội thoại gần nhất từ node trong phiên theo tên, ID, tài khoản, loại cá nhân/nhóm hoặc trạng thái khóa trả lời khi có. Chưa xác định được endpoint danh bạ đầy đủ hay trường ảnh đại diện.

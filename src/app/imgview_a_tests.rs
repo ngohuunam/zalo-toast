@@ -30,7 +30,7 @@ fn imgview_a_seed() {
     };
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
-        images.bitmaps.insert(media.href.clone(),
+        images.full = Some(
             Bitmap::from_rgba(4, 2, vec![255; 32]).unwrap());
         images.viewer = Some(media);
     });

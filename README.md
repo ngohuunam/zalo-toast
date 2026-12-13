@@ -142,7 +142,7 @@ Chi tiết: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
-- Media chỉ hiện nhãn chữ (`[Ảnh]`, `[File] <tên>`), chưa có thumbnail.
+- Ảnh trên thẻ giữ đúng tỉ lệ, cạnh dài tối đa 768 px. Bấm ảnh để xem bản gốc từ `href`. Cache ảnh giải mã và bitmap dùng chung 32 MiB theo LRU. Ảnh gốc lớn hơn 32 MiB chỉ giữ trong lúc xem.
 - Thẻ/nháp/history ở RAM và mất khi xóa thẻ hoặc tắt app; history không có trần dữ liệu nên RAM tăng theo nội dung. `Arc<Vec<Message>>` tránh clone sâu mỗi frame nhưng copy-on-write khi nhận tin có thể tốn chi phí với thẻ rất dài.
 - Chưa tích hợp Notification Center / Focus Assist / màn hình khóa; chưa ký số hoặc tự khởi động cùng Windows.
 - Offscreen tests không chứng minh compositor/taskbar, IME, click-through, balloon khay, mixed-DPI hoặc node/Zalo live. Các số test/build của nhánh UI trong docs là lịch sử có phạm vi riêng, không phải nghiệm thu 0.1.2.
