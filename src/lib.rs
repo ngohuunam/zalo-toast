@@ -8,5 +8,6 @@
 pub mod cards;
 pub mod engine;
 pub mod media;
+pub mod image_viewer;
 pub mod update;
 pub mod settings;

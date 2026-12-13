@@ -3,7 +3,7 @@
 use cpui_test::{Harness as ToastHarness, Role as ToastRole, Setup as ToastSetup};
 
 #[test]
-fn headless_f_viewer_panel_preserves_bitmap_and_escape_closes() {
+fn imgview_a_headless_viewer_preserves_bitmap_and_escape_closes() {
     struct Viewer;
     impl App for Viewer {
         fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -14,16 +14,16 @@ fn headless_f_viewer_panel_preserves_bitmap_and_escape_closes() {
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         images.viewer = Some(media.clone());
-        images.viewer_at = (12.0, 12.0);
-        images.viewer_size = (500.0, 350.0);
         images.bitmaps.insert(media.href.clone(), Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap());
     });
     let mut h = ToastHarness::with(ToastSetup::new().size(600, 450), Viewer);
     for _ in 0..4 { h.frame(); }
-    h.get(ToastRole::Button, "Kéo liên kết ảnh ra ngoài");
+    // URL export is attached to the image itself, with no separate button row.
     let r = h.get(ToastRole::Image, "Ảnh kích thước lớn").rect();
     assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0);
     assert!(r.x + r.w <= 600.0 && r.y + r.h <= 450.0);
+    assert!((r.x + r.w / 2.0 - 300.0).abs() < 0.6);
+    assert!((r.y + r.h / 2.0 - 225.0).abs() < 0.6);
     h.key(cpui::Key::Escape);
     TOAST_IMAGES.with(|images| {
         assert!(images.borrow().viewer.is_none());

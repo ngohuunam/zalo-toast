@@ -104,8 +104,6 @@ struct ToastImages {
     cache: zrust_notify_cpui::media::MediaCache,
     bitmaps: HashMap<String, Bitmap>,
     viewer: Option<zrust_notify_cpui::engine::Media>,
-    viewer_at: (f32, f32),
-    viewer_size: (f32, f32),
 }
 thread_local! {
     static TOAST_IMAGES: std::cell::RefCell<ToastImages> =
@@ -171,14 +169,21 @@ fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, vis
 }
 
 fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
-    TOAST_IMAGES.with(|images| {
+    // Prefer decoded dimensions if already available; wire dimensions can be unknown.
+    let dimensions = TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
+        let dimensions = images.bitmaps.get(&media.href)
+            .map(|bitmap| bitmap.size()).unwrap_or((media.width, media.height));
         images.viewer = Some(media);
-        images.viewer_at = (12.0, 12.0);
-        images.viewer_size = (876.0, 676.0);
+        (dimensions.0 as f32, dimensions.1 as f32)
     });
+    let viewport = winutil::work_area("").map(|(left, top, right, bottom)| {
+        let scale = winutil::system_scale_factor().max(1.0);
+        ((right - left) as f32 / scale, (bottom - top) as f32 / scale)
+    }).unwrap_or((1280.0, 960.0));
+    let size = zrust_notify_cpui::image_viewer::window_size(dimensions, viewport);
     ui.open_window(image_window(), Options::new("Xem ảnh — Esc để đóng")
-        .size(900.0, 700.0).min_size(320.0, 240.0).appearance(Appearance::Dark));
+        .size(size.0, size.1).min_size(120.0, 90.0).appearance(Appearance::Dark));
 }
 
 fn image_viewer_ui(ui: &mut Ui<'_>) {
@@ -189,44 +194,39 @@ fn image_viewer_ui(ui: &mut Ui<'_>) {
     }
     let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
     let Some(media) = media else { ui.close_window(); return; };
-    // Float only in the dedicated viewer window: never change toast/card layout.
-    let (mut at, mut size) = TOAST_IMAGES.with(|images| {
-        let images = images.borrow();
-        (images.viewer_at, images.viewer_size)
-    });
-    let (window_width, window_height) = ui.window_size();
-    size.0 = size.0.min((window_width - 24.0).max(160.0));
-    size.1 = size.1.min((window_height - 24.0).max(96.0));
-    let image_height = (size.1 - 72.0).max(1.0);
-    let (_, panel) = ui.floating_panel(&mut at)
-        .title("Xem ảnh — Esc để đóng").closable()
-        .resizable(&mut size).min_size(160.0, 96.0)
-        .children_with_response(|ui| {
-        // Export is separate from title-bar move and toast react/reply zones.
-        // Publish URL text, not a fabricated local file or decoded image path.
-        let export = ui.button("Kéo liên kết ảnh ra ngoài").ghost().response();
-        ui.drag_out(&export, || cpui::DragOut::text(&media.href));
-        let (bitmap, status) = image_bitmap(&media.href, true);
-        if let Some(bitmap) = bitmap {
-            let (width, height) = bitmap.size();
-            let scale = (ui.available_width() / width as f32)
-                .min(image_height / height as f32);
-            ui.image(&bitmap).size(width as f32 * scale, height as f32 * scale).alt("Ảnh kích thước lớn");
-        } else {
+    let window = ui.window_size();
+    let (bitmap, status) = image_bitmap(&media.href, true);
+    let dimensions = bitmap.as_ref().map(|bitmap| bitmap.size())
+        .unwrap_or((media.width, media.height));
+    let rect = zrust_notify_cpui::image_viewer::image_rect(
+        (dimensions.0 as f32, dimensions.1 as f32), window);
+    // Dismiss on an outside press, not a release after dragging the image out.
+    if ui.input().pressed && ui.input().pointer.is_some_and(|point| {
+        zrust_notify_cpui::image_viewer::outside_image(point, rect)
+    }) {
+        TOAST_IMAGES.with(|images| images.borrow_mut().viewer = None);
+        ui.close_window();
+        return;
+    }
+    if let Some(bitmap) = bitmap {
+        // A layout-only overlay: no panel, border, header or second close control.
+        ui.overlay(Place::At(rect.0, rect.1)).w(rect.2).h(rect.3).children(|ui| {
+            // CPUI routes decorative image presses to its nearest responsive container.
+            // This transparent hit region has exactly the image bounds, not a card surface.
+            let (_, image) = ui.column().w(rect.2).h(rect.3).children_with_response(|ui| {
+                ui.image(&bitmap).size(rect.2, rect.3).alt("Ảnh kích thước lớn");
+            });
+            ui.drag_out(&image, || cpui::DragOut::text(&media.href));
+        });
+    } else {
+        ui.overlay(Place::At(0.0, 0.0)).w(window.0).h(window.1).center().children(|ui| {
             ui.text(&status).muted();
             if status == "Đang tải ảnh…" {
-                ui.progress(None).w_fill();
+                ui.progress(None).w(160.0);
                 ui.request_repaint_after(Duration::from_millis(100));
             }
-        }
-    });
-    TOAST_IMAGES.with(|images| {
-        let mut images = images.borrow_mut();
-        images.viewer_at = at;
-        images.viewer_size = size;
-        if panel.closed() { images.viewer = None; }
-    });
-    if panel.closed() { ui.close_window(); }
+        });
+    }
 }
 
 fn popup_window() -> Window {
@@ -3425,6 +3425,7 @@ fn loading_icon(ui: &mut Ui<'_>, elapsed: Duration, motion: bool) {
 #[cfg(test)]
 mod tests {
     include!("app/img_c_tests.rs");
+    include!("app/imgview_a_tests.rs");
     include!("app/tests.rs");
     include!("app/rd_a_tests.rs");
     include!("app/rd_b_tests.rs");

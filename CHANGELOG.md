@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed — trình xem ảnh một bề mặt (imgview-a)
+
+- Bỏ floating panel/header/nút đóng lồng; chỉ còn title bar và nút đóng OS. Ảnh fit, giữ tỉ lệ và căn giữa theo content viewport cả khi resize; cửa sổ mở theo tỉ lệ ảnh, trần 85% work area và 1100×800 logical px thay cho 900×700 cố định.
+- Esc hoặc nhấn vùng ngoài ảnh đóng viewer. Kéo URL trực tiếp từ ảnh qua `drag_out`, không còn hàng nút xuất liên kết riêng; không đóng khi thả sau thao tác kéo.
+- Bổ sung regression hình học portable và renderer headless: tâm/fit, không card/header/nút lồng; Windows UX thật còn chờ owner nghiệm thu.
+
 ## [0.1.23] — 2026-12-12
 
 ### Fixed — nhóm khóa hết cold-miss can_reply + CPUI 0.3.0 (tag `v0.1.23`, commit `048d6031`)
