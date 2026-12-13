@@ -44,6 +44,7 @@ fn roundtrip_preserves_all_fields_blank_filters_and_http_choice() {
         thread: String::new(),
         trust_http: true,
         monitor: r"\\.\DISPLAY2".to_string(),
+        ..Settings::default()
     };
     save(&temp.path(), &original).unwrap();
     assert!(load(&temp.path()).unwrap().unwrap() == original);

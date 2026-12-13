@@ -4,6 +4,17 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — ghim hội thoại và lọc toast (pinfilter-a)
+
+- Contract ghim/bỏ ghim bằng nút trên header card, lưu trạng thái qua settings `.env`: card ghim đứng trước card thường, không tự shrink sau 7 giây, không bị cap stack 5 đẩy đi; tin mới cùng hội thoại cập nhật card ghim thay vì tạo bản sao. Bỏ ghim trở lại quy tắc thông thường; không lưu history/nháp qua restart.
+- Contract bộ lọc hiển thị có công tắc và điều kiện từ khóa/conversation-nhóm/account, lưu bền `.env`. Các chiều kết hợp AND, chiều rỗng không hạn chế; keyword trên từng tin lịch sử, conversation/nhóm trên ID hoặc tên, account trên ID dùng substring không phân biệt hoa/thường. Chỉ hàng khớp hiện và đếm tin bị ẩn; không có công tắc riêng direct/group. Không thay subscription hoặc quyền backend.
+- Tin không khớp được giữ trong phiên, ẩn khỏi card và có số đếm tin bị lọc riêng với overflow; tắt lọc khôi phục trong cap năm card thường, phần dư giữ trong RAM và trở lại khi có chỗ hoặc thu hẹp lọc. Ghim không vượt lọc, không mất ghim khi bị ẩn. Alert sức khỏe không chịu bộ lọc tin nhắn.
+- Giữ luật toast 18–22: ghim trên header, overlay action/picker trong body, không che header, không reflow hoặc reserved lane; nhóm khóa không react/reply/composer. Không đổi viewer một bề mặt.
+- **Giới hạn:** các mục pinfilter-a mô tả semantics dự kiến, không phải bằng chứng implementation đã pass. Đợt docs không chạy code/tests/build; Linux/headless/cross-check không chứng minh Windows UX. Còn chờ nghiệm thu Windows thật về header/timer/stack, lọc–đếm–khôi phục, restart và overlay/locked/DPI. Chi tiết tại SPEC và README; không bump version hoặc release trong đợt này.
+
+
+**Kết quả pinfilter-c trên Linux.** Cả 36 kiểm thử đều đạt, gồm `locked` 5/5 (luật 22), luật 18–21 4/4, model/persistence 14/14, renderer/pin-timer/preferences 4/4 và settings 9/9. Lệnh `cargo check --offline --target x86_64-pc-windows-gnu -j 1 --all-targets` trả về mã 0. Trước khi sửa, `rd_a_locked_message_remains_readable_and_unknown_remains_replyable` dừng ở assertion `popup_size` vì môi trường headless thiếu vùng làm việc. Sau khi `settle` dùng vùng làm việc mô phỏng, các assertion giữ nguyên và đều đạt, kể cả kiểm tra tin bị khóa vẫn đọc được và tin có trạng thái `unknown` vẫn trả lời được. Baseline được monitor thu sau khi worker bắt đầu (2026-12-13T02:39:14.552541+00:00), không phải pristine/pre-pinfilter; bằng chứng này không đủ chứng minh lỗi tồn tại trước pinfilter hoặc loại trừ regression pinfilter. Bộ đếm là số tin lịch sử bị lọc (kể cả trong card còn tin khớp), không phải số thẻ ẩn; snapshot chỉ hiện hàng khớp. Tắt lọc khôi phục trong cap 5 card thường (card ghim không tính vào cap); phần dư giữ trong RAM và tính vào overflow, trở lại khi có chỗ hoặc thu hẹp lọc, không tạm vượt cap. Ghim/lọc tự lưu chỉ preferences, không tự ghi credential đang sửa trên form. Xem `results/pinfilter-c.evidence.log` trong workspace của job. Windows UX thật vẫn chờ owner nghiệm thu.
+
 ## [0.1.24] — 2026-12-13
 
 ### Fixed — trình xem ảnh một bề mặt (imgview-a)

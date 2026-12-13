@@ -759,10 +759,14 @@ impl NotifyApp {
             thread: self.thread.clone(),
             trust_http: self.trust_http,
             monitor: self.monitor.clone(),
+            pinned_conversations: self.popup_mgr.pinned_conversations(),
+            toast_filter: self.popup_mgr.filter(),
         }
     }
 
     fn apply_settings(&mut self, settings: Settings) {
+        self.popup_mgr.set_pinned_conversations(settings.pinned_conversations);
+        self.popup_mgr.set_filter(settings.toast_filter);
         self.node_url = settings.node_url;
         self.token = settings.token;
         self.account = settings.account;
@@ -779,6 +783,24 @@ impl NotifyApp {
         };
         self.settings_status = match settings::save(path, &self.form_settings()) {
             Ok(()) => "Đã lưu .env (token dạng văn bản thuần).".to_string(),
+            Err(message) => message.to_string(),
+        };
+    }
+
+    /// Preference gestures never implicitly save edited credentials.
+    fn save_toast_preferences(&mut self) {
+        let Some(path) = &self.env_path else {
+            self.settings_status = "Không xác định được .env; ghim/lọc chưa lưu.".to_string();
+            return;
+        };
+        let mut saved = match settings::load(path) {
+            Ok(value) => value.unwrap_or_default(),
+            Err(message) => { self.settings_status = message.to_string(); return; }
+        };
+        saved.pinned_conversations = self.popup_mgr.pinned_conversations();
+        saved.toast_filter = self.popup_mgr.filter();
+        self.settings_status = match settings::save(path, &saved) {
+            Ok(()) => "Đã lưu ghim/lọc.".to_string(),
             Err(message) => message.to_string(),
         };
     }
@@ -1215,6 +1237,7 @@ impl App for NotifyApp {
             winutil::animations_enabled(),
         );
         let has_cards = !self.toasts.items.is_empty()
+            || self.popup_mgr.filtered_count() > 0
             || self.popup_mgr.alert(wall_now_ms()).is_some();
         if has_cards && !self.popup_open {
             app.open_window(
@@ -1323,6 +1346,8 @@ impl NotifyApp {
         let health_line = self.health_line();
         let update_status = self.update_status.clone();
         let settings_status = self.settings_status.clone();
+        let mut toast_filter = self.popup_mgr.filter();
+        let previous_filter = toast_filter.clone();
         let env_label = self
             .env_path
             .as_ref()
@@ -1331,6 +1356,16 @@ impl NotifyApp {
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
                 ui.heading(crate::APP_TITLE);
+                ui.card().w_fill().p(12.0).gap(6.0).children(|ui| {
+                    ui.checkbox(&mut toast_filter.enabled, "Lọc thông báo");
+                    ui.text("Từ khóa (tin mới nhất; các chiều khớp tất cả)").muted();
+                    ui.text_input(&mut toast_filter.keyword).max_length(512);
+                    ui.text("Cuộc trò chuyện/nhóm — ID hoặc tên").muted();
+                    ui.text_input(&mut toast_filter.conversation).max_length(512);
+                    ui.text("Account ID").muted();
+                    ui.text_input(&mut toast_filter.account).max_length(512);
+                    ui.text(format!("{} tin bị lọc — tắt lọc để hiện lại", self.popup_mgr.filtered_count())).muted();
+                });
                 ui.text("Chat qua popup riêng tự vẽ (CPUI) · Rust native")
                     .muted();
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
@@ -1477,6 +1512,10 @@ impl NotifyApp {
         if disconnect {
             self.disconnect(true);
         }
+        if toast_filter != previous_filter {
+            self.popup_mgr.set_filter(toast_filter);
+            self.save_toast_preferences();
+        }
         if qr_login {
             self.start_qr_login();
         }
@@ -1499,6 +1538,7 @@ impl NotifyApp {
     fn popup_ui_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
         let cards = self.popup_mgr.snapshot();
         let overflow = self.popup_mgr.overflow();
+        let filtered = self.popup_mgr.filtered_count();
         let now_ms = wall_now_ms();
         let alert = self.popup_mgr.alert(now_ms);
         self.toasts.sync(&cards, now, motion);
@@ -1513,7 +1553,7 @@ impl NotifyApp {
         self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_card_rects.retain(|id, _| ids.contains(id));
-        if toasts.is_empty() && alert.is_none() {
+        if toasts.is_empty() && alert.is_none() && filtered == 0 {
             self.popup_open = false;
             self.popup_ready = false;
             ui.close_window();
@@ -1761,6 +1801,13 @@ impl NotifyApp {
                     .h(footer_slot_height)
                     .gap(6.0)
                     .children_with_response(|ui| {
+                        if filtered > 0 && ui.button(format!("Lọc: {filtered} — tắt")).ghost().clicked() {
+                            let mut filter = self.popup_mgr.filter();
+                            filter.enabled = false;
+                            self.popup_mgr.set_filter(filter);
+                            self.save_toast_preferences();
+                            ui.request_repaint();
+                        }
                         if overflow > 0 {
                             if ui
                                 .button(format!("+{} thẻ ngoài stack — mở app", overflow))
@@ -2197,6 +2244,7 @@ impl NotifyApp {
         };
         let time = winutil::local_hhmm(card.message.timestamp);
         let mut dismiss = false;
+        let mut toggle_pin = false;
         let mut send = false;
         let toast = self.toasts.items.iter().find(|t| t.card.id == card.id);
         let expanded = toast.is_some_and(|t| t.expanded);
@@ -2309,6 +2357,9 @@ impl NotifyApp {
                                         )
                                     {
                                         collapse = true;
+                                    }
+                                    if ui.button(if card.pinned { "Bỏ ghim" } else { "Ghim" }).ghost().clicked() {
+                                        toggle_pin = true;
                                     }
                                     if ui.button("✕").ghost().disabled(busy).clicked() {
                                         dismiss = true;
@@ -2903,7 +2954,12 @@ impl NotifyApp {
         if close_composer {
             self.composer_open.remove(&card.id);
         }
-        if collapse || close_composer || dismiss {
+        if toggle_pin {
+            mgr.set_pinned(card.id, !card.pinned);
+            self.save_toast_preferences();
+            ui.request_repaint();
+        }
+        if collapse || close_composer || dismiss || toggle_pin {
             // Child controls own the release, even if retained row geometry
             // queued the app-level body fallback before their click arrived.
             if self.pending_body_expand.is_some_and(|(id, _)| id == card.id) {

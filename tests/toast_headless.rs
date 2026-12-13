@@ -40,10 +40,10 @@ mod winutil {
     pub fn next_monitor<'a>(m: &'a [Monitor], _: &str) -> Option<&'a Monitor> {
         m.first()
     }
-    // None deliberately bypasses native HWND readiness/placement in Offscreen.
-    // Work-area/DPI/native-tray correctness is outside this harness's claims.
-    pub fn work_area(_: &str) -> Option<(i32, i32, i32, i32)> {
-        None
+    // Opt in to production sizing for tests that mirror window resize requests.
+    pub const OFFSCREEN_MONITOR: &str = "offscreen";
+    pub fn work_area(device: &str) -> Option<(i32, i32, i32, i32)> {
+        (device == OFFSCREEN_MONITOR).then_some((0, 0, 1280, 960))
     }
     pub fn animations_enabled() -> bool {
         false

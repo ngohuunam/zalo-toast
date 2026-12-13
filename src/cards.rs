@@ -8,7 +8,46 @@
 //! click anywhere can lose a draft — cards leave only through an
 //! explicit dismiss, a successful send, the card cap, or Clear.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+/// Local presentation filter; nonmatching messages remain retained until explicitly removed.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
+#[serde(default)]
+pub struct ToastFilter {
+    pub enabled: bool,
+    pub keyword: String,
+    pub conversation: String,
+    pub account: String,
+}
+
+impl ToastFilter {
+    fn matches(&self, message: &Message) -> bool {
+        if !self.enabled { return true; }
+        let contains = |value: &str, query: &str| {
+            value.to_lowercase().contains(&query.trim().to_lowercase())
+        };
+        contains(&message.text, &self.keyword)
+            && (contains(&message.conversation_id, &self.conversation)
+                || contains(&message.conversation_name, &self.conversation))
+            && contains(&message.account, &self.account)
+    }
+
+    fn matches_card(&self, card: &Card) -> bool {
+        card.messages.iter().any(|message| self.matches(message))
+    }
+}
+
+/// Versioned JSON identity is delimiter-safe and survives node-session restarts.
+/// Transport routing and display names deliberately do not define permanent pins.
+fn pin_key(message: &Message) -> Option<String> {
+    if message.account.is_empty() || message.conversation_id.is_empty() { return None; }
+    Some(serde_json::to_string(&(1u8, &message.account, &message.conversation_id, message.is_group)).unwrap())
+}
+
+fn valid_pin_key(key: &str) -> bool {
+    serde_json::from_str::<(u8, String, String, bool)>(key)
+        .is_ok_and(|(version, account, conversation, _)| version == 1 && !account.is_empty() && !conversation.is_empty())
+}
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -82,10 +121,12 @@ pub struct MessageReaction {
 #[derive(Clone, Debug)]
 pub struct Card {
     pub id: u64,
+    pub pinned: bool,
     /// Latest arrival, used for reply provenance.
     pub message: Message,
-    /// Every arrival in receive order, retained until the card leaves the manager.
-    /// The shared immutable copy keeps per-frame snapshots cheap; a new arrival
+    /// Every arrival in receive order internally; snapshots project matching rows
+    /// only. Hidden history remains manager-owned until explicit removal.
+    /// The shared immutable copy keeps unfiltered snapshots cheap; a new arrival
     /// clones it once only when another snapshot still holds the previous value.
     pub messages: Arc<Vec<Message>>,
     /// Number of arrivals represented by this card, including the latest message.
@@ -117,6 +158,8 @@ pub struct Card {
     attempted_draft: String,
     sending_count: u64,
     completion_pending: bool,
+    /// Once filtering has hidden history, quota changes must not discard it.
+    retain_on_overflow: bool,
 }
 
 impl Card {
@@ -216,6 +259,8 @@ pub struct Alert {
 
 struct Inner {
     cards: Vec<Card>,
+    pinned_conversations: BTreeSet<String>,
+    filter: ToastFilter,
     /// False-only delivery advisory, scoped to this connection lifetime.
     reply_advisories: HashMap<ConversationKey, Interaction>,
     health_alert: Option<Alert>,
@@ -227,6 +272,33 @@ struct Inner {
 }
 
 impl Inner {
+    fn cap_regular(&mut self) {
+        let excess = self.cards.iter()
+            .filter(|c| !c.pinned && self.filter.matches_card(c)).count()
+            .saturating_sub(MAX_CARDS);
+        let mut seen = 0;
+        let filter = &self.filter;
+        let overflow = &mut self.overflow;
+        self.cards.retain(|card| {
+            if card.pinned || !filter.matches_card(card) { return true; }
+            seen += 1;
+            if seen <= excess && !card.retain_on_overflow {
+                *overflow += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn retain_filtered_history(&mut self) {
+        for card in &mut self.cards {
+            if card.messages.iter().any(|message| !self.filter.matches(message)) {
+                card.retain_on_overflow = true;
+            }
+        }
+    }
+
     fn slot(&mut self, link: bool) -> &mut Option<Alert> {
         if link {
             &mut self.link_alert
@@ -283,6 +355,8 @@ impl Manager {
             defer_completion: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 cards: Vec::new(),
+                pinned_conversations: BTreeSet::new(),
+                filter: ToastFilter::default(),
                 reply_advisories: HashMap::new(),
                 health_alert: None,
                 link_alert: None,
@@ -565,7 +639,8 @@ impl Manager {
                 if let Some(card) = g
                     .cards
                     .iter_mut()
-                    .find(|c| !c.demo && c.message.same_conversation(&msg))
+                    .find(|c| !c.demo && (c.message.same_conversation(&msg)
+                        || (c.pinned && pin_key(&c.message).is_some_and(|key| Some(key) == pin_key(&msg)))))
                 {
                     if !msg.message_id.is_empty()
                         && card.messages.iter().any(|m| m.message_id == msg.message_id)
@@ -605,6 +680,8 @@ impl Manager {
                     card.message = msg;
                     card.message_count = card.message_count.saturating_add(1);
                     let id = card.id;
+                    g.retain_filtered_history();
+                    g.cap_regular();
                     drop(g);
                     self.changed();
                     return id;
@@ -612,14 +689,12 @@ impl Manager {
             }
             // Metadata replays must not resurrect dismissed cards.
             if msg.advisory_update_only { return 0; }
-            while g.cards.len() >= MAX_CARDS {
-                g.cards.remove(0);
-                g.overflow += 1;
-            }
+            let pinned = !demo && pin_key(&msg).is_some_and(|key| g.pinned_conversations.contains(&key));
             g.next_id += 1;
             let id = g.next_id;
             g.cards.push(Card {
                 id,
+                pinned,
                 messages: Arc::new(vec![msg.clone()]),
                 message: msg,
                 message_count: 1,
@@ -644,7 +719,11 @@ impl Manager {
                 attempted_draft: String::new(),
                 sending_count: 0,
                 completion_pending: false,
+                retain_on_overflow: false,
             });
+            // Hidden cards are retained, and pins never consume the regular quota.
+            g.retain_filtered_history();
+            g.cap_regular();
             id
         };
         self.changed();
@@ -1069,15 +1148,88 @@ impl Manager {
         self.changed();
     }
 
-    /// Copies of the current cards, oldest first.
-    pub fn snapshot(&self) -> Vec<Card> {
-        self.inner.lock().unwrap().cards.clone()
+    pub fn set_pinned(&self, id: u64, pinned: bool) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(card) = g.cards.iter().find(|c| c.id == id && !c.demo) else { return; };
+            let Some(key) = pin_key(&card.message) else { return; };
+            if pinned { g.pinned_conversations.insert(key.clone()); }
+            else { g.pinned_conversations.remove(&key); }
+            for card in &mut g.cards {
+                if !card.demo && pin_key(&card.message).as_ref() == Some(&key) { card.pinned = pinned; }
+            }
+            if !pinned { g.cap_regular(); }
+        }
+        self.changed();
     }
 
-    /// How many cards (one per conversation) the cap has dropped since the last
-    /// Clear. The renderer shows it as a "+N thẻ ngoài stack" footer.
+    pub fn pinned_conversations(&self) -> Vec<String> {
+        self.inner.lock().unwrap().pinned_conversations.iter().cloned().collect()
+    }
+
+    pub fn set_pinned_conversations(&self, keys: Vec<String>) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.pinned_conversations = keys.into_iter().filter(|key| valid_pin_key(key)).collect();
+            let keys = g.pinned_conversations.clone();
+            for card in &mut g.cards {
+                card.pinned = !card.demo && pin_key(&card.message).is_some_and(|key| keys.contains(&key));
+            }
+        }
+        self.changed();
+    }
+
+    pub fn set_filter(&self, filter: ToastFilter) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.filter = filter;
+            g.retain_filtered_history();
+            // Snapshot applies the quota without deleting restored history.
+        }
+        self.changed();
+    }
+
+    pub fn filter(&self) -> ToastFilter {
+        self.inner.lock().unwrap().filter.clone()
+    }
+
+    /// Number of retained messages hidden by the filter (not quota overflow).
+    pub fn filtered_count(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.cards.iter().map(|card| card.messages.iter()
+            .filter(|message| !g.filter.matches(message)).count()).sum()
+    }
+
+    /// Matching message rows, pins first, with at most MAX_CARDS regular cards.
+    /// The newest eligible regular cards occupy the stack; older retained cards
+    /// reappear when a slot opens. Arrival count and latest reply provenance stay
+    /// unprojected so filter changes do not masquerade as new arrivals.
+    pub fn snapshot(&self) -> Vec<Card> {
+        let g = self.inner.lock().unwrap();
+        let regular_count = g.cards.iter()
+            .filter(|c| !c.pinned && g.filter.matches_card(c)).count();
+        let mut skip = regular_count.saturating_sub(MAX_CARDS);
+        let mut cards: Vec<_> = g.cards.iter().filter(|c| g.filter.matches_card(c))
+            .filter(|card| {
+                if !card.pinned && skip > 0 { skip -= 1; false } else { true }
+            }).cloned().map(|mut card| {
+                if card.messages.iter().any(|message| !g.filter.matches(message)) {
+                    card.messages = Arc::new(card.messages.iter()
+                        .filter(|message| g.filter.matches(message)).cloned().collect());
+                }
+                card
+            }).collect();
+        cards.sort_by_key(|c| !c.pinned);
+        cards
+    }
+
+    /// Cards dropped by the ordinary cap since Clear, plus matching retained
+    /// cards currently waiting outside the regular stack. Pins never count.
     pub fn overflow(&self) -> usize {
-        self.inner.lock().unwrap().overflow
+        let g = self.inner.lock().unwrap();
+        g.overflow + g.cards.iter()
+            .filter(|card| !card.pinned && g.filter.matches_card(card)).count()
+            .saturating_sub(MAX_CARDS)
     }
 }
 
@@ -1093,3 +1245,5 @@ fn now_nanos() -> u128 {
 
 #[cfg(test)]
 mod tests;
+
+

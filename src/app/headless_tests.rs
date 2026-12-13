@@ -3,6 +3,31 @@
 use cpui_test::{Harness as ToastHarness, Role as ToastRole, Setup as ToastSetup};
 
 #[test]
+fn pinfilter_headless_header_toggle_and_hidden_footer_restore() {
+    let app = popup();
+    let id = app.0.popup_mgr.add(Message::display_only("account", "room", "Room", "Sender", "pinfilter body", "", false, 1));
+    let mut h = headless_popup(app);
+    h.click(ToastRole::Button, "Ghim");
+    headless_frames(&mut h);
+    assert!(h.app.0.popup_mgr.snapshot()[0].pinned);
+    h.get(ToastRole::Button, "Bỏ ghim");
+    assert!(h.app.0.toasts.items.iter().find(|t| t.card.id == id).unwrap().dim_at.is_none());
+    h.click(ToastRole::Button, "Bỏ ghim");
+    headless_frames(&mut h);
+    assert!(!h.app.0.popup_mgr.snapshot()[0].pinned);
+    h.app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+        enabled: true, keyword: "no match".into(), ..Default::default()
+    });
+    headless_frames(&mut h);
+    assert_eq!(h.app.0.popup_mgr.filtered_count(), 1);
+    assert!(h.app.0.popup_mgr.snapshot().is_empty());
+    h.click(ToastRole::Button, "Lọc: 1 — tắt");
+    headless_frames(&mut h);
+    assert_eq!(h.app.0.popup_mgr.snapshot()[0].id, id);
+    assert_eq!(h.app.0.popup_mgr.filtered_count(), 0);
+}
+
+#[test]
 fn imgview_a_headless_viewer_preserves_bitmap_and_escape_closes() {
     struct Viewer;
     impl App for Viewer {

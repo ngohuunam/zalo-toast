@@ -25,6 +25,20 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Lưu/nạp `.env` tùy chọn**: tự nạp file cạnh executable; đủ node/token thì tự kết nối ẩn và báo một lần qua khay khi SSE mở thành công. Lỗi cấu hình/kết nối ban đầu hoặc khay không sẵn sàng mở form. Token được che trên form nhưng file lưu là **plaintext**; chỉ bấm **Lưu .env** mới ghi token ra đĩa.
 - **Đo CPU/RAM ngoài app**: script PowerShell theo PID hoặc tên, không cần build/restart, không đọc credential; xem [resource monitor](docs/resource-monitor.md).
 
+### Ghim và lọc toast — Unreleased (pinfilter-a)
+
+**Hành vi dự kiến, chưa nghiệm thu Windows UX:**
+
+- Bấm nút **Ghim** trên header card, bấm lại để bỏ ghim. Card ghim đứng trước card thường, không tự shrink sau 7 giây, không bị đẩy khỏi stack khi đạt 5 thẻ; tin mới cùng hội thoại cập nhật ngay card ghim. Bỏ ghim trở về quy tắc thông thường. Trạng thái ghim được lưu qua settings `.env` và nạp lại sau restart; nội dung/nháp/history vẫn chỉ ở RAM, không được khôi phục chỉ vì ghim.
+- Bật **lọc hiển thị** trong settings gọn: từ khóa, conversation/nhóm và account. Các chiều kết hợp **AND**, chiều rỗng không hạn chế; substring không phân biệt hoa/thường. Keyword xét từng tin trong lịch sử, conversation/nhóm xét ID hoặc tên, account xét ID. Chỉ hàng khớp xuất hiện; card hiện khi còn ít nhất một hàng khớp. Không có công tắc riêng direct/group. Đây là lọc cục bộ, khác Account ID / Conversation ID dùng để giới hạn subscription khi kết nối.
+- Tin không khớp bị ẩn nhưng được giữ trong phiên, có số đếm **tin bị lọc** gọn và riêng với bộ đếm overflow. Tắt lọc hiện lại dữ liệu bị ẩn ngay trong giới hạn năm card thường; phần dư giữ trong RAM, hiện qua bộ đếm overflow và trở lại khi có chỗ hoặc thu hẹp lọc. Ghim không bỏ qua lọc: card ghim bị ẩn vẫn giữ ghim, khớp lại/tắt lọc thì trở lại trước card thường. Công tắc và điều kiện lọc cũng lưu bền qua `.env`; không lưu payload chat.
+- Không đổi luật toast **18–22**: nút ghim thuộc header; action/picker vẫn là overlay trong body, không đè header, không reflow hoặc reserved lane, nhóm khóa không có react/reply/composer. Lọc không che alert sức khỏe toàn cục.
+
+Mục này bổ sung semantics cho bản chưa phát hành, không xác nhận implementation hay test pass. Đợt docs này không chạy tests/build; Linux/headless hoặc cross-check không thay nghiệm thu Windows thật (header/stack/timer/ẩn–khôi phục/số đếm/restart/overlay/nhóm khóa/DPI). Xem [contract và giới hạn](SPEC.md#ghim-và-lọc-toast--unreleased-pinfilter-a). Các mô tả cap 5/timer phía trên là hành vi thường; card ghim là ngoại lệ theo contract mới.
+
+
+**Kết quả pinfilter-c trên Linux.** Cả 36 kiểm thử đều đạt, gồm `locked` 5/5 (luật 22), luật 18–21 4/4, model/persistence 14/14, renderer/pin-timer/preferences 4/4 và settings 9/9. Lệnh `cargo check --offline --target x86_64-pc-windows-gnu -j 1 --all-targets` trả về mã 0. Trước khi sửa, `rd_a_locked_message_remains_readable_and_unknown_remains_replyable` dừng ở assertion `popup_size` vì môi trường headless thiếu vùng làm việc. Sau khi `settle` dùng vùng làm việc mô phỏng, các assertion giữ nguyên và đều đạt, kể cả kiểm tra tin bị khóa vẫn đọc được và tin có trạng thái `unknown` vẫn trả lời được. Baseline được monitor thu sau khi worker bắt đầu (2026-12-13T02:39:14.552541+00:00), không phải pristine/pre-pinfilter; bằng chứng này không đủ chứng minh lỗi tồn tại trước pinfilter hoặc loại trừ regression pinfilter. Bộ đếm là số tin lịch sử bị lọc (kể cả trong card còn tin khớp), không phải số thẻ ẩn; snapshot chỉ hiện hàng khớp. Tắt lọc khôi phục trong cap 5 card thường (card ghim không tính vào cap); phần dư giữ trong RAM và tính vào overflow, trở lại khi có chỗ hoặc thu hẹp lọc, không tạm vượt cap. Ghim/lọc tự lưu chỉ preferences, không tự ghi credential đang sửa trên form. Xem `results/pinfilter-c.evidence.log` trong workspace của job. Windows UX thật vẫn chờ owner nghiệm thu.
+
 Chi tiết layout, timer, hover và bằng chứng lịch sử: [docs/toast-layout.md](docs/toast-layout.md). Trạng thái hợp nhất và giới hạn xác minh: [docs/merge-ui-line.md](docs/merge-ui-line.md).
 
 ## Thông số & benchmark

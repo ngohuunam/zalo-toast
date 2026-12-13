@@ -2,6 +2,81 @@ use super::*;
 use cpui::{Context, Offscreen};
 use zrust_notify_cpui::cards::REACTION_ICONS;
 
+#[test]
+fn pinfilter_preferences_persist_without_saving_edited_credentials() {
+    let dir = std::env::temp_dir().join(format!("pinfilter-preferences-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(".env");
+    let mut saved = Settings::default();
+    saved.token = "synthetic-saved".into();
+    settings::save(&path, &saved).unwrap();
+    let mut app = popup().0;
+    app.env_path = Some(path.clone());
+    app.token = "synthetic-not-saved".into();
+    let id = app.popup_mgr.add(Message::display_only("a", "r", "R", "A", "hello", "", true, 1));
+    app.popup_mgr.set_pinned(id, true);
+    app.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+        enabled: true, keyword: "hello".into(), ..Default::default()
+    });
+    app.save_toast_preferences();
+    let loaded = settings::load(&path).unwrap().unwrap();
+    assert_eq!(loaded.token, "synthetic-saved");
+    assert_eq!(loaded.pinned_conversations, app.popup_mgr.pinned_conversations());
+    assert!(loaded.toast_filter == app.popup_mgr.filter());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pinfilter_pinned_toast_stays_bright_sorted_and_unpin_resumes_deadline() {
+    let mgr = Manager::new(None);
+    let regular = mgr.add(Message::display_only("a", "normal", "Normal", "A", "hello", "", true, 1));
+    let pin = mgr.add(Message::display_only("a", "pin", "Pinned", "A", "hello", "", true, 1));
+    let now = Instant::now();
+    let mut stack = ToastStack::default();
+    stack.sync(&mgr.snapshot(), now, false);
+    mgr.set_pinned(pin, true);
+    stack.sync(&mgr.snapshot(), now, false);
+    assert_eq!(stack.items[0].card.id, pin);
+    let later = now + Duration::from_secs(60);
+    for toast in &mut stack.items { toast.interact(false, later); toast.visuals(later, false); }
+    assert!(!stack.items[0].dimmed(later));
+    assert_eq!(stack.width_dim(), 0.0);
+    assert!(stack.items.iter().find(|t| t.card.id == regular).unwrap().dimmed(later));
+    mgr.set_pinned(pin, false);
+    stack.sync(&mgr.snapshot(), later, false);
+    let unpinned = stack.items.iter().find(|t| t.card.id == pin).unwrap();
+    assert!(!unpinned.dimmed(later));
+    assert!(unpinned.dimmed(later + Duration::from_secs(8)));
+}
+
+#[test]
+fn pinfilter_history_rows_render_only_matches_and_restore_under_cap() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.add(Message::display_only("a", "room", "Room", "A", "needle visible", "", true, 1));
+    app.0.popup_mgr.add(Message::display_only("a", "room", "Room", "A", "secret filtered", "", true, 2));
+    app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+        enabled: true, keyword: "needle".into(), ..Default::default()
+    });
+    let mut context = static_context();
+    let mut target = cpui::Offscreen::new_transparent(380.0, 400.0, 1.0).unwrap();
+    for _ in 0..4 { context.frame(&mut target, &mut app); }
+    assert_eq!(app.0.popup_mgr.filtered_count(), 1);
+    assert!(app.0.message_rows.contains_key(&(id, 0)));
+    assert!(!app.0.message_rows.contains_key(&(id, 1)));
+    let tree = context.accessibility();
+    assert!(tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|v| v.contains("needle visible"))));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.value().is_some_and(|v| v.contains("secret filtered"))));
+    for i in 0..7 {
+        app.0.popup_mgr.add(Message::display_only("a", &format!("hidden-{i}"), "Hidden", "A", "hidden", "", true, 3));
+    }
+    app.0.popup_mgr.set_filter(Default::default());
+    for _ in 0..4 { context.frame(&mut target, &mut app); }
+    assert_eq!(app.0.popup_mgr.snapshot().len(), 5);
+    assert_eq!(app.0.toasts.items.len(), 5);
+    assert_eq!(app.0.popup_mgr.overflow(), 3);
+    assert_eq!(app.0.popup_mgr.filtered_count(), 0);
+}
+
 fn hover_message_row(
     app: &mut Popup,
     context: &mut Context,
@@ -1584,6 +1659,10 @@ fn static_context() -> Context {
 /// Let last-frame measurements and native size requests settle, as the real
 /// window runner does. Keep the same Context so widget IDs/layout survive.
 fn settle(app: &mut Popup, context: &mut Context) -> Offscreen {
+    #[cfg(not(windows))]
+    {
+        app.0.monitor = winutil::OFFSCREEN_MONITOR.into();
+    }
     // A click may already have emitted the resize request. Keep that native
     // window size when settling the next frames rather than reverting to 240.
     let mut size = if app.0.popup_size.0 > 0.0 {
@@ -5648,6 +5727,7 @@ fn form_picker_loads_selected_file_and_preserves_form_on_cancel_or_errors() {
         thread: "selected-conversation".to_string(),
         trust_http: true,
         monitor: r"\\.\DISPLAY2".to_string(),
+        ..Settings::default()
     };
     std::fs::remove_file(&selected).unwrap();
     settings::save(&selected, &chosen).unwrap();

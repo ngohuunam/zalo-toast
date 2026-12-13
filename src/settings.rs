@@ -4,14 +4,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::cards::ToastFilter;
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 8] = [
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
     "ZRUST_NOTIFY_ACCOUNT_ID",
     "ZRUST_NOTIFY_CONVERSATION_ID",
     "ZRUST_NOTIFY_TRUST_PRIVATE_HTTP",
     "ZRUST_NOTIFY_MONITOR",
+    "ZRUST_NOTIFY_PINNED_CONVERSATIONS",
+    "ZRUST_NOTIFY_TOAST_FILTER",
 ];
 
 // Deliberately no Debug: credentials must not end up in diagnostics.
@@ -23,6 +26,8 @@ pub struct Settings {
     pub thread: String,
     pub trust_http: bool,
     pub monitor: String,
+    pub pinned_conversations: Vec<String>,
+    pub toast_filter: ToastFilter,
 }
 
 impl Default for Settings {
@@ -34,6 +39,8 @@ impl Default for Settings {
             thread: String::new(),
             trust_http: false,
             monitor: String::new(),
+            pinned_conversations: Vec::new(),
+            toast_filter: ToastFilter::default(),
         }
     }
 }
@@ -127,6 +134,10 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
                 }
             }
             "ZRUST_NOTIFY_MONITOR" => settings.monitor = decoded,
+            "ZRUST_NOTIFY_PINNED_CONVERSATIONS" => settings.pinned_conversations = serde_json::from_str(&decoded)
+                .map_err(|_| ".env có cấu hình ghim không hợp lệ; không nạp hoặc ghi đè.")?,
+            "ZRUST_NOTIFY_TOAST_FILTER" => settings.toast_filter = serde_json::from_str(&decoded)
+                .map_err(|_| ".env có cấu hình lọc không hợp lệ; không nạp hoặc ghi đè.")?,
             _ => unreachable!(),
         }
     }
@@ -178,6 +189,8 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         output.push('\n');
     }
     let http = settings.trust_http.to_string();
+    let pins = serde_json::to_string(&settings.pinned_conversations).map_err(|_| "Không mã hóa được cấu hình ghim.")?;
+    let filter = serde_json::to_string(&settings.toast_filter).map_err(|_| "Không mã hóa được cấu hình lọc.")?;
     for (key, value) in KEYS.iter().zip([
         settings.node_url.as_str(),
         settings.token.as_str(),
@@ -185,6 +198,8 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         settings.thread.as_str(),
         http.as_str(),
         settings.monitor.as_str(),
+        pins.as_str(),
+        filter.as_str(),
     ]) {
         output.push_str(&format!("{}={}\n", key, quoted(value)));
     }
@@ -221,3 +236,5 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests;
+
+

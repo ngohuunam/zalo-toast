@@ -579,11 +579,11 @@ impl Toast {
     }
 
     pub fn dimmed(&self, now: Instant) -> bool {
-        !self.expanded && self.dim_at.is_some_and(|at| now >= at)
+        !self.card.pinned && !self.expanded && self.dim_at.is_some_and(|at| now >= at)
     }
 
     pub fn interact(&mut self, hovered: bool, now: Instant) {
-        if hovered || self.expanded {
+        if hovered || self.expanded || self.card.pinned {
             self.dim_at = None;
         } else if self.dim_at.is_none() {
             self.dim_at = Some(now + LEAVE_BRIGHT);
@@ -623,7 +623,7 @@ impl ToastStack {
             return 0.0;
         }
         self.items.iter().fold(1.0f32, |dim, toast| {
-            let shown = if toast.expanded || !toast.card.draft.is_empty() {
+            let shown = if toast.card.pinned || toast.expanded || !toast.card.draft.is_empty() {
                 0.0
             } else {
                 toast.dim.as_ref().map_or(0.0, |dim| dim.shown)
@@ -710,7 +710,7 @@ impl ToastStack {
         for toast in &mut self.items {
             if let Some(card) = cards.iter().find(|c| c.id == toast.card.id) {
                 if card.message_count != toast.card.message_count {
-                    toast.dim_at = Some(now + ARRIVAL_BRIGHT);
+                    toast.dim_at = if card.pinned { None } else { Some(now + ARRIVAL_BRIGHT) };
                     if paused {
                         toast.pending_bright = Some((ARRIVAL_BRIGHT, counting));
                     }
@@ -724,6 +724,10 @@ impl ToastStack {
                 // Delivery never opens reading or a composer.
                 if card.status == super::CardStatus::Sending {
                     toast.focus_editor = false;
+                }
+                if toast.card.pinned != card.pinned {
+                    toast.dim_at = if card.pinned { None } else { Some(now + ARRIVAL_BRIGHT) };
+                    toast.dim = Some(Transition::new(0.0, now));
                 }
                 toast.card = card.clone();
                 toast.exit = None;
@@ -745,7 +749,7 @@ impl ToastStack {
                     expanded: false,
                     read_messages: Vec::new(),
                     block_read_gesture: false,
-                    dim_at: Some(now + ARRIVAL_BRIGHT),
+                    dim_at: if card.pinned { None } else { Some(now + ARRIVAL_BRIGHT) },
                     focus_editor: false,
                     compact_history_height: 0.0,
                     content_height: 0.0,
@@ -755,6 +759,8 @@ impl ToastStack {
                 });
             }
         }
+        // Match the manager's pinned-first order after toggles and arrivals.
+        self.items.sort_by_key(|toast| (!toast.card.pinned, cards.iter().position(|card| card.id == toast.card.id).unwrap_or(usize::MAX)));
     }
 }
 
