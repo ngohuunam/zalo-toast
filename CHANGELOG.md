@@ -1,8 +1,87 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.13** theo Cargo.toml; mục release tương ứng chưa đồng nghĩa với việc đã tag/phát hành. Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.23** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
+
+## [0.1.23] — 2026-12-12
+
+### Fixed — nhóm khóa hết cold-miss can_reply + CPUI 0.3.0 (tag `v0.1.23`, commit `048d6031`)
+
+- **can_reply chủ động hỏi node:** tin đầu của kết nối mới trong nhóm khóa không còn fail-open chờ advisory bất đồng bộ — client hỏi `POST /v1/accounts/{id}/interaction-state` (zrust 0.27.0) khi advisory chưa biết; `can_reply=false` ẩn react/reply và đóng composer đang mở. Regression: hai tin lạnh trong nhóm khóa, hover tin đầu không có nút/composer.
+- **CPUI 0.3.0:** tray + single-instance qua `cpui-desktop` (thay Win32 tự viết; balloon giữ đường Win32 tối thiểu vì crate chưa có API balloon/badge), phím tắt toàn cục Ctrl+Shift+Space / Ctrl+Shift+M (mute), tooltip 320px, progress cho media/updater, xem ảnh floating panel (Esc đóng), steps cho QR login, kéo-thả file/text vào composer, font inheritance. Headless test `cpui-test` cho các luật overlay/can_reply/composer.
+- Giới hạn ghi rõ: nghiệm thu Windows thật vẫn của chủ sở hữu; commit message release bản này và 0.1.22 bị tái dùng nguyên văn của 0.1.21 (lỗi quy trình, nội dung mục này lấy từ diff tag).
+
+## [0.1.22] — 2026-12-12
+
+### Added — load ảnh trong toast, luật 21 (tag `v0.1.22`, commit `6ac49ad9`)
+
+- Thumbnail ảnh trong card: chiều cao trần, giữ chỗ theo tỉ lệ khung hình nên tải xong không reflow, lazy load, cache phiên, placeholder + trạng thái lỗi rõ ràng không vỡ layout.
+- Click ảnh xem lớn trong card, Esc đóng; thu nhỏ sau 7 giây về một dòng mô tả. Nhóm khóa xem ảnh được nhưng không react/reply.
+- Ảnh lấy trực tiếp từ CDN Zalo qua `media.href` (https, không gửi Bearer tới CDN, trần 8MB).
+
+## [0.1.21] — 2026-12-12
+
+### Fixed — overlay không vẽ lên header, luật 18/19/20 (tag `v0.1.21`, commit `d5dbdb9c`)
+
+- Cụm nút hover + picker reaction clip/clamp/flip trong BODY của card dưới header, không bao giờ giao header; tin bị header che thì ẩn nút/picker (luật 18).
+- Card ngắn một dòng: picker chồng text trong body tạm thời như tooltip, không giãn card (luật 19).
+- History mở rộng mở ở đuôi tin mới nhất (luật 20); hover chuyển nút theo hàng dưới con trỏ; hàng fulltext khổng lồ giữ nút trong body.
+- CI xanh lib 151 + app 137.
+
+## [0.1.20] — 2026-12-11
+
+### Changed — tách đọc/trả lời + composer thanh gọn, luật 16/17 (tag `v0.1.20`, commit `d40a0de3`)
+
+- Click thân tin mở rộng đọc tại chỗ (toàn văn, cuộn trong card, easing), không mở composer; chỉ nút reply overlay mới mở composer. Esc/click ngoài đóng composer trước, gấp đọc sau.
+- Composer thiết kế lại thành footer thanh gọn 2 dòng dưới history: quote chip một dòng có nút hủy, input + nút gửi cùng hàng cùng chiều cao, tin gốc hiện phía trên không reflow, trượt+mờ khi mở/đóng, input tối đa 3 dòng rồi cuộn trong.
+- CI xanh lib 151 + app 130; nghiệm thu hình ảnh Windows chờ chủ sở hữu.
+
+## [0.1.19] — 2026-12-11
+
+### Fixed — updater retry khi body treo (tag `v0.1.19`, commit `7df446ab`)
+
+- Kiểm tra cập nhật có thể chết `read/body TimedOut` khi body treo hoặc bị cắt: thêm một lần retry có giới hạn trên kết nối mới cho lỗi transient TimedOut/UnexpectedEof, lỗi kèm telemetry framing/nhận/thiếu/thời gian, kiểm deadline trong lúc tải, ngân sách toàn thao tác 120 giây.
+- Nguyên nhân gốc trên đường mạng của chủ sở hữu vẫn chưa xác nhận — ghi rõ, không kết luận.
+
+## [0.1.18] — 2026-12-11
+
+### Fixed — advisory can_reply tươi cho nhóm khóa (tag `v0.1.18`, commit `2dfda58c`)
+
+- Card nhóm khóa có thể giữ nút react/reply vì advisory `can_reply` bị ghim vào envelope lúc tin đến: tin đầu cold-miss fail-open vĩnh viễn. Nay replay có advisory tường minh cập nhật card đang hiển thị, manager cache advisory theo hội thoại cho card hiện tại và tương lai (chưa biết vẫn fail-open — giới hạn này đóng ở 0.1.23).
+- CI xanh lib 130 + app 119.
+
+## [0.1.17] — 2026-12-11
+
+### Fixed — picker căn giữa icon + hàng tin gọn (tag `v0.1.17`, commit `01becabf`)
+
+- Icon picker reaction căn giữa trong ô đều 30px (spacing picker-local 0 + căn giữa hai trục; padding nút Medium của CPUI từng bóp nội dung còn 2px). Picker clamp vào giao card∩viewport và lật theo rect hàng đầy đủ nên không che dòng tin đang hover.
+- Nhịp hàng tin 40px → 26px (line-height 22px ở font 17, gap 4).
+- CI xanh engine 121 + app 116.
+
+## [0.1.16] — 2026-12-11
+
+### Changed — overlay nổi toàn bộ + reply mention + updater rõ lỗi (tag `v0.1.16`, commit `65a95bb6`)
+
+- Nút react/reply khi hover, picker reaction và composer reply là overlay nổi thuần: không tăng chiều cao hàng, không reflow text, neo dòng đầu, easing, clamp/flip viewport.
+- Reply nhóm kèm quote và mention chủ tin. Lỗi updater nêu đúng GitHub và giai đoạn hỏng thay vì đổ cho node; status/redirect xử lý trước body.
+- Viewport history đo qua flow wrapper (scroll rect CPUI không đăng ký).
+- CI xanh engine 121 + app 108.
+
+## [0.1.15] — 2026-12-11
+
+### Fixed — reconnect vô hạn + khoảng cách dòng + can_reply client (tag `v0.1.15`, commit `adb499d3`)
+
+- Vòng reconnect client từng hữu hạn (MAX_RECONNECTS=8): mất link quá 8 lần thử là chết hẳn tới khi nối tay. Nay reconnect vô hạn có backoff; thăm dò 60 giây hồi sinh được worker đã chết.
+- Nhịp hàng tin 46px (lane hành động 40px + gap 6px, hồi quy đợt HF) được rút gọn.
+- Phía client xử lý advisory `can_reply=false` của nhóm khóa (ẩn react/reply/composer) thay vì fail-open như trước.
+
+## [0.1.14] — 2026-12-10
+
+### Fixed — chiều cao card/hover jitter, kèm probe chẩn đoán (tag `v0.1.14`, commit `ad619b46`)
+
+- Đợt HF sửa hover jitter: nút react/reply hiện khi hover không còn làm card nhảy chiều cao giật cục, chuyển động kích thước có easing, neo dòng đầu.
+- Tag đặt trên commit probe chẩn đoán `card_height` (đo 274.63px so với kỳ vọng 257.5px, +17.13px) dùng hook `cfg(test)` in số layout/animation trung gian trên CI Windows; không đổi logic production, assertion giữ nguyên. Ghi rõ để không hiểu nhầm bản này là bản sửa cuối của `card_height`.
 
 ## [0.1.13] — 2026-12-10
 
