@@ -31,7 +31,14 @@ jobs:
         run: |
           SHA=$(git ls-remote https://github.com/DEEIX-AI/cpui.git HEAD | cut -f1)
           SHORT=$(echo "$SHA" | cut -c1-7)
-          CUR=$(grep -oE 'DEEIX-AI/cpui", rev = "[0-9a-f]+"' Cargo.toml | grep -oE '[0-9a-f]{40}')
+          REVS=$(grep -oE 'DEEIX-AI/cpui", rev = "[0-9a-f]+"' Cargo.toml | grep -oE '[0-9a-f]{40}' | sort -u)
+          COUNT=$(printf '%s\n' "$REVS" | grep -c .)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::CPUI revs in Cargo.toml diverge ($COUNT distinct revs), refusing to bump:"
+            printf '%s\n' "$REVS"
+            exit 1
+          fi
+          CUR=$REVS
           echo "short=$SHORT" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "cur=$CUR" >> "$GITHUB_OUTPUT"
@@ -41,8 +48,12 @@ jobs:
         if: steps.rel.outputs.needed == 'true'
         shell: bash
         run: |
-          sed -i "s/rev = \"${{ steps.rel.outputs.cur }}\"/rev = \"${{ steps.rel.outputs.sha }}\"/" Cargo.toml
-          cargo update -p cpui
+          sed -i "s/rev = \"${{ steps.rel.outputs.cur }}\"/rev = \"${{ steps.rel.outputs.sha }}\"/g" Cargo.toml
+          if grep -q 'rev = "${{ steps.rel.outputs.cur }}"' Cargo.toml; then
+            echo "::error::old CPUI rev still present in Cargo.toml after sed"
+            exit 1
+          fi
+          cargo update -p cpui -p cpui-desktop -p cpui-test -p cpui-icons -p cpui-render
       - name: Test
         if: steps.rel.outputs.needed == 'true'
         id: test
