@@ -5111,37 +5111,119 @@ fn bulk_hover_restores_each_deadline_and_expanded_state_after_two_seconds() {
 fn bulk_hover_freezes_partial_fade_height_entry_and_exit_without_losing_their_phase() {
     let mgr = Manager::new(None);
     let id = mgr.show_demo();
-    mgr.show_demo();
+    let entry_id = mgr.show_demo();
     let start = Instant::now();
     let mut stack = ToastStack::default();
     stack.sync(&mgr.snapshot(), start, true);
-    stack.items[0].content_height = 100.0;
-    stack.items[0].visuals(start, true);
-    stack.items[0].content_height = 300.0;
-    stack.items[0].dim_at = Some(start);
+    let first = stack
+        .items
+        .iter_mut()
+        .find(|toast| toast.card.id == id)
+        .unwrap();
+    first.content_height = 100.0;
+    first.visuals(start, true);
+    first.content_height = 300.0;
+    first.dim_at = Some(start);
     mgr.dismiss(id);
     stack.sync(&mgr.snapshot(), start + Duration::from_millis(15), true);
-    stack.items[0].visuals(start + Duration::from_millis(15), true);
+    stack
+        .items
+        .iter_mut()
+        .find(|toast| toast.card.id == id)
+        .unwrap()
+        .visuals(start + Duration::from_millis(15), true);
     let pause = start + Duration::from_millis(45);
-    let before = stack.items[0].visuals(pause, true);
-    let entry = stack.items[1].progress(pause, true);
+    let before = stack
+        .items
+        .iter_mut()
+        .find(|toast| toast.card.id == id)
+        .unwrap()
+        .visuals(pause, true);
+    let entry = stack
+        .items
+        .iter()
+        .find(|toast| toast.card.id == entry_id)
+        .unwrap()
+        .progress(pause, true);
     assert!(before.0 > 0.0 && before.0 < 1.0);
     assert!(before.1 > 100.0 && before.1 < 300.0);
-    let exit = stack.items[0].progress(pause, true);
+    let exit = stack
+        .items
+        .iter()
+        .find(|toast| toast.card.id == id)
+        .unwrap()
+        .progress(pause, true);
     assert!(exit > 0.0 && exit < 1.0);
     stack.bulk_hover(true, pause);
     stack.sync(&mgr.snapshot(), start + Duration::from_secs(10), true);
     let frozen = stack.time(start + Duration::from_secs(10));
-    assert_eq!(stack.items[0].visuals(frozen, true), before);
-    assert_eq!(stack.items[1].progress(frozen, true), entry);
-    assert_eq!(stack.items[0].progress(frozen, true), exit);
+    assert_eq!(
+        stack
+            .items
+            .iter_mut()
+            .find(|toast| toast.card.id == id)
+            .unwrap()
+            .visuals(frozen, true),
+        before
+    );
+    assert_eq!(
+        stack
+            .items
+            .iter()
+            .find(|toast| toast.card.id == entry_id)
+            .unwrap()
+            .progress(frozen, true),
+        entry
+    );
+    assert_eq!(
+        stack
+            .items
+            .iter()
+            .find(|toast| toast.card.id == id)
+            .unwrap()
+            .progress(frozen, true),
+        exit
+    );
     stack.bulk_hover(false, start + Duration::from_secs(10));
     let restored = start + Duration::from_secs(12);
     stack.sync(&mgr.snapshot(), restored, true);
-    assert_eq!(stack.items[0].visuals(restored, true), before);
-    assert!((stack.items[0].progress(restored, true) - exit).abs() < 0.0001);
-    assert!((stack.items[1].progress(restored, true) - entry).abs() < 0.0001);
-    let after = stack.items[0].visuals(restored + Duration::from_millis(16), true);
+    assert_eq!(
+        stack
+            .items
+            .iter_mut()
+            .find(|toast| toast.card.id == id)
+            .unwrap()
+            .visuals(restored, true),
+        before
+    );
+    assert!(
+        (stack
+            .items
+            .iter()
+            .find(|toast| toast.card.id == id)
+            .unwrap()
+            .progress(restored, true)
+            - exit)
+            .abs()
+            < 0.0001
+    );
+    assert!(
+        (stack
+            .items
+            .iter()
+            .find(|toast| toast.card.id == entry_id)
+            .unwrap()
+            .progress(restored, true)
+            - entry)
+            .abs()
+            < 0.0001
+    );
+    let after = stack
+        .items
+        .iter_mut()
+        .find(|toast| toast.card.id == id)
+        .unwrap()
+        .visuals(restored + Duration::from_millis(16), true);
     assert!(after.0 > before.0 && after.1 > before.1);
     stack.sync(&mgr.snapshot(), restored + toast::EXIT, true);
     assert_eq!(stack.items.len(), 1);
@@ -5229,7 +5311,12 @@ fn bulk_hover_respects_manager_cap_without_accumulating_new_frozen_exits() {
     stack.sync(&mgr.snapshot(), start + Duration::from_millis(20), true);
     assert_eq!(stack.items.len(), 6);
     let pause = start + Duration::from_millis(30);
-    let exit = stack.items[0].progress(pause, true);
+    let exit = stack
+        .items
+        .iter()
+        .find(|toast| toast.card.id == ids[0])
+        .unwrap()
+        .progress(pause, true);
     stack.bulk_hover(true, pause);
     for i in 0..50 {
         mgr.show_demo();
@@ -5242,17 +5329,47 @@ fn bulk_hover_respects_manager_cap_without_accumulating_new_frozen_exits() {
             6,
             "only the pre-pause exit may remain beside the 5 active cards"
         );
-        assert_eq!(stack.items[0].card.id, ids[0]);
-        assert_eq!(stack.items[0].progress(stack.time(now), true), exit);
-        assert!(stack.items[1..]
+        let count_id = |id| stack.items.iter().filter(|toast| toast.card.id == id).count();
+        assert_eq!(count_id(ids[0]), 1, "expected exactly one frozen exit");
+        for card in &cards {
+            assert_ne!(card.id, ids[0]);
+            assert_eq!(
+                count_id(card.id),
+                1,
+                "expected one active card for ID {}",
+                card.id
+            );
+        }
+        assert_eq!(
+            stack
+                .items
+                .iter()
+                .find(|toast| toast.card.id == ids[0])
+                .unwrap()
+                .progress(stack.time(now), true),
+            exit
+        );
+        assert!(stack
+            .items
             .iter()
+            .filter(|toast| toast.card.id != ids[0])
             .all(|t| cards.iter().any(|c| c.id == t.card.id)));
     }
     assert_eq!(mgr.overflow(), 50);
     stack.bulk_hover(false, start + Duration::from_secs(100));
     let restore = start + Duration::from_secs(102);
     stack.sync(&mgr.snapshot(), restore, true);
-    assert!((stack.items[0].progress(restore, true) - exit).abs() < 0.0001);
+    assert!(
+        (stack
+            .items
+            .iter()
+            .find(|toast| toast.card.id == ids[0])
+            .unwrap()
+            .progress(restore, true)
+            - exit)
+            .abs()
+            < 0.0001
+    );
     stack.sync(&mgr.snapshot(), restore + toast::EXIT, true);
     assert_eq!(stack.items.len(), 5);
 }
@@ -5472,8 +5589,21 @@ impl App for MainForm {
 
 #[test]
 fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_message() {
+    const FILTER_KEYWORD: &str = "filter-keyword-fixture";
+    const FILTER_CONVERSATION: &str = "filter-conversation-fixture";
+    const FILTER_ACCOUNT: &str = "filter-account-fixture";
+
     for with_message in [false, true] {
         let mut popup = popup();
+        popup
+            .0
+            .popup_mgr
+            .set_filter(zrust_notify_cpui::cards::ToastFilter {
+                enabled: false,
+                keyword: FILTER_KEYWORD.into(),
+                conversation: FILTER_CONVERSATION.into(),
+                account: FILTER_ACCOUNT.into(),
+            });
         let id = if with_message {
             let id = popup.0.popup_mgr.show_demo();
             popup.0.popup_mgr.set_draft(id, "popup-only draft");
@@ -5500,25 +5630,57 @@ fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_mes
             .filter(|(_, node)| {
                 matches!(
                     node.role(),
-                    cpui::accesskit::Role::TextInput | cpui::accesskit::Role::MultilineTextInput | cpui::accesskit::Role::PasswordInput
+                    cpui::accesskit::Role::TextInput
+                        | cpui::accesskit::Role::MultilineTextInput
+                        | cpui::accesskit::Role::PasswordInput
                 )
             })
             .map(|(_, node)| node)
             .collect();
-        assert_eq!(inputs.len(), 4, "only connection inputs remain");
+        assert_eq!(
+            inputs.len(),
+            7,
+            "three toast-filter and four connection inputs remain"
+        );
         assert_eq!(
             inputs
                 .iter()
                 .filter(|node| node.role() == cpui::accesskit::Role::PasswordInput)
                 .count(),
             1,
-            "connection token remains hidden"
+            "exactly the connection token is a password input"
         );
-        for expected in [&app.0.node_url, &app.0.account, &app.0.thread] {
-            assert!(inputs
+        assert_eq!(
+            inputs
                 .iter()
-                .any(|node| node.value() == Some(expected.as_str())));
+                .filter(|node| node.role() == cpui::accesskit::Role::TextInput)
+                .count(),
+            6,
+            "filter and non-secret connection fields remain ordinary inputs"
+        );
+        for expected in [
+            FILTER_KEYWORD,
+            FILTER_CONVERSATION,
+            FILTER_ACCOUNT,
+            app.0.node_url.as_str(),
+            app.0.account.as_str(),
+            app.0.thread.as_str(),
+        ] {
+            assert_eq!(
+                inputs
+                    .iter()
+                    .filter(|node| node.value() == Some(expected))
+                    .count(),
+                1,
+                "expected exactly one main-window input for {expected:?}"
+            );
         }
+        assert!(
+            inputs
+                .iter()
+                .all(|node| node.value() != Some(app.0.token.as_str())),
+            "connection token value must not be exposed in accessibility"
+        );
         for (_, node) in &tree.nodes {
             for text in [node.label(), node.value()].into_iter().flatten() {
                 assert!(
