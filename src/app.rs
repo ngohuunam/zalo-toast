@@ -3077,7 +3077,9 @@ impl NotifyApp {
         // Attach only to measured history. Keep the control outside scroll flow
         // and independent of reply permissions, including locked groups.
         self.image_toggle_rects.remove(&card.id);
+        // Keep text-only history clear for body clicks and wheel scrolling.
         let image_bounds = next_picker_card_rect.zip(next_history_rect)
+            .filter(|_| card.messages.iter().any(|message| message.media.is_some()))
             .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
         if let Some((x, y, w, h)) = image_bounds {
             let width = 124.0;

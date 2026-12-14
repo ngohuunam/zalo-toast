@@ -28,11 +28,17 @@ fn imgview_a_seed() {
         href: "https://example.invalid/imgview-a.png".into(),
         thumb: String::new(), width: 400, height: 200,
     };
-    TOAST_IMAGES.with(|images| {
-        let mut images = images.borrow_mut();
+    TOAST_IMAGES.with(|slot| {
+        let mut images = ToastImages::default();
+        images.cache.set_viewer(Some(&media.href));
+        images.viewer_owner = "imgview-a".into();
+        images.cache.request_gated(
+            &media.href, MediaVariant::Full, true, &images.viewer_owner, false, true,
+        );
         images.full = Some(
             Bitmap::from_rgba(4, 2, vec![255; 32]).unwrap());
         images.viewer = Some(media);
+        slot.replace(images);
     });
 }
 

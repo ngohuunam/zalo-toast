@@ -103,7 +103,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 Mặc định, ứng dụng chỉ hiện khung giữ chỗ và không gửi yêu cầu tải ảnh qua mạng. Bấm **Tải** để tải riêng ảnh đó một lần. Thao tác này vẫn giữ **Tự tải ảnh** ở trạng thái tắt.
 
-Bật **Tự tải ảnh** ngay trên thẻ để tải các ảnh còn thiếu và tự tải ảnh khi thẻ hiện lần sau. Tắt tùy chọn để hủy ngay các lượt tải đang chờ của riêng hội thoại đó. Bạn có thể đổi tùy chọn cả trong nhóm khóa.
+Nút **Tự tải ảnh** chỉ hiện khi lịch sử trên thẻ có ít nhất một tin nhắn chứa nội dung đa phương tiện. Bật **Tự tải ảnh** ngay trên thẻ để tải các ảnh còn thiếu và tự tải ảnh khi thẻ hiện lần sau. Tắt tùy chọn để hủy ngay các lượt tải đang chờ của riêng hội thoại đó. Bạn có thể đổi tùy chọn cả trong nhóm khóa.
 
 Ứng dụng tự lưu ngay lựa chọn cho từng tài khoản và hội thoại vào `image-prefs.json` cạnh `.env`. Khi khởi động lại, ứng dụng khôi phục lựa chọn đã lưu. Nếu tệp hỏng, ứng dụng báo lỗi và tắt tự tải.
 

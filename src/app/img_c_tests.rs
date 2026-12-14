@@ -163,9 +163,7 @@ impl App for ImgCSlot {
 #[test]
 fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
     let media = img_c_media();
-    TOAST_IMAGES.with(|images| {
-        images.borrow_mut().bitmaps.remove(&media.thumb);
-    });
+    TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
     let mut app = ImgCSlot {
         media: media.clone(),
         height: 0.0,
@@ -180,10 +178,9 @@ fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
     // Decoder dimensions deliberately differ: decoded content may not resize slot.
     let bitmap = Bitmap::from_rgba(2, 1, vec![255u8; 8]).unwrap();
     TOAST_IMAGES.with(|images| {
-        images
-            .borrow_mut()
-            .bitmaps
-            .insert(media.thumb.clone(), bitmap);
+        let mut images = images.borrow_mut();
+        images.cache.request_gated(&media.thumb, MediaVariant::Thumbnail, true, "test", false, true);
+        images.bitmaps.insert(media.thumb.clone(), bitmap);
     });
     for _ in 0..4 {
         context.frame(&mut target, &mut app);
@@ -192,22 +189,24 @@ fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
     assert!(context.accessibility().nodes.iter().any(|(_, node)| {
         node.role() == cpui::accesskit::Role::Image && node.label() == Some("Ảnh — bấm để xem lớn")
     }));
-    TOAST_IMAGES.with(|images| {
-        images.borrow_mut().bitmaps.remove(&media.thumb);
-    });
+    TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
 }
 
 #[test]
 fn img_c_locked_group_body_opens_viewer_without_reply_or_react() {
     let mut app = popup();
     let mut source = fields_restricted("");
+    source.account = "img-c-account".into();
+    source.conversation_id = "locked".into();
     source.is_group = true;
     source.media = Some(img_c_media());
+    let (conversation, _) = image_identity(&source);
+    app.0.image_prefs.set(&source.account, &conversation, true).unwrap();
     let id = app.0.popup_mgr.add(source);
     let bitmap = Bitmap::from_rgba(2, 1, vec![255u8; 8]).unwrap();
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
-        images.viewer = None;
+        *images = ToastImages::default();
         images.bitmaps.insert(img_c_media().thumb, bitmap);
     });
     let mut context = static_context();
@@ -225,11 +224,7 @@ fn img_c_locked_group_body_opens_viewer_without_reply_or_react() {
     assert!(!app.0.composer_open.contains(&id));
     assert!(!app.0.reaction_pickers.contains_key(&id));
     assert!(!app.0.toasts.items[0].expanded);
-    TOAST_IMAGES.with(|images| {
-        let mut images = images.borrow_mut();
-        images.viewer = None;
-        images.bitmaps.remove(&img_c_media().thumb);
-    });
+    TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
 }
 
 #[test]

@@ -7,7 +7,7 @@
 ## Tự tải ảnh theo hội thoại — Unreleased (imgbudget-c)
 
 - **Tự tải ảnh** mặc định tắt. Mỗi ảnh chưa tải chỉ hiện khung giữ chỗ và nút **Tải**. Ứng dụng không gửi yêu cầu mạng để tải ảnh cho đến khi người dùng bấm **Tải** hoặc bật tự tải. Mỗi lần bấm chỉ tải ảnh đã chọn một lần và giữ nguyên tùy chọn.
-- Nút bật/tắt nằm trên lớp phủ của thẻ, không làm dịch chuyển nội dung hay che tiêu đề. Nhóm khóa vẫn cho đổi tùy chọn xem ảnh và giữ nguyên giới hạn tương tác.
+- Nút **Tự tải ảnh** chỉ hiện khi lịch sử trên thẻ có ít nhất một tin nhắn chứa nội dung đa phương tiện. Nút bật/tắt nằm trên lớp phủ của thẻ, không làm dịch chuyển nội dung hay che tiêu đề. Nhóm khóa vẫn cho đổi tùy chọn xem ảnh và giữ nguyên giới hạn tương tác.
 - Khi bật, ứng dụng bắt đầu tải ảnh chưa tải trên thẻ đang mở và tự tải khi thẻ hiện lần sau. Khi tắt, ứng dụng hủy ngay các yêu cầu đang chờ của riêng hội thoại đó.
 - Ứng dụng dùng khóa ổn định gồm định danh tài khoản và hội thoại, không dùng tên hiển thị. Mỗi thay đổi được ghi nguyên tử ngay vào `image-prefs.json` cạnh `.env` và được nạp lại khi khởi động. Nếu tệp hỏng, ứng dụng báo rõ lỗi và tắt tự tải theo mặc định.
 
