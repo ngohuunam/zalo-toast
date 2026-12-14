@@ -16,6 +16,11 @@ pub struct Contact {
 }
 
 impl Contact {
+    pub fn popup_key(&self) -> String {
+        let kind = if self.is_group { "group" } else { "direct" };
+        format!("{kind}:{}", self.conversation_id)
+    }
+
     pub fn label(&self) -> String {
         let kind = if self.is_group { "Nhóm" } else { "Cá nhân" };
         let lock = match self.can_reply {

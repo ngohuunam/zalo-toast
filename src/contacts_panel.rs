@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAP
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::contacts::{Contact, Directory};
+use crate::image_prefs::ImagePrefs;
 use crate::contacts_dock::{Dock, Placement, WorkArea};
 use crate::winutil::wide;
 
@@ -24,11 +25,14 @@ type Select = Arc<dyn Fn(Contact) + Send + Sync>;
 struct Source {
     directory: Arc<Mutex<Directory>>,
     on_select: Select,
+    on_filter: Select,
+    filters: Arc<Mutex<ImagePrefs>>,
 }
 
 #[derive(Default)]
 pub struct Panel {
     worker: Option<Worker>,
+    filters: Arc<Mutex<ImagePrefs>>,
 }
 
 struct Worker {
@@ -37,14 +41,21 @@ struct Worker {
 }
 
 impl Panel {
+    pub fn set_filters(&self, prefs: &ImagePrefs) {
+        *self.filters.lock().unwrap_or_else(|e| e.into_inner()) = prefs.clone();
+    }
+
     pub fn open(
         &mut self,
         directory: Arc<Mutex<Directory>>,
         on_select: Select,
+        on_filter: Select,
     ) -> Result<(), String> {
         let source = Source {
             directory,
             on_select,
+            on_filter,
+            filters: self.filters.clone(),
         };
         if let Some(worker) = self.worker.take() {
             if worker.reopen.send(source).is_ok() {
@@ -133,6 +144,7 @@ fn last_error(operation: &str) -> String {
 struct Window {
     hwnd: HWND,
     header: HWND,
+    filter_mode: HWND,
     search: HWND,
     list: HWND,
     source: Source,
@@ -197,6 +209,7 @@ impl Window {
         let mut ui = Self {
             hwnd,
             header: null_mut(),
+            filter_mode: null_mut(),
             search: null_mut(),
             list: null_mut(),
             source,
@@ -235,6 +248,7 @@ impl Window {
             Ok(control)
         };
         ui.header = child("STATIC", "Danh bạ (0)  •  Tìm kiếm", 3, 0)?;
+        ui.filter_mode = child("BUTTON", "Bấm dòng để bật/tắt lọc", 4, BS_AUTOCHECKBOX as u32)?;
         ui.search = child("EDIT", "", SEARCH, WS_BORDER | ES_AUTOHSCROLL as u32)?;
         ui.list = child(
             "LISTBOX",
@@ -291,7 +305,11 @@ impl Window {
                     if let Some(contact) = self.rows.get(index).cloned() {
                         // Clear selection so the same item can be clicked again.
                         SendMessageW(self.list, LB_SETCURSEL, usize::MAX, 0);
-                        (self.source.on_select)(contact);
+                        if SendMessageW(self.filter_mode, BM_GETCHECK, 0, 0) == 1 {
+                            (self.source.on_filter)(contact);
+                        } else {
+                            (self.source.on_select)(contact);
+                        }
                     }
                 }
                 _ => {
@@ -368,7 +386,8 @@ impl Window {
         }
         if MoveWindow(self.header, x, 8, width, 18, 1) == 0
             || MoveWindow(self.search, x, 30, width, 25, 1) == 0
-            || MoveWindow(self.list, x, 62, width, (p.height - 70).max(0), 1) == 0
+            || MoveWindow(self.filter_mode, x, 59, width, 22, 1) == 0
+            || MoveWindow(self.list, x, 85, width, (p.height - 93).max(0), 1) == 0
         {
             return Err(last_error("MoveWindow"));
         }
@@ -393,7 +412,13 @@ impl Window {
             Err(TryLockError::Poisoned(_)) => return Err("Lỗi đọc danh bạ".into()),
         };
         self.next_refresh = self.start.elapsed().as_millis() as u64 + 500;
-        let labels: Vec<_> = rows.iter().map(Contact::label).collect();
+        let labels: Vec<_> = {
+            let filters = self.source.filters.lock().unwrap_or_else(|e| e.into_inner());
+            rows.iter().map(|contact| {
+                let state = if filters.enabled(&contact.account, &contact.popup_key()) { "Lọc bật" } else { "Lọc tắt" };
+                format!("[{state}] {}", contact.label())
+            }).collect()
+        };
         self.rows = rows;
         if labels == self.labels {
             return Ok(());

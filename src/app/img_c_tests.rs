@@ -1,5 +1,117 @@
 // Included in app::tests. Native UI tests require Windows; geometry is pure.
 
+
+#[test]
+fn img_c_inline_arrow_layout() {
+    let mut app = popup();
+    let mut source = fields_restricted("[Ảnh]");
+    source.account = "account".into();
+    source.conversation_id = "current".into();
+    source.conversation_name = "Tuyền khui bom ❤️".into();
+    source.sender = "Bich Tuyền Lê".into();
+    source.is_group = true;
+    let mut plain = popup();
+    let plain_id = plain.0.popup_mgr.add(source.clone());
+    let mut plain_context = static_context();
+    let _plain_target = settle(&mut plain, &mut plain_context);
+    let plain_row = plain.0.message_rows[&(plain_id, 0)];
+    let plain_card = plain.0.picker_card_rects[&plain_id];
+    source.media = Some(img_c_media());
+    source.media.as_mut().unwrap().thumb = "http://example.invalid/inline-error".into();
+    let (conversation, _) = image_identity(&source);
+    let id = app.0.popup_mgr.add(source);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for _ in 0..6 { context.frame(&mut target, &mut app); }
+    let layout = |app: &Popup| (
+        app.0.picker_card_rects[&id], app.0.history_viewports[&id],
+        app.0.message_rows[&(id, 0)], app.0.image_toggle_rects[&id],
+    );
+    let before = layout(&app);
+    let (card, history, row, arrow) = before;
+    let tree = context.accessibility();
+    let bounds = |label: &str| tree.nodes.iter().find(|(_, n)| n.label() == Some(label))
+        .unwrap().1.bounds().unwrap();
+    let pin = bounds("Ghim");
+    let load = bounds("↓");
+    let header = (card.0 + 10.0, card.1 + 10.0, card.2 - 20.0, CONTROL_HOVER_SIZE);
+    println!("header {header:?} card {card:?} plain {plain_card:?} history {history:?} row {row:?} plain row {plain_row:?} arrow {arrow:?} pin {pin:?} load {load:?}");
+    assert_eq!(plain_row.3, 22.0);
+    assert_eq!(row.3, plain_row.3);
+    assert_eq!(card.3, plain_card.3);
+    assert!(row.1 >= history.1 && row.1 >= header.1 + header.3);
+    assert!(arrow.0 > row.0 && arrow.0 + arrow.2 <= row.0 + row.2);
+    assert_eq!((arrow.1, arrow.3), (row.1, row.3));
+    assert_eq!((load.x0 as f32, load.y0 as f32, load.width() as f32, load.height() as f32), arrow);
+    assert!(pin.x0 >= header.0 as f64 && pin.y1 <= history.1 as f64);
+    assert_eq!(tree.nodes.iter().filter(|(_, n)| n.label() == Some("↓")).count(), 1);
+    assert!(tree.nodes.iter().all(|(_, n)| !matches!(n.label(), Some("Tự tải ảnh" | "Tải"))));
+    assert!(tree.nodes.iter().any(|(_, n)| n.label().or(n.value()).unwrap_or("").contains("[Ảnh]")));
+    hover_label(&mut app, &mut context, &mut target, "↓");
+    assert_eq!(layout(&app), before);
+    click_label(&mut app, &mut context, &mut target, "↓");
+    for _ in 0..4 { context.frame(&mut target, &mut app); }
+    assert_eq!(layout(&app), before);
+    assert!(!app.0.image_prefs.enabled("account", &conversation));
+    assert!(context.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("!")));
+    click_label(&mut app, &mut context, &mut target, "↓");
+    assert_eq!(layout(&app), before);
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+}
+
+#[test]
+fn img_c_two_message_long_title_header() {
+    let title = "Tuyền khui bom ❤️ nhóm chia sẻ hình ảnh gia đình và bạn bè cuối tuần";
+    let mut app = popup();
+    let mut first = Message::display_only("acct", "room", title, "Bich Tuyền Lê", "Chào", "text", true, 1);
+    first.interaction = fields_restricted("").interaction;
+    let id = app.0.popup_mgr.add(first);
+    let mut image = Message::display_only("acct", "room", title, "Bich Tuyền Lê", "[Ảnh]", "image", true, 2);
+    image.interaction = fields_restricted("").interaction;
+    image.media = Some(img_c_media());
+    assert_eq!(app.0.popup_mgr.add(image), id);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for pin in ["Ghim", "Bỏ ghim"] {
+        if pin == "Bỏ ghim" {
+            click_label(&mut app, &mut context, &mut target, "Ghim");
+        }
+        for expanded in [false, true] {
+            app.0.toasts.items[0].expanded = expanded;
+            target = settle(&mut app, &mut context);
+            let tree = context.accessibility();
+            let node = |name: &str| tree.nodes.iter().find(|(_, n)| {
+                n.label() == Some(name) || n.value() == Some(name)
+            });
+            assert_eq!(node("Thu nhỏ").is_some(), expanded);
+            let mut labels = vec![title, "2 tin"];
+            if expanded {
+                labels.push("Thu nhỏ");
+            }
+            labels.extend([pin, "✕"]);
+            let rects = labels.into_iter().map(|name| {
+                node(name).unwrap_or_else(|| panic!("missing {name}")).1.bounds().unwrap()
+            }).collect::<Vec<_>>();
+            let (x, y, w, _) = app.0.picker_card_rects[&id];
+            println!("expanded={expanded} title/count/{pin}/✕ {rects:?}");
+            let mut left = x + 10.0;
+            for rect in &rects {
+                assert!(rect.x0 as f32 >= left && rect.x1 > rect.x0, "{rect:?} after {left}");
+                assert!(rect.y0 as f32 >= y + 10.0 && rect.y1 > rect.y0);
+                assert!(rect.y1 as f32 <= y + 10.0 + CONTROL_HOVER_SIZE);
+                left = rect.x1 as f32;
+            }
+            assert!(left <= x + w - 10.0);
+            assert!(node("Tự tải ảnh").is_none());
+            assert!(rects[0].width() > 104.0, "{rects:?}");
+            let arrow = node("↓").unwrap().1.bounds().unwrap();
+            assert!(arrow.y0 >= (y + 10.0 + CONTROL_HOVER_SIZE) as f64);
+            assert_eq!(arrow.height(), 22.0);
+        }
+    }
+}
+
 fn img_c_media() -> zrust_notify_cpui::engine::Media {
     zrust_notify_cpui::engine::Media {
         href: "https://example.invalid/image.png".into(),
@@ -116,8 +228,14 @@ fn imgbudget_c_toggle_on_open_card_loads_then_cancels_only_its_queue() {
     assert!(app.0.image_toggle_rects.contains_key(&id));
     assert!(!app.0.image_prefs.enabled("account", &conversation));
     assert!(!cache.contains_variant(&current, Thumbnail));
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(!app.0.toasts.items[0].expanded);
+    assert!(TOAST_IMAGES.with(|images| images.borrow().viewer.is_none()));
 
-    click_label(&mut app, &mut context, &mut target, "Tự tải ảnh");
+    hover_label(&mut app, &mut context, &mut target, "↓");
+    context.input.secondary = true;
+    assert!(context.frame(&mut target, &mut app).open_windows.is_empty());
     context.frame(&mut target, &mut app);
     assert!(app.0.image_prefs.enabled("account", &conversation));
     // A missing entry also reports Loading, so require a real owner and key.
@@ -127,14 +245,22 @@ fn imgbudget_c_toggle_on_open_card_loads_then_cancels_only_its_queue() {
         assert!(matches!(cache.state_variant(url, Thumbnail), MediaState::Loading));
     };
     assert_queued(&current, &owner);
+    assert_eq!(app.0.message_rows[&(id, 0)].3, 22.0);
+    assert!(context.accessibility().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some("…")));
     cache.request_gated(&other, Thumbnail, true, &other_owner, true, false);
     assert_queued(&other, &other_owner);
 
-    click_label(&mut app, &mut context, &mut target, "Tự tải ảnh");
+    hover_label(&mut app, &mut context, &mut target, "↓");
+    context.input.secondary = true;
+    assert!(context.frame(&mut target, &mut app).open_windows.is_empty());
     context.frame(&mut target, &mut app);
     assert!(app.0.image_toggle_rects.contains_key(&id));
     assert!(!app.0.image_prefs.enabled("account", &conversation));
     assert!(!cache.contains_variant(&current, Thumbnail));
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(!app.0.toasts.items[0].expanded);
+    assert!(TOAST_IMAGES.with(|images| images.borrow().viewer.is_none()));
     assert!(!cache.is_authorized(&current, Thumbnail, &owner));
     assert_queued(&other, &other_owner);
     assert!(blockers.iter().all(|url| matches!(cache.state(url), MediaState::Loading)));
@@ -153,7 +279,7 @@ struct ImgCSlot {
 }
 impl App for ImgCSlot {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        let (_, response) = ui.column().w(300.0).children_with_response(|ui| {
+        let (_, response) = ui.column().w(300.0).gap(0.0).children_with_response(|ui| {
             toast_image_ui(ui, &self.media, false, "test", false);
         });
         self.height = response.rect().h;
@@ -161,7 +287,7 @@ impl App for ImgCSlot {
 }
 
 #[test]
-fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
+fn img_c_native_bitmap_adds_only_thumbnail_height() {
     let media = img_c_media();
     TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
     let mut app = ImgCSlot {
@@ -173,8 +299,8 @@ fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
     for _ in 0..4 {
         context.frame(&mut target, &mut app);
     }
-    let placeholder_height = app.height;
-    assert!(placeholder_height > 0.0);
+    let inline_height = app.height;
+    assert_eq!(inline_height, 22.0);
     // Decoder dimensions deliberately differ: decoded content may not resize slot.
     let bitmap = Bitmap::from_rgba(2, 1, vec![255u8; 8]).unwrap();
     TOAST_IMAGES.with(|images| {
@@ -185,7 +311,7 @@ fn img_c_native_bitmap_and_placeholder_share_reserved_height() {
     for _ in 0..4 {
         context.frame(&mut target, &mut app);
     }
-    assert!((app.height - placeholder_height).abs() < 0.1);
+    assert!((app.height - inline_height - 56.0).abs() < 0.1);
     assert!(context.accessibility().nodes.iter().any(|(_, node)| {
         node.role() == cpui::accesskit::Role::Image && node.label() == Some("Ảnh — bấm để xem lớn")
     }));

@@ -131,9 +131,13 @@ impl MediaCache {
         if oversized { return cache.oversized.clone().unwrap(); }
         if existing {
             touch(&mut cache, &key);
-            return cache.entries[&key].clone();
+            // Retry a failed entry in place, preserving grants and its single LRU slot.
+            if !matches!(grant, Some((_, _, true))) || !matches!(cache.entries[&key], MediaState::Error(_)) {
+                return cache.entries[&key].clone();
+            }
+        } else {
+            cache.order.push_back(key.clone());
         }
-        cache.order.push_back(key.clone());
         if let Err(error) = https_url(url) {
             let state = MediaState::Error(error);
             cache.entries.insert(key, state.clone());
@@ -471,6 +475,36 @@ mod media_pipeline_tests {
         assert!(matches!(poll(Thumbnail, "b"), MediaState::Ready { .. }));
         assert!(evict_one(&mut cache.inner.lock().unwrap(), None));
         assert!(!cache.is_authorized(url, Thumbnail, "b"));
+    }
+
+    #[test]
+    fn imgbudget_c_manual_retry_only_requeues_cached_error_once() {
+        use MediaVariant::Thumbnail;
+        let cache = MediaCache::default();
+        let url = "https://example.test/retry";
+        cache.inner.lock().unwrap().active = WORKERS;
+        let auto = || cache.request_gated(url, Thumbnail, true, "auto", true, false);
+        let click = || cache.request_gated(url, Thumbnail, true, "chat", false, true);
+        assert!(matches!(auto(), MediaState::Loading));
+        worker_with(cache.inner.clone(), |_, _| Err("offline".into()));
+        cache.inner.lock().unwrap().active = WORKERS;
+        assert!(matches!(auto(), MediaState::Error(message) if message == "offline"));
+        assert!(cache.inner.lock().unwrap().queue.is_empty());
+        assert!(matches!(click(), MediaState::Loading));
+        assert!(matches!(click(), MediaState::Loading));
+        assert!(cache.is_authorized(url, Thumbnail, "auto"));
+        assert!(cache.is_authorized(url, Thumbnail, "chat"));
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert_eq!(inner.queue.len(), 1);
+            assert_eq!(inner.order.len(), 1);
+            assert_eq!(inner.active, WORKERS);
+        }
+        worker_with(cache.inner.clone(), |_, _| Ok(MediaState::Ready {
+            width: 1, height: 1, rgba: vec![0; 4].into(),
+        }));
+        assert!(matches!(click(), MediaState::Ready { .. }));
+        assert!(cache.inner.lock().unwrap().queue.is_empty());
     }
 
     #[test]

@@ -2,6 +2,22 @@
 
 Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.25** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
+## [Unreleased]
+
+### Added
+
+- Bấm chuông trên thẻ hoặc trong **Danh bạ** để bật/tắt lọc popup mới, kể cả với nhóm khóa. Trong bảng mở từ khay, chọn **Bấm dòng để bật/tắt lọc** rồi bấm dòng hội thoại. Thẻ đã ghim đang hiện vẫn nhận tin tại chỗ. Ứng dụng lưu lựa chọn theo tài khoản và hội thoại vào `toast-filters.json` cạnh `.env`.
+
+### Changed
+
+- Ba nút ghim, lọc và tự tải ảnh trên tiêu đề chỉ hiện biểu tượng. Tên hội thoại dài được rút gọn để số tin và giờ vẫn nằm trên cùng một dòng.
+
+### Fixed
+
+- Khôi phục dòng `Tên người gửi: [Ảnh]` với nút **↓** ngay bên cạnh, cao bằng dòng chữ và không chiếm chỗ trên tiêu đề. Bấm trái để tải một ảnh, bấm phải để bật hoặc tắt tự tải cho hội thoại. Trạng thái tải và lỗi hiện trên cùng dòng. Bấm lại để thử lại khi gặp lỗi.
+- Tách vùng bấm **↓** và **Trả lời** để tránh mở nhầm ô trả lời khi tên người gửi dài.
+- Giữ ảnh chưa tải có chú thích trên một dòng khi thẻ thu gọn được đặt ở chế độ xem trước một dòng. Mở rộng thẻ để xem chú thích.
+
 ## [0.1.25] — 2026-12-14
 
 ### Added — Tự tải ảnh theo hội thoại (imgbudget-c)

@@ -37,6 +37,7 @@ pub enum AppMsg {
     #[cfg(windows)]
     Contacts,
     ContactSelected(u64, Contact),
+    ContactFilter(u64, Contact),
     ShortcutPopup,
     TrayDemo,
     TrayCheckUpdate,
@@ -203,41 +204,77 @@ fn imgbudget_c_compact_manual_image_expands_once() {
     assert!(!reveal_manual_image(true, true, false));
 }
 
+#[cfg(test)]
 fn toast_image_ui(
     ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str, auto: bool,
 ) {
+    image_row(ui, media, visible, owner, auto, "", None, 0.0);
+}
+
+fn image_row(
+    ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str,
+    auto: bool, sender: &str, prefs_error: Option<&str>, actions_w: f32,
+) -> cpui::Response {
     let url = media.thumbnail_url();
-    let (width, height) = toast::image_slot(media.width, media.height, ui.available_width());
+    let width = ui.available_width().max(1.0);
     let (bitmap, status) = bitmap_for(url, visible, MediaVariant::Thumbnail, owner, auto, false);
-    // The exact same slot exists before, during and after a failed request.
-    // No card/bubble surface is attached to the image itself.
-    ui.column().w(width).h(height).overflow_hidden().center().children(|ui| {
-        if let Some(bitmap) = bitmap {
-            let (bw, bh) = bitmap.size();
-            let scale = (width / bw as f32).min(height / bh as f32);
-            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
+    let loading = status == "Đang tải ảnh…";
+    let failed = if status == "Ảnh — chưa tải" {
+        TOAST_IMAGES.with(|images| images.borrow().retry_thumbnails.contains(&(url.to_owned(), owner.to_owned())))
+    } else { !loading && !status.is_empty() };
+    let mut theme = ui.theme();
+    theme.control_height_sm = MESSAGE_LINE_HEIGHT;
+    let line = MESSAGE_LINE_HEIGHT / theme.text_scale;
+    let font = cpui::Font::ui(theme.font_size * theme.text_scale);
+    let marker = "[Ảnh]";
+    let prefix = if sender.is_empty() { String::new() } else { format!("{sender}: ") };
+    let fonts = ui.font_system();
+    // Keep both action slots clear even before the hover animation starts.
+    let reserve = fonts.measure(font, marker) + MESSAGE_LINE_HEIGHT + 32.0 + actions_w;
+    let fits = fonts.measure(font.bold(), &prefix) + reserve <= width;
+    let button = ui.row().w_fill().h(MESSAGE_LINE_HEIGHT).gap(4.0).children(|ui| {
+        if fits {
+            ui.rich_text::<()>(|text| {
+                text.bold(prefix.as_str()).text_color(theme.foreground);
+                text.text(marker);
+            }).muted().line_height(line).line_clamp(1);
         } else {
-            if visible && status == "Ảnh — chưa tải" {
-                let key = (url.to_owned(), owner.to_owned());
-                let busy = TOAST_IMAGES.with(|images| images.borrow().retry_thumbnails.contains(&key));
-                if ui.button(if busy { MANUAL_RETRY } else { "Tải" }).small().clicked() {
-                    let (_, result) = bitmap_for(url, true, MediaVariant::Thumbnail, owner, false, true);
-                    TOAST_IMAGES.with(|images| {
-                        let mut images = images.borrow_mut();
-                        if result == MANUAL_RETRY { images.retry_thumbnails.insert(key); }
-                        else { images.retry_thumbnails.remove(&key); }
-                    });
-                    ui.request_repaint();
-                }
-                return;
-            }
-            ui.text(&status).muted().line_clamp(2);
-            if visible && status == "Đang tải ảnh…" {
-                ui.progress(None).w_fill();
-                ui.request_repaint_after(Duration::from_millis(100));
-            }
+            ui.text(prefix.as_str()).font_bold().w((width - reserve).max(1.0)).truncate();
+            ui.text(marker).muted().line_height(line);
         }
+        let button = ui.with_theme(theme, |ui| {
+            let button = ui.button("↓").small().icon(cpui::IconName::ArrowDown).icon_only();
+            let button = if auto { button.primary() } else { button.outline() };
+            let state = if auto { "bật" } else { "tắt" };
+            let detail = prefs_error.unwrap_or(if failed { "Tải lỗi. Bấm lại để thử lại." }
+                else if loading { "Đang tải ảnh…" } else { "" });
+            button.tooltip(format!("Tự tải ảnh đang {state}. Bấm trái tải ảnh, chuột phải bật/tắt tự tải. {detail}")).response()
+        });
+        if loading || failed {
+            ui.text(if loading { "…" } else { "!" }).line_height(line);
+        }
+        button
     });
+    if visible && button.clicked() && !loading && bitmap.is_none() {
+        let (_, result) = bitmap_for(url, true, MediaVariant::Thumbnail, owner, false, true);
+        TOAST_IMAGES.with(|images| {
+            let mut images = images.borrow_mut();
+            let key = (url.to_owned(), owner.to_owned());
+            if result == MANUAL_RETRY { images.retry_thumbnails.insert(key); }
+            else { images.retry_thumbnails.remove(&key); }
+        });
+        ui.request_repaint();
+    }
+    if visible && loading { ui.request_repaint_after(Duration::from_millis(100)); }
+    if let Some(bitmap) = bitmap {
+        let (bw, bh) = bitmap.size();
+        let (w, h) = toast::image_slot(media.width, media.height, width);
+        let scale = (w / bw as f32).min(h.min(56.0) / bh as f32);
+        ui.column().w(width).h(56.0).overflow_hidden().center().children(|ui| {
+            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
+        });
+    }
+    button
 }
 
 fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media, owner: String) {
@@ -710,9 +747,12 @@ pub struct NotifyApp {
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
     env_path: Option<PathBuf>,
+    filter_prefs: ImagePrefs,
+    filter_prefs_error: Option<String>,
     image_prefs: ImagePrefs,
     image_prefs_error: Option<String>,
     image_toggle_rects: HashMap<u64, (f32, f32, f32, f32)>,
+    earlier_image_rects: HashMap<u64, Vec<(f32, f32, f32, f32)>>,
     settings_status: String,
     status: String,
     /// Latest connection-health state reported by the node for its
@@ -1183,6 +1223,54 @@ impl NotifyApp {
             .observe(message);
     }
 
+    fn toggle_filter(&mut self, account: &str, conversation: &str) {
+        let active = self.filter_prefs.enabled(account, conversation);
+        match self.filter_prefs.set(account, conversation, !active) {
+            Ok(()) => {
+                if self.env_path.is_some() { self.filter_prefs_error = None; }
+                #[cfg(windows)]
+                self.contacts_panel.set_filters(&self.filter_prefs);
+            }
+            Err(error) => {
+                self.filter_prefs_error = Some(format!("Không lưu được toast-filters.json: {error}. Giữ nguyên tùy chọn."));
+                self.bus.push(AppMsg::TrayOpen);
+            }
+        }
+    }
+
+    fn contacts_filter_ui(&mut self, ui: &mut Ui<'_>) {
+        let rows = self.contacts.lock().unwrap_or_else(|e| e.into_inner()).search("");
+        if rows.is_empty() { return; }
+        ui.card().w_fill().p(12.0).gap(6.0).children(|ui| {
+            ui.heading("Danh bạ");
+            ui.scroll().w_fill().h((rows.len() as f32 * 36.0).min(216.0)).children(|ui| {
+                ui.column().w_fill().gap(4.0).children(|ui| {
+                    for contact in &rows {
+                        let conversation = contact.popup_key();
+                        let active = self.filter_prefs.enabled(&contact.account, &conversation);
+                        ui.key(("filter", &contact.account, &conversation), |ui| {
+                            ui.row().w_fill().gap(8.0).children(|ui| {
+                                if filter_button(ui, active) {
+                                    self.toggle_filter(&contact.account, &conversation);
+                                }
+                                ui.text(contact.label()).truncate().w_fill();
+                            });
+                        });
+                    }
+                });
+            });
+        });
+    }
+
+    fn route_popup(&self, message: Message) {
+        let (conversation, _) = image_identity(&message);
+        if self.filter_prefs.enabled(&message.account, &conversation) {
+            self.popup_mgr.add_silent(message);
+        } else {
+            self.popup_mgr.add(message);
+        }
+    }
+
     fn select_contact(&mut self, contact: Contact) -> bool {
         self.popup_mgr.set_filter(contact.filter());
         self.save_toast_preferences()
@@ -1193,7 +1281,7 @@ impl NotifyApp {
     fn deliver_message(&self, message: Message, ack: mpsc::Sender<Result<(), Error>>) {
         self.observe_contact(&message);
         if self.notifications_enabled {
-            self.popup_mgr.add(message);
+            self.route_popup(message);
         }
         let _ = ack.send(Ok(()));
     }
@@ -1260,10 +1348,18 @@ impl App for NotifyApp {
                     let on_select = Arc::new(move |contact| {
                         bus.push(AppMsg::ContactSelected(epoch, contact));
                     });
-                    if let Err(error) = self.contacts_panel.open(self.contacts.clone(), on_select) {
+                    let bus = self.bus.clone();
+                    let on_filter = Arc::new(move |contact| {
+                        bus.push(AppMsg::ContactFilter(epoch, contact));
+                    });
+                    self.contacts_panel.set_filters(&self.filter_prefs);
+                    if let Err(error) = self.contacts_panel.open(self.contacts.clone(), on_select, on_filter) {
                         self.status = format!("Không mở được danh bạ: {error}");
                         app.open_window(Window::MAIN, main_options());
                     }
+                }
+                AppMsg::ContactFilter(epoch, contact) => {
+                    if epoch == self.epoch { self.toggle_filter(&contact.account, &contact.popup_key()); }
                 }
                 AppMsg::ContactSelected(epoch, contact) => {
                     if epoch == self.epoch && !self.select_contact(contact) {
@@ -1324,7 +1420,7 @@ impl App for NotifyApp {
                         self.interaction_queries.insert(key, (Instant::now(), false));
                         if let Ok(message) = result {
                             self.observe_contact(&message);
-                            self.popup_mgr.add(message);
+                            self.route_popup(message);
                         }
                     }
                 }
@@ -1492,6 +1588,8 @@ impl NotifyApp {
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
                 ui.heading(crate::APP_TITLE);
+                if let Some(error) = &self.filter_prefs_error { ui.text(error.as_str()); }
+                self.contacts_filter_ui(ui);
                 if let Some(error) = &self.image_prefs_error {
                     ui.text(format!("Tự tải ảnh — {error}"));
                 }
@@ -1695,6 +1793,7 @@ impl NotifyApp {
         self.message_rows.retain(|(id, _), _| ids.contains(id));
         self.history_viewports.retain(|id, _| ids.contains(id));
         self.image_toggle_rects.retain(|id, _| ids.contains(id));
+        self.earlier_image_rects.retain(|id, _| ids.contains(id));
         self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_card_rects.retain(|id, _| ids.contains(id));
@@ -1828,7 +1927,7 @@ impl NotifyApp {
                     .chain(self.picker_overlay_rects.values())
                     .any(|rects| hit_rects_contains(rects, p))
                     || self.composer_overlay_rects.values().copied().any(|rect| rect_contains(rect, p));
-                let on_toggle = self.image_toggle_rects.values().any(|rect| rect_contains(*rect, p));
+                let on_toggle = self.image_toggle_rects.values().chain(self.earlier_image_rects.values().flatten()).any(|rect| rect_contains(*rect, p));
                 (!on_overlay && !on_toggle).then(|| row_at(p, 0.0)
                     .or_else(|| row_at(p, 12.0))
                     .map(|key| (key, p))).flatten()
@@ -1850,7 +1949,7 @@ impl NotifyApp {
                                 p.0 >= x && p.0 < x + w
                                     && p.1 >= y - 12.0 && p.1 < y + h + 12.0
                                     && !on_overlay
-                                    && !self.image_toggle_rects.values().any(|rect| rect_contains(*rect, p))
+                                    && !self.image_toggle_rects.values().chain(self.earlier_image_rects.values().flatten()).any(|rect| rect_contains(*rect, p))
                                     && self.history_viewports.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                                     && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
@@ -1872,7 +1971,7 @@ impl NotifyApp {
                                     let read = t.read_messages.iter().any(|m| toast::same_read_message(m, message));
                                     reveal_manual_image(t.dimmed(presentation_now), highlighted, read)
                                 }) {
-                                    // Reveal the slot once. Only Tải may start the manual request.
+                                    // Only the arrow may start the manual request.
                                     self.pending_body_expand = Some((cid, idx));
                                 }
                             } else {
@@ -2290,6 +2389,8 @@ impl NotifyApp {
         let images_ready = self.popup_ready;
         let (conversation, image_owner) = image_identity(&card.message);
         let auto_images = self.image_prefs.enabled(&card.message.account, &conversation);
+        let filtered = self.filter_prefs.enabled(&card.message.account, &conversation);
+        let mut filter_clicked = false;
         // card_ui owns its measurement contract, including direct renderers
         // which do not pass the previous frame's returned history viewport.
         let history_viewport_rect = history_viewport_rect
@@ -2447,6 +2548,9 @@ impl NotifyApp {
         let mut hovered = false;
         let mut editor_resp = None;
         let mut measured_height = 0.0;
+        let mut enabled = auto_images;
+        let mut toggle_rects = Vec::new();
+        let prefs_error = self.image_prefs_error.as_deref();
         let mut header_bottom = 0.0;
         let mut next_history_rect = None;
         let (dim, height, animating) = self
@@ -2504,33 +2608,27 @@ impl NotifyApp {
                             .p(10.0)
                             .gap(6.0)
                             .children_with_response(|ui| {
-                                let (_, header) = ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(6.0).children_with_response(|ui| {
-                                    ui.text(title).font_bold().truncate();
-                                    ui.spacer();
+                                // Only the conversation name yields width to the metadata and controls.
+                                let (_, header) = ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(3.0).children_with_response(|ui| {
+                                    use cpui::IconName;
+                                    ui.text(title.replace(['\r', '\n'], " ")).font_bold().truncate().w_fill();
                                     if card.message_count > 1 {
-                                        ui.text(format!("{} tin", card.message_count)).muted();
+                                        header_metadata(ui, &format!("{} tin", card.message_count));
                                     }
                                     if !time.is_empty() {
-                                        ui.text(time).muted();
+                                        header_metadata(ui, &time);
                                     }
-                                    if expanded
-                                        && grow_text_button(
-                                            ui,
-                                            control_hover,
-                                            (card.id, usize::MAX, 3),
-                                            "Thu nhỏ",
-                                            false,
-                                            false,
-                                        )
-                                    {
+                                    if expanded && header_button(ui, "Thu nhỏ", IconName::ChevronUp, false, false) {
                                         collapse = true;
                                     }
-                                    if ui.button(if card.pinned { "Bỏ ghim" } else { "Ghim" }).ghost().clicked() {
-                                        toggle_pin = true;
+                                    let pin = if card.pinned { "Bỏ ghim" } else { "Ghim" };
+                                    toggle_pin = header_button(ui, pin, IconName::Pin, card.pinned, false);
+                                    filter_clicked = filter_button(ui, filtered);
+                                    let auto = if auto_images { "Tắt tự tải ảnh" } else { "Bật tự tải ảnh" };
+                                    if header_button(ui, auto, IconName::Image, auto_images, false) {
+                                        enabled = !auto_images;
                                     }
-                                    if ui.button("✕").ghost().disabled(busy).clicked() {
-                                        dismiss = true;
-                                    }
+                                    dismiss = header_button(ui, "✕", IconName::Close, false, busy);
                                 });
                                 header_bottom = header.rect().y + header.rect().h;
                                 ui.key("history", |ui| {
@@ -2559,6 +2657,12 @@ impl NotifyApp {
                                     let mut scroll = ui.scroll().w_fill().stick_to_end();
                                     scroll = if capped_compact {
                                         scroll.h_fill()
+                                    } else if !expanded && newest_start > 0 {
+                                        // At the sticky tail the first of five rows follows a gap,
+                                        // not the content's top padding. Extra space here exposes
+                                        // the preceding row. Keep both actual scroll ends padded.
+                                        let excess = (HISTORY_ACTION_EDGE - HISTORY_ROW_GAP).max(0.0);
+                                        scroll.max_h(history_height - excess)
                                     } else {
                                         scroll.max_h(history_height)
                                     };
@@ -2718,26 +2822,21 @@ impl NotifyApp {
                                                                                 cpui::Motion::new(0.18).ease_out(),
                                                                             );
                                                                             if let Some(media) = &message.media {
-                                                                                if preview_lines == 1 && !read_messages.iter().any(|read| toast::same_read_message(read, message)) {
-                                                                                    let description = toast::MessageBody::new(message);
-                                                                                    let mut description = description;
-                                                                                    if message.text.trim().is_empty() {
-                                                                                        description.text.push_str("[Ảnh]");
-                                                                                    }
-                                                                                    let preview = description.compact_lines(ui.available_width(), ui.font_system(),
+                                                                                let visible = images_ready && !exiting && toast::image_visible(
+                                                                                    message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
+                                                                                let sender = if message.is_group { message.sender.as_str() } else { "" };
+                                                                                let button = image_row(ui, media, visible, &image_owner, auto_images, sender, prefs_error, actions_w);
+                                                                                let rect = button.rect();
+                                                                                if !exiting && rect.w > 0.0 {
+                                                                                    toggle_rects.push((rect.x, rect.y, rect.w, rect.h));
+                                                                                    if visible && button.secondary_clicked() { enabled = !auto_images; }
+                                                                                }
+                                                                                if preview_lines > 1 && !matches!(message.text.trim(), "" | "[Ảnh]") {
+                                                                                    let preview = body.compact_lines(ui.available_width(), ui.font_system(),
                                                                                         cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
                                                                                     preview.render_lines(ui, Some(1));
-                                                                                } else {
-                                                                                    let visible = images_ready && !exiting && toast::image_visible(
-                                                                                        message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
-                                                                                    toast_image_ui(ui, media, visible, &image_owner, auto_images);
-                                                                                    if !message.text.trim().is_empty() {
-                                                                                        let preview = body.compact_lines(ui.available_width(), ui.font_system(),
-                                                                                            cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
-                                                                                        preview.render_lines(ui, Some(1));
-                                                                                    }
-                                                                                    if history_viewport_rect.is_none() { ui.request_repaint(); }
                                                                                 }
+                                                                                if history_viewport_rect.is_none() { ui.request_repaint(); }
                                                                             } else if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
                                                                                 body.render(ui, true);
                                                                             } else {
@@ -3074,45 +3173,28 @@ impl NotifyApp {
             if history_viewport_rect != Some(rect) { ui.request_repaint(); }
             self.history_viewports.insert(card.id, rect);
         }
-        // Attach only to measured history. Keep the control outside scroll flow
-        // and independent of reply permissions, including locked groups.
         self.image_toggle_rects.remove(&card.id);
-        // Keep text-only history clear for body clicks and wheel scrolling.
-        let image_bounds = next_picker_card_rect.zip(next_history_rect)
-            .filter(|_| card.messages.iter().any(|message| message.media.is_some()))
-            .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
-        if let Some((x, y, w, h)) = image_bounds {
-            let width = 124.0;
-            let height = MESSAGE_LINE_HEIGHT;
-            // Leave the trailing edge available for reaction and reply hits where possible.
-            let left = (x + w - width - (2.0 * CONTROL_HOVER_SIZE + 6.0)).max(x);
-            let top = y + h - height;
-            if !exiting && w >= width && top >= y.max(header_bottom) {
-                self.image_toggle_rects.insert(card.id, (left, top, width, height));
-                let mut enabled = auto_images;
-                ui.key(("image-auto", card.id), |ui| {
-                    ui.overlay(Place::At(left, top)).w(width).h(height)
-                        .opacity(progress * (1.0 - 0.5 * dim))
-                        .children(|ui| {
-                            let label = if self.image_prefs_error.is_some() { "Tự tải ảnh ⚠" } else { "Tự tải ảnh" };
-                            ui.checkbox(&mut enabled, label);
-                        });
-                });
-                if enabled != auto_images {
-                    match self.image_prefs.set(&card.message.account, &conversation, enabled) {
-                        Ok(()) => {
-                            if !enabled {
-                                TOAST_IMAGES.with(|images| images.borrow().cache.cancel_conversation(&image_owner));
-                            }
-                            if self.env_path.is_some() { self.image_prefs_error = None; }
-                        }
-                        Err(error) => {
-                            self.image_prefs_error = Some(format!("Không lưu được image-prefs.json: {error}. Giữ nguyên tùy chọn."));
-                        }
+        if let Some(rect) = toggle_rects.pop() {
+            self.image_toggle_rects.insert(card.id, rect);
+        }
+        self.earlier_image_rects.insert(card.id, toggle_rects);
+        if filter_clicked {
+            self.toggle_filter(&card.message.account, &conversation);
+            ui.request_repaint();
+        }
+        if enabled != auto_images {
+            match self.image_prefs.set(&card.message.account, &conversation, enabled) {
+                Ok(()) => {
+                    if !enabled {
+                        TOAST_IMAGES.with(|images| images.borrow().cache.cancel_conversation(&image_owner));
                     }
-                    ui.request_repaint();
+                    if self.env_path.is_some() { self.image_prefs_error = None; }
+                }
+                Err(error) => {
+                    self.image_prefs_error = Some(format!("Không lưu được image-prefs.json: {error}. Giữ nguyên tùy chọn."));
                 }
             }
+            ui.request_repaint();
         }
         // Send status is paint-only: never add a lane or change preview width.
         let sending = card.status == CardStatus::Sending;
@@ -3623,45 +3705,36 @@ fn grow_icon_button(
     (resp.clicked(), hit_rect)
 }
 
-fn grow_text_button(
+fn header_metadata(ui: &mut Ui<'_>, text: &str) {
+    let theme = ui.theme();
+    let font = cpui::Font::ui(theme.font_size * theme.text_scale);
+    let width = ui.font_system().measure(font, text).ceil() + 1.0;
+    ui.text(text).muted().w(width).truncate();
+}
+
+fn header_button(
     ui: &mut Ui<'_>,
-    hover: &mut HashMap<(u64, usize, u8), bool>,
-    key: (u64, usize, u8),
     label: &str,
-    primary: bool,
+    icon: cpui::IconName,
+    active: bool,
     disabled: bool,
 ) -> bool {
-    let size = animated_control_size(ui, hover, key, "text");
     let mut theme = ui.theme();
-    theme.control_height_sm = size;
-    theme.spacing = 0.0;
-    let resp = ui.with_theme(theme, |ui| {
-        let button = ui.button(label).small().disabled(disabled);
-        if primary {
-            button.primary().response()
-        } else {
-            button.ghost().response()
-        }
-    });
-    // Fixed action/header slots keep the button's centre stable as it grows.
-    // Use its actual hit rect: vertical slop can hover the header or another
-    // message's react button and start an unrelated picker dwell.
-    let rect = resp.rect();
-    // Measure passes report a zero rect for the button; they must not
-    // clobber the hover state the dwell timer reads, so only a real
-    // laid-out rect updates it.
-    if rect.w > 0.0 && rect.h > 0.0 {
-        let hovered = ui.pointer().is_some_and(|(px, py)| {
-            px >= rect.x
-                && px < rect.x + rect.w
-                && py >= rect.y
-                && py < rect.y + rect.h
-        });
-        if hover.insert(key, hovered).unwrap_or(false) != hovered {
-            ui.request_repaint();
-        }
-    }
-    resp.clicked()
+    theme.control_height_sm = 26.0;
+    ui.with_theme(theme, |ui| {
+        let button = ui.button(label).small().icon(icon).icon_only().disabled(disabled);
+        let button = if active { button.primary() } else { button.ghost() };
+        button.tooltip(label).clicked()
+    })
+}
+
+fn filter_button(ui: &mut Ui<'_>, active: bool) -> bool {
+    let (label, icon) = if active {
+        ("Tắt lọc", cpui::IconName::BellOff)
+    } else {
+        ("Bật lọc", cpui::IconName::Bell)
+    };
+    header_button(ui, label, icon, active, false)
 }
 
 fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
@@ -3796,6 +3869,8 @@ pub fn run() {
         .and_then(|exe| settings::path_for_executable(&exe));
     let (image_prefs, image_prefs_error) = env_path.as_deref().map(ImagePrefs::load)
         .unwrap_or_else(|| (ImagePrefs::default(), Some("Không xác định được đường dẫn .env để lưu tùy chọn ảnh.".into())));
+    let (filter_prefs, filter_prefs_error) = env_path.as_deref().map(ImagePrefs::load_filters)
+        .unwrap_or_else(|| (ImagePrefs::default(), Some("Không xác định được đường dẫn .env để lưu toast-filters.json.".into())));
     let mut app = NotifyApp {
         bus,
         desktop_tray: tray_result.ok(),
@@ -3839,9 +3914,12 @@ pub fn run() {
         auto_connect: false,
         auto_connect_epoch: None,
         env_path,
+        filter_prefs,
+        filter_prefs_error,
         image_prefs,
         image_prefs_error,
         image_toggle_rects: HashMap::new(),
+        earlier_image_rects: HashMap::new(),
         settings_status: String::new(),
         status,
         health: None,

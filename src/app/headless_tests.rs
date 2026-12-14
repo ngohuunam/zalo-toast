@@ -35,12 +35,7 @@ fn imgview_a_headless_viewer_preserves_bitmap_and_escape_closes() {
             image_viewer_ui(ui);
         }
     }
-    let media = img_c_media();
-    TOAST_IMAGES.with(|images| {
-        let mut images = images.borrow_mut();
-        images.viewer = Some(media.clone());
-        images.full = Some( Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap());
-    });
+    imgview_a_seed();
     let mut h = ToastHarness::with(ToastSetup::new().size(600, 450), Viewer);
     for _ in 0..4 { h.frame(); }
     // URL export is attached to the image itself, with no separate button row.
@@ -184,6 +179,10 @@ fn headless_rule20_history_initially_shows_tail() {
         })
         .collect();
     assert_eq!(visible, vec![18, 19, 20, 21, 22]);
+    // Counting complete labels alone misses a clipped sixth row at the top.
+    let (_, previous_y, _, previous_h) = h.app.0.message_rows[&(id, 17)];
+    assert!(previous_h > 0.0 && previous_y + previous_h <= top + 0.1,
+        "previous row y={previous_y} h={previous_h} crosses viewport top={top}");
     h.get(ToastRole::Label, "+18 tin cũ hơn — cuộn lên");
     let initial_size = h.app.0.popup_size;
     let (x, y, w, height) = h.app.0.history_viewports[&id];
@@ -238,7 +237,100 @@ fn headless_composer_enter_sends_demo_and_clears_draft() {
 }
 
 #[test]
-fn headless_rule21_thumbnail_placeholder_and_decoded_bitmap_keep_slot() {
+fn toggleui_f_header_nowrap_long_title_count_and_time() {
+    let app = popup();
+    let title = "Hội thoại có tên rất dài ".repeat(12);
+    for index in 0..11 {
+        app.0.popup_mgr.add(Message::display_only(
+            "acct", "room", &title, "Alice", "Tin mới", &format!("msg-{index}"), false, 1,
+        ));
+    }
+    let mut h = headless_popup(app);
+    let name = h.get(ToastRole::Label, &title).rect();
+    let count = h.get(ToastRole::Label, "11 tin").rect();
+    let clock = h.get(ToastRole::Label, "12:00").rect();
+    let pin = h.get(ToastRole::Button, "Ghim").rect();
+    println!("header name={name:?} count={count:?} clock={clock:?} pin={pin:?}");
+    // A fixed-height header alone can hide a wrapped second line.
+    assert!(clock.h > 0.0 && clock.h <= 22.0);
+    for label in [name, count, clock] {
+        assert!(label.w > 0.0 && (label.h - clock.h).abs() <= 1.0);
+        assert!((label.y - clock.y).abs() <= 1.0);
+    }
+    assert!(name.x + name.w <= count.x);
+    assert!(count.x + count.w <= clock.x);
+    assert!(clock.x + clock.w <= pin.x);
+}
+
+#[test]
+fn toggleui_d_long_sender_arrow_clear_of_reply() {
+    let app = popup();
+    let mut source = message("[Ảnh]");
+    source.is_group = true;
+    source.sender = "Người gửi rất dài ".repeat(12);
+    source.media = Some(img_c_media());
+    assert!(source.can_reply());
+    let id = app.0.popup_mgr.add(source);
+    let mut h = headless_popup(app);
+    let card = h.app.0.picker_card_rects[&id];
+    headless_hover_row(&mut h, id, 0);
+    for (state, size) in [("rest", CONTROL_REST_SIZE), ("full", CONTROL_HOVER_SIZE)] {
+        if state == "full" {
+            h.hover(ToastRole::Button, "↶");
+            headless_frames(&mut h);
+        }
+        let row = h.app.0.message_rows[&(id, 0)];
+        let arrow @ (ax, ay, aw, ah) = h.app.0.image_toggle_rects[&id];
+        let actions = &h.app.0.action_overlay_rects[&(id, 0)];
+        assert_eq!(actions.len(), 2);
+        let reply @ (x, y, w, height) = actions[1];
+        let overlap = ((ax + aw).min(x + w) - ax.max(x)).max(0.0)
+            * ((ay + ah).min(y + height) - ay.max(y)).max(0.0);
+        let (cx, cy) = (ax + aw / 2.0, ay + ah / 2.0);
+        let center_in_reply = cx >= x && cx < x + w && cy >= y && cy < y + height;
+        println!("{state} row={row:?} arrow={arrow:?} reply={reply:?} overlap_px2={overlap} center_in_reply={center_in_reply}");
+        assert_eq!((w, height), (size, size));
+        assert_eq!((row.3, aw, ah), (22.0, 22.0, 22.0));
+        assert_eq!(h.app.0.picker_card_rects[&id], card);
+        assert_eq!(overlap, 0.0);
+        assert!(!center_in_reply);
+    }
+}
+
+#[test]
+fn toggleui_d_caption_collapsed_and_expanded() {
+    let app = popup();
+    let caption = "Chú thích";
+    let mut source = message(caption);
+    source.media = Some(img_c_media());
+    let id = app.0.popup_mgr.add(source);
+    let mut h = headless_popup(app);
+    for expanded in [false, true] {
+        let toast = &mut h.app.0.toasts.items[0];
+        toast.expanded = expanded;
+        toast.dim_at = (!expanded).then(|| Instant::now() - Duration::from_secs(1));
+        headless_frames(&mut h);
+        assert_eq!(h.app.0.toasts.items[0].expanded, expanded);
+        let row = h.app.0.message_rows[&(id, 0)];
+        let tree = h.ctx.accessibility();
+        let contains = |text: &str| tree.nodes.iter().any(|(_, n)| {
+            n.label().or(n.value()).unwrap_or("").contains(text)
+        });
+        let lines = row.3 / 22.0;
+        println!("expanded={expanded} row={row:?} lines={lines} caption_visible={}", contains(caption));
+        assert!(contains("[Ảnh]"));
+        assert_eq!(contains(caption), expanded);
+        if expanded {
+            assert!(row.3 >= 44.0);
+        } else {
+            assert_eq!(row.3, 22.0);
+            assert_eq!(lines, 1.0);
+        }
+    }
+}
+
+#[test]
+fn headless_rule21_inline_thumbnail_adds_only_decoded_slot() {
     let media = img_c_media();
     TOAST_IMAGES.with(|images| {
         images.borrow_mut().bitmaps.remove(&media.thumb);
@@ -254,12 +346,16 @@ fn headless_rule21_thumbnail_placeholder_and_decoded_bitmap_keep_slot() {
         h.frame();
     }
     let before = h.app.height;
-    assert!(before > 0.0);
-    h.get(ToastRole::Label, "Ảnh — chưa tải");
+    assert_eq!(before, 22.0);
+    let arrow = h.get(ToastRole::Button, "↓").rect();
+    assert_eq!(arrow.h, before);
+    assert!(h.all(ToastRole::Image).is_empty());
     // Real decoded Bitmap is injected at the cache seam, avoiding network in
     // a geometry regression. Decoder/network integration is separately tested.
     TOAST_IMAGES.with(|images| {
-        images.borrow_mut().bitmaps.insert(
+        let mut images = images.borrow_mut();
+        images.cache.request_gated(&media.thumb, MediaVariant::Thumbnail, true, "test", false, true);
+        images.bitmaps.insert(
             media.thumb.clone(),
             Bitmap::from_rgba(2, 1, vec![255; 8]).unwrap(),
         );
@@ -267,9 +363,9 @@ fn headless_rule21_thumbnail_placeholder_and_decoded_bitmap_keep_slot() {
     for _ in 0..4 {
         h.frame();
     }
-    assert!((h.app.height - before).abs() < 0.1);
+    assert!((h.app.height - before - 56.0).abs() < 0.1);
     let image = h.get(ToastRole::Image, "Ảnh — bấm để xem lớn").rect();
-    assert!(image.w > 0.0 && image.h > 0.0 && image.h <= before);
+    assert!(image.w > 0.0 && image.h > 0.0 && image.h == 56.0 && image.y >= arrow.y + arrow.h);
     TOAST_IMAGES.with(|images| {
         images.borrow_mut().bitmaps.remove(&media.thumb);
     });

@@ -50,7 +50,7 @@ impl ToastFilter {
     }
 
     fn matches_card(&self, card: &Card) -> bool {
-        card.messages.iter().any(|message| self.matches(message))
+        !card.silent && card.messages.iter().any(|message| self.matches(message))
     }
 }
 
@@ -181,6 +181,7 @@ pub struct Card {
     completion_pending: bool,
     /// Once filtering has hidden history, quota changes must not discard it.
     retain_on_overflow: bool,
+    silent: bool,
 }
 
 impl Card {
@@ -490,7 +491,12 @@ impl Manager {
     /// already in flight for it simply completes into a card that no
     /// longer exists).
     pub fn add(&self, msg: Message) -> u64 {
-        self.add_inner(msg, false)
+        self.add_inner(msg, false, false)
+    }
+
+    /// Keep muted history and advisories, without creating a visible card.
+    pub fn add_silent(&self, msg: Message) -> u64 {
+        self.add_inner(msg, false, true)
     }
 
     /// Append the demo card. A demo card's send never reaches the
@@ -508,6 +514,7 @@ impl Manager {
                 0,
             ),
             true,
+            false,
         )
     }
 
@@ -621,7 +628,7 @@ impl Manager {
         wakes.into_iter().min()
     }
 
-    fn add_inner(&self, mut msg: Message, demo: bool) -> u64 {
+    fn add_inner(&self, mut msg: Message, demo: bool, silent: bool) -> u64 {
         let id = {
             let mut g = self.inner.lock().unwrap();
             if g.closed {
@@ -697,6 +704,8 @@ impl Manager {
                         if advisory_changed { self.changed(); }
                         return 0;
                     }
+                    // Existing pins stay live. Unmuting alone never replays a backlog.
+                    card.silent = silent && (!card.pinned || card.silent);
                     Arc::make_mut(&mut card.messages).push(msg.clone());
                     card.message = msg;
                     card.message_count = card.message_count.saturating_add(1);
@@ -741,6 +750,7 @@ impl Manager {
                 sending_count: 0,
                 completion_pending: false,
                 retain_on_overflow: false,
+                silent,
             });
             // Hidden cards are retained, and pins never consume the regular quota.
             g.retain_filtered_history();
@@ -1233,7 +1243,7 @@ impl Manager {
     /// Number of retained messages hidden by the filter (not quota overflow).
     pub fn filtered_count(&self) -> usize {
         let g = self.inner.lock().unwrap();
-        g.cards.iter().map(|card| card.messages.iter()
+        g.cards.iter().filter(|card| !card.silent).map(|card| card.messages.iter()
             .filter(|message| !g.filter.matches(message)).count()).sum()
     }
 

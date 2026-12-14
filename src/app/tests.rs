@@ -1429,6 +1429,68 @@ fn contacts_selection_restores_filtered_delivery_and_persists_only_preferences()
 }
 
 #[test]
+fn toggleui_e_popup_gate_keeps_history_and_visible_pin_without_resurrection() {
+    let mut app = popup().0;
+    let deliver = |app: &NotifyApp, account: &str, id: &str| {
+        let (ack, received) = mpsc::channel();
+        app.deliver_message(Message::display_only(account, "r", "Room", "An", id, id, true, 1), ack);
+        assert!(received.try_recv().unwrap().is_ok());
+    };
+    app.toggle_filter("a", "group:r");
+    deliver(&app, "a", "first");
+    assert!(app.popup_mgr.snapshot().is_empty());
+    assert_eq!(app.popup_mgr.filtered_count(), 0);
+    assert_eq!(app.popup_mgr.overflow(), 0);
+    let contact = app.contacts.lock().unwrap().search("").pop().unwrap();
+    deliver(&app, "b", "other");
+    assert_eq!(app.popup_mgr.snapshot()[0].message.account, "b");
+    app.bus.push(AppMsg::ContactFilter(app.epoch, contact));
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.popup_mgr.snapshot().len(), 1);
+    deliver(&app, "a", "second");
+    let card = app.popup_mgr.snapshot().into_iter().find(|c| c.message.account == "a").unwrap();
+    assert_eq!(card.messages.len(), 2);
+    assert_eq!(card.messages[0].message_id, "first");
+    app.popup_mgr.set_pinned(card.id, true);
+    app.toggle_filter("a", "group:r");
+    deliver(&app, "a", "third");
+    let cards = app.popup_mgr.snapshot();
+    assert!(cards[0].pinned && cards[0].id == card.id);
+    assert_eq!(cards[0].messages.len(), 3);
+    app.popup_mgr.dismiss(card.id);
+    deliver(&app, "a", "fourth");
+    assert!(app.popup_mgr.snapshot().iter().all(|c| c.message.account != "a"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn toggleui_e_contacts_filter_panel_locked_group_click_without_popup() {
+    struct DirectoryPanel(NotifyApp);
+    impl App for DirectoryPanel {
+        fn ui(&mut self, ui: &mut Ui<'_>) { self.0.contacts_filter_ui(ui); }
+    }
+    let mut app = popup().0;
+    let mut locked = Message::display_only("work", "r", "Vận hành", "An", "a", "1", true, 1);
+    locked.interaction = Some(advisory(Some(false)));
+    app.observe_contact(&Message::display_only("work", "d", "Minh", "Minh", "b", "2", false, 2));
+    app.observe_contact(&locked);
+    app.toggle_filter("work", "group:r");
+    let mut panel = DirectoryPanel(app);
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(440.0, 144.0, 1.0).unwrap();
+    for _ in 0..4 { context.frame(&mut target, &mut panel); }
+    save_render(&target, "toggleui-e-render-contacts-filter.bmp");
+    let mut h = ToastHarness::with(ToastSetup::new().size(440, 144), panel);
+    for _ in 0..4 { h.frame(); }
+    h.get(ToastRole::Button, "Bật lọc");
+    h.click(ToastRole::Button, "Tắt lọc");
+    h.frame();
+    assert!(!h.app.0.filter_prefs.enabled("work", "group:r"));
+    assert!(!h.app.0.filter_prefs.enabled("work", "direct:d"));
+    assert!(h.app.0.popup_mgr.snapshot().is_empty());
+}
+
+#[test]
 fn desktop_notification_pause_acknowledges_without_replaying_backlog() {
     let mut app = popup().0;
     app.notifications_enabled = false;
@@ -1505,9 +1567,12 @@ fn popup() -> Popup {
         auto_connect: false,
         auto_connect_epoch: None,
         env_path: None,
+        filter_prefs: Default::default(),
+        filter_prefs_error: None,
         image_prefs: Default::default(),
         image_prefs_error: None,
         image_toggle_rects: HashMap::new(),
+        earlier_image_rects: HashMap::new(),
         settings_status: String::new(),
         status: String::new(),
         health: None,

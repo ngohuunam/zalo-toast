@@ -1,4 +1,4 @@
-//! Account-scoped opt-ins for automatic image loading.
+//! Independent account-scoped opt-ins for automatic images and popup suppression.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 type OptIns = BTreeMap<String, BTreeSet<String>>;
 
 /// Default is an empty, memory-only store. Load with the .env path for persistence.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ImagePrefs {
     path: Option<PathBuf>,
     opt_ins: OptIns,
@@ -16,7 +16,15 @@ pub struct ImagePrefs {
 
 impl ImagePrefs {
     pub fn load(env_path: &Path) -> (Self, Option<String>) {
-        let path = env_path.with_file_name("image-prefs.json");
+        Self::load_file(env_path, "image-prefs.json", "tự tải ảnh")
+    }
+
+    pub fn load_filters(env_path: &Path) -> (Self, Option<String>) {
+        Self::load_file(env_path, "toast-filters.json", "lọc thông báo")
+    }
+
+    fn load_file(env_path: &Path, file: &str, feature: &str) -> (Self, Option<String>) {
+        let path = env_path.with_file_name(file);
         let result = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<OptIns>(&bytes).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(OptIns::new()),
@@ -24,7 +32,7 @@ impl ImagePrefs {
         };
         let (opt_ins, warning) = match result {
             Ok(data) => (data, None),
-            Err(e) => (OptIns::new(), Some(format!("Không đọc được image-prefs.json: {e}. Đã tắt tự tải ảnh cho mọi cuộc trò chuyện."))),
+            Err(e) => (OptIns::new(), Some(format!("Không đọc được {file}: {e}. Đã tắt {feature} cho mọi cuộc trò chuyện."))),
         };
         (
             Self {
@@ -65,7 +73,8 @@ impl ImagePrefs {
 fn save(path: &Path, data: &OptIns) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let temp = path.with_file_name(format!(
-        ".image-prefs.{}-{}.tmp",
+        ".{}.{}-{}.tmp",
+        path.file_stem().unwrap_or_default().to_string_lossy(),
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -107,6 +116,33 @@ mod tests {
         test(&env);
         assert_eq!(fs::read_to_string(&env).unwrap(), "keep");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn toggleui_e_durable_scoped_filters_corrupt_recovery_and_atomic_failure() {
+        with_env(|env| {
+            let path = env.with_file_name("toast-filters.json");
+            let (mut prefs, warning) = ImagePrefs::load_filters(env);
+            assert!(warning.is_none() && !prefs.enabled("a", "group:x"));
+            prefs.set("a", "group:x", true).unwrap();
+            let (mut prefs, warning) = ImagePrefs::load_filters(env);
+            assert!(warning.is_none() && prefs.enabled("a", "group:x"));
+            assert!(!prefs.enabled("b", "group:x") && !prefs.enabled("a", "direct:x"));
+            assert!(!ImagePrefs::load(env).0.enabled("a", "group:x"));
+            prefs.set("a", "group:x", false).unwrap();
+            assert!(!ImagePrefs::load_filters(env).0.enabled("a", "group:x"));
+            fs::write(&path, r#"{"a":["group:x"],"b":false}"#).unwrap();
+            let (mut prefs, warning) = ImagePrefs::load_filters(env);
+            assert!(warning.unwrap().contains("toast-filters.json"));
+            assert!(!prefs.enabled("a", "group:x"));
+            prefs.set("a", "group:x", true).unwrap();
+            assert!(ImagePrefs::load_filters(env).0.enabled("a", "group:x"));
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(prefs.set("a", "group:x", false).is_err());
+            assert!(prefs.enabled("a", "group:x"));
+            assert_eq!(fs::read_dir(env.parent().unwrap()).unwrap().count(), 2);
+        });
     }
 
     #[test]
