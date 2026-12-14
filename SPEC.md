@@ -12,11 +12,13 @@
 
 ## Tự tải ảnh theo hội thoại — Unreleased (imgbudget-c)
 
-- **Tự tải ảnh** mặc định tắt. Trước khi tải, thẻ hiện `Tên người gửi: [Ảnh] ↓`. Nút **↓** nằm ngay sau `[Ảnh]`, cao bằng dòng chữ và căn giữa theo chiều dọc. Nút không làm xuống dòng, tăng chiều cao dòng hoặc thẻ, hay thu hẹp tiêu đề hội thoại.
+- Rê chuột lên X chỉ làm sáng nút đó. Ghim, lọc và tự tải vẫn có chú thích khi rê chuột.
+- **Tự tải ảnh** mặc định tắt. Trước khi tải, thẻ hiện `Tên người gửi: [Ảnh] ↓`. Nút **↓** dùng biểu tượng mũi tên xuống khay 22×22 px ở cả hai bố cục, nằm ngay sau `[Ảnh]`, cao bằng dòng chữ và căn giữa theo chiều dọc. Nút không làm xuống dòng, tăng chiều cao dòng hoặc thẻ, hay thu hẹp tiêu đề hội thoại.
+- Trên thẻ hẹp, tên người gửi ảnh được dùng hết phần còn lại trước `[Ảnh] ↓`. Khi tên dài, giữ phần đầu và dấu ba chấm. Dòng `+N tin cũ hơn ↑` luôn nằm trên một hàng. Các nút cảm xúc và trả lời tránh cả nút ↓ ở hàng ảnh liền kề.
 - Trong nhóm cho phép trả lời, vùng bấm **↓** và **Trả lời** không chồng lên nhau, kể cả khi tên người gửi dài, cả lúc nghỉ lẫn khi nút **Trả lời** hiện hết.
 - Với `preview_lines == 1`, ảnh chưa tải có chú thích vẫn chỉ chiếm một dòng cao 22 px trên thẻ thu gọn. Chú thích hiện khi mở rộng thẻ.
 - Ứng dụng chỉ gửi yêu cầu tải ảnh khi người dùng bấm chuột trái vào **↓** hoặc bật tự tải. Bấm trái tải riêng ảnh đó một lần và giữ nguyên tùy chọn. Bấm chuột phải vào **↓** để bật hoặc tắt tự tải theo hội thoại. Màu nút thể hiện trạng thái. Chú giải khi rê chuột cho biết trạng thái và hướng dẫn cả hai thao tác.
-- Chỉ báo đang tải và lỗi nằm gọn trên cùng dòng, không làm tăng chiều cao dòng. Khi lỗi, bấm trái để thử lại. Khi tải thành công, thẻ hiện ảnh thu nhỏ. Trong nhóm khóa, người dùng vẫn có thể tải ảnh và đổi tùy chọn. Thẻ không cho thả cảm xúc, trả lời hay mở ô soạn tin.
+- Chỉ báo đang tải và lỗi nằm gọn trên cùng dòng, không làm tăng chiều cao dòng. Khi lỗi, bấm trái để thử lại. Khi tải thành công, ảnh thu nhỏ thay cả `[Ảnh]` và nút tải, kể cả khi tự tải. Tên người gửi trong nhóm vẫn hiện. Trong nhóm khóa, người dùng vẫn có thể tải ảnh và đổi tùy chọn. Thẻ không cho thả cảm xúc, trả lời hay mở ô soạn tin.
 - Khi bật, ứng dụng bắt đầu tải ảnh chưa tải trên thẻ đang mở và tự tải khi thẻ hiện lần sau. Khi tắt, ứng dụng hủy ngay các yêu cầu đang chờ của riêng hội thoại đó.
 - Ứng dụng dùng khóa ổn định gồm định danh tài khoản và hội thoại, không dùng tên hiển thị. Mỗi thay đổi được ghi nguyên tử ngay vào `image-prefs.json` cạnh `.env` và được nạp lại khi khởi động. Nếu tệp hỏng, ứng dụng báo rõ lỗi và tắt tự tải theo mặc định.
 

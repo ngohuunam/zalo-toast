@@ -4,6 +4,13 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Thẻ hẹp dành thêm chỗ cho tên người gửi ảnh, giữ `[Ảnh] ↓` trên cùng dòng và rút gọn dòng báo tin cũ. Bốn nút tiêu đề vẫn nằm trong thẻ.
+- Khi rê chuột lên X, chỉ nút X sáng lên và không hiện chú thích.
+- Nút tải ảnh dùng biểu tượng mũi tên xuống khay trên cả thẻ thường và thẻ hẹp.
+- Ảnh thu nhỏ thay cả `[Ảnh]` và nút tải sau khi tải thủ công hoặc tự tải. Khi tải lỗi, nút vẫn cho phép thử lại.
+
 ## [0.1.26] — 2026-12-14
 
 ### Added

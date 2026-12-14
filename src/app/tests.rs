@@ -3260,6 +3260,89 @@ fn idle_one_line_preview_preserves_unicode_and_normal_three_line_mode() {
 }
 
 #[test]
+fn toggleui_k_compact_images_keep_sender_and_cue_on_one_line() {
+    for width in [190.0, 196.0, 208.0] {
+        let mut app = popup();
+        let mut id = 0;
+        for index in 0..17 {
+            let mut m = Message::display_only(
+                "acct", "room", "Chat", "Bich Tuyền Lê", if index >= 12 { "[Ảnh]" } else { "Tin cũ" },
+                &format!("m{index}"), true, 1,
+            );
+            if index >= 12 { m.media = Some(img_c_media()); }
+            id = app.0.popup_mgr.add(m);
+        }
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(width, 400.0, 1.0).unwrap();
+        for _ in 0..20 { context.frame(&mut target, &mut app); }
+        let tree = context.accessibility();
+        let bounds = |text: &str| tree.nodes.iter()
+            .filter(|(_, n)| n.label().or(n.value()) == Some(text))
+            .map(|(_, n)| n.bounds().unwrap()).collect::<Vec<_>>();
+        let names = bounds("Bich Tuyền Lê: ");
+        let arrows = bounds("↓");
+        let markers = bounds("[Ảnh]");
+        assert_eq!((names.len(), markers.len(), arrows.len()), (5, 5, 5));
+        let cue = bounds("+12 tin cũ hơn ↑")[0];
+        println!("width={width} name={:?} arrow={:?} cue={cue:?}", names[0], arrows[0]);
+        assert!(cue.height() <= 22.0 && cue.y0 >= arrows[4].y1);
+        assert!(bright_pixels(&target, cue.y0 as usize, cue.y1 as usize) > 20);
+        assert!(bounds("✕")[0].x1 <= width as f64 - 6.0);
+        for i in 0..5 {
+            assert!(names[i].width() >= 80.0 && names[i].x1 <= markers[i].x0);
+            assert!(bright_pixels(&target, names[i].y0 as usize, names[i].y1 as usize) > 200);
+            assert_eq!(names[i].y0, markers[i].y0);
+            assert_eq!(markers[i].y0, arrows[i].y0);
+            assert_eq!(arrows[i].height(), markers[i].height());
+            assert_eq!(app.0.message_rows[&(id, i + 12)].3, MESSAGE_LINE_HEIGHT);
+        }
+        hover_message_row(&mut app, &mut context, &mut target, id, 14);
+        for label in ["☺", "↶"] {
+            hover_label(&mut app, &mut context, &mut target, label);
+            let actions = &app.0.action_overlay_rects[&(id, 14)];
+            println!("{label} actions={actions:?}");
+            assert_eq!(actions.len(), 2);
+            for &(x, y, w, _) in actions {
+                assert!(y >= app.0.history_viewports[&id].1);
+                assert!(arrows.iter().all(|a| (x + w) as f64 <= a.x0));
+            }
+        }
+    }
+}
+
+#[test]
+fn toggleui_i_close_hover_has_one_cross_per_card_and_dismisses_only_its_card() {
+    let mut app = popup();
+    app.0.popup_mgr.show_demo();
+    app.0.popup_mgr.show_demo();
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_label(&mut app, &mut context, &mut target, "✕");
+    let (px, py) = context.input.pointer.unwrap();
+    let (&hovered, _) = app
+        .0
+        .picker_card_rects
+        .iter()
+        .find(|&(_, &(x, y, w, h))| px >= x && px < x + w && py >= y && py < y + h)
+        .unwrap();
+    // Let CPUI's tooltip open. Counting buttons alone misses a second painted ✕.
+    std::thread::sleep(Duration::from_millis(250));
+    for _ in 0..3 {
+        context.frame(&mut target, &mut app);
+    }
+    let tree = context.accessibility();
+    let labels = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()));
+    assert_eq!(labels.clone().filter(|&s| s == "✕").count(), 2);
+    assert_eq!(labels.filter(|&s| s == "Đóng thẻ").count(), 0);
+    assert!(!tree.nodes.iter().any(|(_, n)| n.role() == cpui::accesskit::Role::Tooltip));
+    assert!(app.0.action_overlay_rects.is_empty());
+    click_label(&mut app, &mut context, &mut target, "✕");
+    let remaining = app.0.popup_mgr.snapshot();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0].id, hovered);
+}
+
+#[test]
 fn compact_single_long_message_clamps_and_close_does_not_expand() {
     let mut app = popup();
     let long = "line\n".repeat(100);

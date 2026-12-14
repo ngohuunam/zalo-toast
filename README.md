@@ -104,7 +104,11 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ### Tự tải ảnh theo hội thoại
 
-Mặc định, **Tự tải ảnh** tắt. Thẻ chỉ hiện `Tên người gửi: [Ảnh] ↓` và ứng dụng chưa gửi yêu cầu tải ảnh qua mạng. Bấm chuột trái vào **↓** để tải riêng ảnh đó một lần mà vẫn giữ nguyên tùy chọn. Trạng thái tải và lỗi hiện ngay trên dòng tin nhắn. Nếu tải lỗi, bấm lại để thử lại. Khi tải xong, thẻ hiện ảnh thu nhỏ.
+Mặc định, **Tự tải ảnh** tắt. Thẻ chỉ hiện `Tên người gửi: [Ảnh] ↓` và ứng dụng chưa gửi yêu cầu tải ảnh qua mạng. Bấm chuột trái vào **↓** để tải riêng ảnh đó một lần mà vẫn giữ nguyên tùy chọn. Trạng thái tải và lỗi hiện ngay trên dòng tin nhắn. Nếu tải lỗi, bấm lại để thử lại. Khi tải xong, ảnh thu nhỏ thay cả `[Ảnh]` và nút tải, kể cả khi tự tải.
+
+Nút **↓** có hình mũi tên xuống khay trên cả thẻ thường và thẻ hẹp. Khi rê chuột lên X, chỉ nút X sáng lên. Các nút ghim, lọc và tự tải vẫn hiện chú thích.
+
+Trên thẻ hẹp, tên dài được rút gọn để `[Ảnh] ↓` nằm trên cùng dòng. Dòng `+12 tin cũ hơn ↑` cho biết bạn có thể cuộn lên xem 12 tin trước đó.
 
 Nếu thẻ thu gọn chỉ xem trước một dòng, hãy mở rộng thẻ để đọc chú thích của ảnh chưa tải. Trong nhóm cho phép trả lời, bạn vẫn có thể bấm **↓** mà không bấm nhầm **Trả lời**, kể cả khi tên người gửi dài.
 

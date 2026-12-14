@@ -214,10 +214,22 @@ fn toast_image_ui(
 fn image_row(
     ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str,
     auto: bool, sender: &str, prefs_error: Option<&str>, actions_w: f32,
-) -> cpui::Response {
+) -> Option<cpui::Response> {
     let url = media.thumbnail_url();
     let width = ui.available_width().max(1.0);
     let (bitmap, status) = bitmap_for(url, visible, MediaVariant::Thumbnail, owner, auto, false);
+    if let Some(bitmap) = bitmap {
+        if !sender.is_empty() {
+            ui.text(sender).font_bold().w_fill().truncate();
+        }
+        let (bw, bh) = bitmap.size();
+        let (w, h) = toast::image_slot(media.width, media.height, width);
+        let scale = (w / bw as f32).min(h.min(56.0) / bh as f32);
+        ui.column().w(width).h(56.0).overflow_hidden().center().children(|ui| {
+            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
+        });
+        return None;
+    }
     let loading = status == "Đang tải ảnh…";
     let failed = if status == "Ảnh — chưa tải" {
         TOAST_IMAGES.with(|images| images.borrow().retry_thumbnails.contains(&(url.to_owned(), owner.to_owned())))
@@ -229,11 +241,19 @@ fn image_row(
     let marker = "[Ảnh]";
     let prefix = if sender.is_empty() { String::new() } else { format!("{sender}: ") };
     let fonts = ui.font_system();
-    // Keep both action slots clear even before the hover animation starts.
+    // On narrow cards the overlay ends before the arrow. Give the sender
+    // the entire remaining line, including when neighbouring actions grow.
+    let narrow = width < NARROW_IMAGE_WIDTH;
     let reserve = fonts.measure(font, marker) + MESSAGE_LINE_HEIGHT + 32.0 + actions_w;
     let fits = fonts.measure(font.bold(), &prefix) + reserve <= width;
     let button = ui.row().w_fill().h(MESSAGE_LINE_HEIGHT).gap(4.0).children(|ui| {
-        if fits {
+        if narrow {
+            if loading || failed {
+                ui.text(if loading { "…" } else { "!" }).line_height(line);
+            }
+            ui.text(prefix.as_str()).font_bold().w_fill().truncate();
+            ui.text(marker).muted().line_height(line);
+        } else if fits {
             ui.rich_text::<()>(|text| {
                 text.bold(prefix.as_str()).text_color(theme.foreground);
                 text.text(marker);
@@ -243,19 +263,19 @@ fn image_row(
             ui.text(marker).muted().line_height(line);
         }
         let button = ui.with_theme(theme, |ui| {
-            let button = ui.button("↓").small().icon(cpui::IconName::ArrowDown).icon_only();
-            let button = if auto { button.primary() } else { button.outline() };
+            let button = ui.button("↓").small().icon(cpui::IconName::Download).icon_only();
+            let button = if auto { button.primary() } else if narrow { button.ghost() } else { button.outline() };
             let state = if auto { "bật" } else { "tắt" };
             let detail = prefs_error.unwrap_or(if failed { "Tải lỗi. Bấm lại để thử lại." }
                 else if loading { "Đang tải ảnh…" } else { "" });
             button.tooltip(format!("Tự tải ảnh đang {state}. Bấm trái tải ảnh, chuột phải bật/tắt tự tải. {detail}")).response()
         });
-        if loading || failed {
+        if !narrow && (loading || failed) {
             ui.text(if loading { "…" } else { "!" }).line_height(line);
         }
         button
     });
-    if visible && button.clicked() && !loading && bitmap.is_none() {
+    if visible && button.clicked() && !loading {
         let (_, result) = bitmap_for(url, true, MediaVariant::Thumbnail, owner, false, true);
         TOAST_IMAGES.with(|images| {
             let mut images = images.borrow_mut();
@@ -266,15 +286,7 @@ fn image_row(
         ui.request_repaint();
     }
     if visible && loading { ui.request_repaint_after(Duration::from_millis(100)); }
-    if let Some(bitmap) = bitmap {
-        let (bw, bh) = bitmap.size();
-        let (w, h) = toast::image_slot(media.width, media.height, width);
-        let scale = (w / bw as f32).min(h.min(56.0) / bh as f32);
-        ui.column().w(width).h(56.0).overflow_hidden().center().children(|ui| {
-            ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
-        });
-    }
-    button
+    Some(button)
 }
 
 fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media, owner: String) {
@@ -2550,6 +2562,7 @@ impl NotifyApp {
         let mut measured_height = 0.0;
         let mut enabled = auto_images;
         let mut toggle_rects = Vec::new();
+        let has_images = card.messages.iter().any(|m| m.media.is_some());
         let prefs_error = self.image_prefs_error.as_deref();
         let mut header_bottom = 0.0;
         let mut next_history_rect = None;
@@ -2609,7 +2622,12 @@ impl NotifyApp {
                             .gap(6.0)
                             .children_with_response(|ui| {
                                 // Only the conversation name yields width to the metadata and controls.
-                                let (_, header) = ui.row().w_fill().h(CONTROL_HOVER_SIZE).gap(3.0).children_with_response(|ui| {
+                                let tight = ui.available_width() < NARROW_IMAGE_WIDTH;
+                                let mut header_theme = ui.theme();
+                                header_theme.control_height_sm = if tight { 20.0 } else { 26.0 };
+                                if tight { header_theme.font_size = 12.0; }
+                                let (_, header) = ui.with_theme(header_theme, |ui| ui.row().w_fill()
+                                    .h(CONTROL_HOVER_SIZE).gap(if tight { 1.0 } else { 3.0 }).children_with_response(|ui| {
                                     use cpui::IconName;
                                     ui.text(title.replace(['\r', '\n'], " ")).font_bold().truncate().w_fill();
                                     if card.message_count > 1 {
@@ -2629,7 +2647,7 @@ impl NotifyApp {
                                         enabled = !auto_images;
                                     }
                                     dismiss = header_button(ui, "✕", IconName::Close, false, busy);
-                                });
+                                }));
                                 header_bottom = header.rect().y + header.rect().h;
                                 ui.key("history", |ui| {
                                     let newest_start = card.messages.len().saturating_sub(5);
@@ -2827,11 +2845,12 @@ impl NotifyApp {
                                                                                 let visible = images_ready && !exiting && toast::image_visible(
                                                                                     message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
                                                                                 let sender = if message.is_group { message.sender.as_str() } else { "" };
-                                                                                let button = image_row(ui, media, visible, &image_owner, auto_images, sender, prefs_error, actions_w);
-                                                                                let rect = button.rect();
-                                                                                if !exiting && rect.w > 0.0 {
-                                                                                    toggle_rects.push((rect.x, rect.y, rect.w, rect.h));
-                                                                                    if visible && button.secondary_clicked() { enabled = !auto_images; }
+                                                                                if let Some(button) = image_row(ui, media, visible, &image_owner, auto_images, sender, prefs_error, actions_w) {
+                                                                                    let rect = button.rect();
+                                                                                    if !exiting && rect.w > 0.0 {
+                                                                                        toggle_rects.push((rect.x, rect.y, rect.w, rect.h));
+                                                                                        if visible && button.secondary_clicked() { enabled = !auto_images; }
+                                                                                    }
                                                                                 }
                                                                                 if preview_lines > 1 && !matches!(message.text.trim(), "" | "[Ảnh]") {
                                                                                     let preview = body.compact_lines(ui.available_width(), ui.font_system(),
@@ -2873,6 +2892,13 @@ impl NotifyApp {
                                                                         .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
                                                                     let overlay_anchor = body_bounds.and_then(|body| message_overlay_anchor(row_rect, body));
                                                                     let anchor_visible = overlay_anchor.is_some();
+                                                                    // A 40px action can reach an adjacent image row too.
+                                                                    let overlay_bounds = body_bounds.map(|mut body| {
+                                                                        if has_images && row_rect.2 < NARROW_IMAGE_WIDTH {
+                                                                            body.2 -= MESSAGE_LINE_HEIGHT + 4.0;
+                                                                        }
+                                                                        body
+                                                                    });
                                                                     // Missing retained bounds and zero measurement-pass rows
                                                                     // are not evidence that a real anchor is occluded. Hide
                                                                     // provisional paint/hits, but preserve its live intent.
@@ -2903,7 +2929,7 @@ impl NotifyApp {
                                                                             && body_bounds.unwrap().3 >= action_h + 20.0;
                                                                         if let Some((action_x, action_y, _, _)) = action_overlay_rect(
                                                                             overlay_anchor.unwrap(), action_top, actions_w,
-                                                                            action_h + if show_failure { 20.0 } else { 0.0 }, body_bounds.unwrap(),
+                                                                            action_h + if show_failure { 20.0 } else { 0.0 }, overlay_bounds.unwrap(),
                                                                         ) {
                                                                         let mut action_button_rects = Vec::new();
                                                                         ui.key("row-action-overlay", |ui| { ui.overlay(Place::At(action_x, action_y))
@@ -2963,7 +2989,7 @@ impl NotifyApp {
                                                                         // Restrict placement to the visible body, below the header.
                                                                         // Until it exists (or when no non-overlapping slot fits),
                                                                         // explicitly hide and retire stale picker hit targets.
-                                                                        let placement = body_bounds.and_then(|body|
+                                                                        let placement = overlay_bounds.and_then(|body|
                                                                             picker_overlay_rect(overlay_anchor.unwrap(), action_top, actions_w, body, ui.window_size()));
                                                                         if let Some((picker_x, picker_y, picker_width, _)) = placement {
                                                                         let picker_button_width = picker_cell_width(picker_width);
@@ -3042,8 +3068,12 @@ impl NotifyApp {
                                     // Keep an idle cue: CPUI's native scrollbar appears on
                                     // hover/scroll, while every earlier entry stays reachable.
                                     if !expanded && newest_start > 0 {
-                                        ui.text(format!("+{newest_start} tin cũ hơn — cuộn lên"))
-                                            .muted();
+                                        let cue = if ui.available_width() < NARROW_IMAGE_WIDTH {
+                                            format!("+{newest_start} tin cũ hơn ↑")
+                                        } else {
+                                            format!("+{newest_start} tin cũ hơn — cuộn lên")
+                                        };
+                                        ui.text(cue).muted().truncate();
                                     } else if extent > history_height + 0.5 {
                                         ui.text("Cuộn lên để xem nội dung cũ hơn").muted();
                                     }
@@ -3432,6 +3462,7 @@ impl cpui::Widget for AccessiblePreview<'_> {
 const CONTROL_REST_SIZE: f32 = 30.0;
 const CONTROL_HOVER_SIZE: f32 = 40.0;
 const MESSAGE_LINE_HEIGHT: f32 = 22.0;
+const NARROW_IMAGE_WIDTH: f32 = 240.0;
 const HISTORY_ROW_MIN_HEIGHT: f32 = MESSAGE_LINE_HEIGHT;
 const HISTORY_ROW_GAP: f32 = 4.0;
 const HISTORY_ACTION_EDGE: f32 = (CONTROL_HOVER_SIZE - HISTORY_ROW_MIN_HEIGHT) / 2.0;
@@ -3722,7 +3753,16 @@ fn header_button(
     disabled: bool,
 ) -> bool {
     let mut theme = ui.theme();
-    theme.control_height_sm = 26.0;
+    theme.control_height_sm = theme.control_height_sm.min(26.0);
+    // CPUI requires a tooltip on icon_only. Use a square, labelled ghost
+    // button with zero spacing so the close glyph stays centred without one.
+    if icon == cpui::IconName::Close {
+        theme.spacing = 0.0;
+        return ui.with_theme(theme, |ui| {
+            ui.button("").small().w(theme.control_height_sm).ghost().icon(icon)
+                .aria_label(label).disabled(disabled).clicked()
+        });
+    }
     ui.with_theme(theme, |ui| {
         let button = ui.button(label).small().icon(icon).icon_only().disabled(disabled);
         let button = if active { button.primary() } else { button.ghost() };

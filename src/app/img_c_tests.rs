@@ -286,8 +286,56 @@ impl App for ImgCSlot {
     }
 }
 
+fn toggleui_n_seed_loaded(source: &Message, auto: bool) {
+    let (_, owner) = image_identity(source);
+    let url = source.media.as_ref().unwrap().thumbnail_url();
+    let mut rgba = Vec::new();
+    for y in 0..60_i32 {
+        for x in 0..80_i32 {
+            let color = if y > 52 - (x - 40).abs() / 2 { [31, 115, 98, 255] }
+                else if y > 15 + (x - 26).abs() { [68, 109, 156, 255] }
+                else if (x - 58).pow(2) + (y - 15).pow(2) < 64 { [255, 199, 60, 255] }
+                else { [158, 218, 250, 255] };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        images.cache.request_gated(url, MediaVariant::Thumbnail, true, &owner, auto, !auto);
+        images.bitmaps.insert(url.into(), Bitmap::from_rgba(80, 60, rgba).unwrap());
+    });
+}
+
 #[test]
-fn img_c_native_bitmap_adds_only_thumbnail_height() {
+fn toggleui_n_loaded_replaces_marker_and_download_for_manual_and_auto() {
+    for auto in [false, true] {
+        TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
+        let mut app = popup();
+        let mut source = Message::display_only("acct", "room", "Ng H Nam", "Bich Tuyền Lê", "[Ảnh]", "m0", true, 1);
+        source.media = Some(img_c_media());
+        let id = app.0.popup_mgr.add(source.clone());
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        assert_eq!(app.0.image_toggle_rects[&id].2, 22.0);
+        if auto {
+            app.0.image_prefs.set(&source.account, &image_identity(&source).0, true).unwrap();
+        }
+        toggleui_n_seed_loaded(&source, auto);
+        for _ in 0..20 {
+            context.frame(&mut target, &mut app);
+        }
+        assert!(!app.0.image_toggle_rects.contains_key(&id));
+        assert!(app.0.earlier_image_rects[&id].is_empty());
+        let tree = context.accessibility();
+        assert!(tree.nodes.iter().any(|(_, n)| n.role() == cpui::accesskit::Role::Image));
+        assert!(!tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value()))
+            .any(|s| s.contains("[Ảnh]") || s == "↓"));
+    }
+    TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
+}
+
+#[test]
+fn img_c_native_bitmap_replaces_placeholder_with_thumbnail() {
     let media = img_c_media();
     TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
     let mut app = ImgCSlot {
@@ -311,7 +359,7 @@ fn img_c_native_bitmap_adds_only_thumbnail_height() {
     for _ in 0..4 {
         context.frame(&mut target, &mut app);
     }
-    assert!((app.height - inline_height - 56.0).abs() < 0.1);
+    assert!((app.height - 56.0).abs() < 0.1);
     assert!(context.accessibility().nodes.iter().any(|(_, node)| {
         node.role() == cpui::accesskit::Role::Image && node.label() == Some("Ảnh — bấm để xem lớn")
     }));
