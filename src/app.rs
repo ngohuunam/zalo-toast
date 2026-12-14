@@ -2638,7 +2638,15 @@ impl NotifyApp {
                                     // Otherwise it escapes max_h on the scroll alone.
                                     // Keep uncapped five-message histories unchanged.
                                     let capped_compact = !expanded && compact_height > compact_max_height;
-                                    let mut history = ui.column().w_fill().gap(6.0);
+                                    // Keep the five-row footprint. At the sticky tail a row gap
+                                    // replaces the top padding. Reserve the difference before
+                                    // the cue, outside the clip, so the preceding row stays hidden.
+                                    let clipped_edge = if !expanded && !capped_compact && newest_start > 0 {
+                                        (HISTORY_ACTION_EDGE - HISTORY_ROW_GAP).max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let mut history = ui.column().w_fill().gap(6.0 + clipped_edge);
                                     if capped_compact {
                                         history = history.h(history_height);
                                     }
@@ -2657,14 +2665,8 @@ impl NotifyApp {
                                     let mut scroll = ui.scroll().w_fill().stick_to_end();
                                     scroll = if capped_compact {
                                         scroll.h_fill()
-                                    } else if !expanded && newest_start > 0 {
-                                        // At the sticky tail the first of five rows follows a gap,
-                                        // not the content's top padding. Extra space here exposes
-                                        // the preceding row. Keep both actual scroll ends padded.
-                                        let excess = (HISTORY_ACTION_EDGE - HISTORY_ROW_GAP).max(0.0);
-                                        scroll.max_h(history_height - excess)
                                     } else {
-                                        scroll.max_h(history_height)
+                                        scroll.max_h(history_height - clipped_edge)
                                     };
                                     let (extent, _) = scroll.children_with_response(|ui| {
                                             let (_, content) = ui
