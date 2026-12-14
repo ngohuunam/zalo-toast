@@ -10,6 +10,7 @@ pub mod contacts;
 pub mod contacts_dock;
 pub mod engine;
 pub mod media;
+pub mod image_prefs;
 pub mod image_viewer;
 pub mod update;
 pub mod settings;

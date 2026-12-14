@@ -95,9 +95,17 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 1. Nhập **địa chỉ node**, **token nhà vận hành** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
 2. Tin đến bật thẻ thu gọn; cuộn đọc lịch sử, bấm nội dung để mở rộng, trả lời/react/trích dẫn. **Thu gọn** giữ nháp. HTTP thành công chỉ có nghĩa node nhận yêu cầu, không chứng minh giao tận người nhận.
-3. **Thử thông báo** tạo demo cục bộ. **Tắt hết** xóa các thẻ không gửi tin, nháp tương ứng và bộ đếm tràn. Ứng dụng giữ lại cảnh báo và các thẻ đang gửi cùng ảnh của chúng. Với các thẻ bị tắt, ứng dụng hủy ảnh đang chờ tải và bỏ qua kết quả tải về muộn. Ảnh đã lưu vẫn nằm trong cache theo giới hạn 32 MiB. Cửa sổ xem ảnh lớn vẫn mở. Sau khi tắt các thẻ hoặc đóng popup, bạn vẫn nhận được tin mới và ảnh vẫn tải bình thường.
+3. **Thử thông báo** tạo demo cục bộ. **Tắt hết** xóa các thẻ không gửi tin, nháp tương ứng và bộ đếm tràn. Ứng dụng giữ lại cảnh báo và các thẻ đang gửi cùng ảnh của chúng. Với các thẻ bị tắt, ứng dụng hủy ảnh đang chờ tải và bỏ qua kết quả tải về muộn. Ảnh đã lưu vẫn nằm trong cache theo giới hạn 32 MiB. Cửa sổ xem ảnh lớn vẫn mở. Sau khi tắt các thẻ hoặc đóng popup, bạn vẫn nhận được tin mới và ảnh được tải theo tùy chọn của từng hội thoại.
 4. **Chuyển màn hình thông báo** trên form hoặc menu khay đổi màn hình mà không xóa thẻ. Bấm **Lưu .env** để nhớ lựa chọn.
 5. Đóng cửa sổ chính / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; chuột phải → **Thoát** để dừng hẳn. Version trên form/title/menu lấy từ `CARGO_PKG_VERSION`.
+
+### Tự tải ảnh theo hội thoại
+
+Mặc định, ứng dụng chỉ hiện khung giữ chỗ và không gửi yêu cầu tải ảnh qua mạng. Bấm **Tải** để tải riêng ảnh đó một lần. Thao tác này vẫn giữ **Tự tải ảnh** ở trạng thái tắt.
+
+Bật **Tự tải ảnh** ngay trên thẻ để tải các ảnh còn thiếu và tự tải ảnh khi thẻ hiện lần sau. Tắt tùy chọn để hủy ngay các lượt tải đang chờ của riêng hội thoại đó. Bạn có thể đổi tùy chọn cả trong nhóm khóa.
+
+Ứng dụng tự lưu ngay lựa chọn cho từng tài khoản và hội thoại vào `image-prefs.json` cạnh `.env`. Khi khởi động lại, ứng dụng khôi phục lựa chọn đã lưu. Nếu tệp hỏng, ứng dụng báo lỗi và tắt tự tải.
 
 ### Lưu/nạp credential `.env`
 

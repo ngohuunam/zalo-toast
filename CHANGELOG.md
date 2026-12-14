@@ -4,9 +4,14 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — Tự tải ảnh theo hội thoại (imgbudget-c)
+
+- **Tự tải ảnh** mặc định tắt. Bấm **Tải** để tải một ảnh mà không bật tự tải. Bật ngay trên thẻ để tải các ảnh còn thiếu, kể cả trong nhóm khóa. Tắt để hủy các lượt tải đang chờ của riêng hội thoại đó.
+- Ứng dụng tự lưu lựa chọn theo tài khoản và hội thoại vào `image-prefs.json` cạnh `.env`. Nếu tệp hỏng, ứng dụng báo lỗi và tắt tự tải.
+
 ### Changed — Tắt hết (imgbudget-b)
 
-- **Tắt hết** hủy các yêu cầu tải ảnh đang chờ của thẻ bị tắt và bỏ qua kết quả về muộn của lượt tải dở, không lưu vào cache. Thẻ đang gửi và ảnh của chúng, cảnh báo, ảnh đã lưu theo giới hạn 32 MiB và cửa sổ xem ảnh đang mở đều được giữ nguyên. Tin mới vẫn tải ảnh bình thường.
+- **Tắt hết** hủy các yêu cầu tải ảnh đang chờ của thẻ bị tắt và bỏ qua kết quả về muộn của lượt tải dở, không lưu vào cache. Thẻ đang gửi và ảnh của chúng, cảnh báo, ảnh đã lưu theo giới hạn 32 MiB và cửa sổ xem ảnh đang mở đều được giữ nguyên. Ảnh trong tin mới tuân theo tùy chọn của từng hội thoại.
 
 ### Changed — bộ nhớ ảnh (imgbudget-a)
 

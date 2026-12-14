@@ -101,7 +101,16 @@ impl Bus {
 // ---------------------------------------------------------------------------
 // Helpers.
 
-use zrust_notify_cpui::media::{MediaVariant, MediaState};
+use zrust_notify_cpui::media::{MediaVariant, MediaState, MANUAL_RETRY};
+use zrust_notify_cpui::image_prefs::ImagePrefs;
+
+// Length-prefix the account so arbitrary delimiters in either ID are safe.
+fn image_identity(message: &Message) -> (String, String) {
+    let kind = if message.is_group { "group" } else { "direct" };
+    let conversation = format!("{kind}:{}", message.conversation_id);
+    let owner = format!("{}:{}{conversation}", message.account.len(), message.account);
+    (conversation, owner)
+}
 
 // CPUI clones the same Arc<[u8]> held by MediaCache. Keep bitmap handles
 // only while pinned, dropping them before allowing eviction of the pixels.
@@ -112,6 +121,8 @@ struct ToastImages {
     visible: HashSet<String>,
     full: Option<Bitmap>,
     viewer: Option<zrust_notify_cpui::engine::Media>,
+    viewer_owner: String,
+    retry_thumbnails: HashSet<(String, String)>,
 }
 impl ToastImages {
     fn close_viewer(&mut self) {
@@ -122,6 +133,7 @@ impl ToastImages {
 
     fn finish_frame(&mut self) {
         self.bitmaps.retain(|url, _| self.visible.contains(url));
+        self.retry_thumbnails.retain(|(url, _)| self.visible.contains(url));
         self.cache.finish_frame(&self.visible);
         self.visible.clear();
     }
@@ -133,15 +145,14 @@ thread_local! {
 
 fn image_window() -> Window { Window::named("toast-image") }
 
-fn image_bitmap(url: &str, visible: bool) -> (Option<Bitmap>, String) {
-    bitmap_for(url, visible, MediaVariant::Thumbnail)
-}
-
-fn bitmap_for(url: &str, visible: bool, variant: MediaVariant) -> (Option<Bitmap>, String) {
+fn bitmap_for(
+    url: &str, visible: bool, variant: MediaVariant, owner: &str, auto: bool, manual: bool,
+) -> (Option<Bitmap>, String) {
     TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
+        let authorized = images.cache.is_authorized(url, variant, owner);
         if !visible {
-            return match images.bitmaps.get(url) {
+            return match images.bitmaps.get(url).filter(|_| authorized) {
                 Some(bitmap) => (Some(bitmap.clone()), String::new()),
                 None => (None, "Ảnh — chưa tải".into()),
             };
@@ -154,12 +165,15 @@ fn bitmap_for(url: &str, visible: bool, variant: MediaVariant) -> (Option<Bitmap
             }
             MediaVariant::Full => images.full.as_ref(),
         };
-        if let Some(bitmap) = handle {
+        // New owners must pass through request_gated to record their grant.
+        if let Some(bitmap) = handle.filter(|_| authorized && !manual) {
             images.cache.contains_variant(url, variant);
             return (Some(bitmap.clone()), String::new());
         }
-        images.cache.request_variant(url, variant);
-        match images.cache.state_variant(url, variant) {
+        match images.cache.request_gated(url, variant, visible, owner, auto, manual) {
+            // The cache also uses Loading for a missing entry. Do not poll a blocked URL.
+            MediaState::Loading if !auto && !images.cache.is_authorized(url, variant, owner) =>
+                (None, "Ảnh — chưa tải".into()),
             MediaState::Ready { width, height, rgba } => {
                 let Some(bitmap) = Bitmap::from_rgba(width, height, rgba) else {
                     return (None, "Không đọc được ảnh".into());
@@ -176,10 +190,25 @@ fn bitmap_for(url: &str, visible: bool, variant: MediaVariant) -> (Option<Bitmap
     })
 }
 
-fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool) {
+fn reveal_manual_image(dimmed: bool, highlighted: bool, read: bool) -> bool {
+    dimmed && !highlighted && !read
+}
+
+#[cfg(test)]
+#[test]
+fn imgbudget_c_compact_manual_image_expands_once() {
+    assert!(reveal_manual_image(true, false, false));
+    assert!(!reveal_manual_image(true, false, true));
+    assert!(!reveal_manual_image(false, false, false));
+    assert!(!reveal_manual_image(true, true, false));
+}
+
+fn toast_image_ui(
+    ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str, auto: bool,
+) {
     let url = media.thumbnail_url();
     let (width, height) = toast::image_slot(media.width, media.height, ui.available_width());
-    let (bitmap, status) = image_bitmap(url, visible);
+    let (bitmap, status) = bitmap_for(url, visible, MediaVariant::Thumbnail, owner, auto, false);
     // The exact same slot exists before, during and after a failed request.
     // No card/bubble surface is attached to the image itself.
     ui.column().w(width).h(height).overflow_hidden().center().children(|ui| {
@@ -188,6 +217,20 @@ fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, vis
             let scale = (width / bw as f32).min(height / bh as f32);
             ui.image(&bitmap).size(bw as f32 * scale, bh as f32 * scale).alt("Ảnh — bấm để xem lớn");
         } else {
+            if visible && status == "Ảnh — chưa tải" {
+                let key = (url.to_owned(), owner.to_owned());
+                let busy = TOAST_IMAGES.with(|images| images.borrow().retry_thumbnails.contains(&key));
+                if ui.button(if busy { MANUAL_RETRY } else { "Tải" }).small().clicked() {
+                    let (_, result) = bitmap_for(url, true, MediaVariant::Thumbnail, owner, false, true);
+                    TOAST_IMAGES.with(|images| {
+                        let mut images = images.borrow_mut();
+                        if result == MANUAL_RETRY { images.retry_thumbnails.insert(key); }
+                        else { images.retry_thumbnails.remove(&key); }
+                    });
+                    ui.request_repaint();
+                }
+                return;
+            }
             ui.text(&status).muted().line_clamp(2);
             if visible && status == "Đang tải ảnh…" {
                 ui.progress(None).w_fill();
@@ -197,13 +240,17 @@ fn toast_image_ui(ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, vis
     });
 }
 
-fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media) {
+fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media, owner: String) {
     // Prefer decoded dimensions if already available; wire dimensions can be unknown.
     let dimensions = TOAST_IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         images.close_viewer();
         images.cache.set_viewer(Some(&media.href));
-        let dimensions = match images.cache.state(&media.href) {
+        images.viewer_owner = owner;
+        // Opening an already displayed image is a single explicit full-size request.
+        let dimensions = match images.cache.request_gated(
+            &media.href, MediaVariant::Full, true, &images.viewer_owner, false, true,
+        ) {
             MediaState::Ready { width, height, .. } => (width, height),
             _ => (media.width, media.height),
         };
@@ -228,7 +275,11 @@ fn image_viewer_ui(ui: &mut Ui<'_>) {
     let media = TOAST_IMAGES.with(|images| images.borrow().viewer.clone());
     let Some(media) = media else { ui.close_window(); return; };
     let window = ui.window_size();
-    let (bitmap, status) = bitmap_for(&media.href, true, MediaVariant::Full);
+    let owner = TOAST_IMAGES.with(|images| images.borrow().viewer_owner.clone());
+    let (bitmap, status) = bitmap_for(&media.href, true, MediaVariant::Full, &owner, false, false);
+    let status = if status == "Ảnh — chưa tải" {
+        "Đang bận — đóng và mở lại để thử lại".to_owned()
+    } else { status };
     let dimensions = bitmap.as_ref().map(|bitmap| bitmap.size())
         .unwrap_or((media.width, media.height));
     let rect = zrust_notify_cpui::image_viewer::image_rect(
@@ -659,6 +710,9 @@ pub struct NotifyApp {
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
     env_path: Option<PathBuf>,
+    image_prefs: ImagePrefs,
+    image_prefs_error: Option<String>,
+    image_toggle_rects: HashMap<u64, (f32, f32, f32, f32)>,
     settings_status: String,
     status: String,
     /// Latest connection-health state reported by the node for its
@@ -1438,6 +1492,9 @@ impl NotifyApp {
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
                 ui.heading(crate::APP_TITLE);
+                if let Some(error) = &self.image_prefs_error {
+                    ui.text(format!("Tự tải ảnh — {error}"));
+                }
                 ui.card().w_fill().p(12.0).gap(6.0).children(|ui| {
                     ui.checkbox(&mut toast_filter.enabled, "Lọc thông báo");
                     ui.text("Từ khóa (tin mới nhất; các chiều khớp tất cả)").muted();
@@ -1637,6 +1694,7 @@ impl NotifyApp {
         self.reaction_pickers.retain(|id, _| ids.contains(id));
         self.message_rows.retain(|(id, _), _| ids.contains(id));
         self.history_viewports.retain(|id, _| ids.contains(id));
+        self.image_toggle_rects.retain(|id, _| ids.contains(id));
         self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_card_rects.retain(|id, _| ids.contains(id));
@@ -1770,7 +1828,8 @@ impl NotifyApp {
                     .chain(self.picker_overlay_rects.values())
                     .any(|rects| hit_rects_contains(rects, p))
                     || self.composer_overlay_rects.values().copied().any(|rect| rect_contains(rect, p));
-                (!on_overlay).then(|| row_at(p, 0.0)
+                let on_toggle = self.image_toggle_rects.values().any(|rect| rect_contains(*rect, p));
+                (!on_overlay && !on_toggle).then(|| row_at(p, 0.0)
                     .or_else(|| row_at(p, 12.0))
                     .map(|key| (key, p))).flatten()
             });
@@ -1791,15 +1850,31 @@ impl NotifyApp {
                                 p.0 >= x && p.0 < x + w
                                     && p.1 >= y - 12.0 && p.1 < y + h + 12.0
                                     && !on_overlay
+                                    && !self.image_toggle_rects.values().any(|rect| rect_contains(*rect, p))
                                     && self.history_viewports.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                                     && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
                         if moved <= 6.0 && on_row {
-                            let media = cards.iter().find(|card| card.id == cid)
-                                .and_then(|card| card.messages.get(idx))
-                                .and_then(|message| message.media.clone());
-                            if let Some(media) = media {
-                                open_image(ui, media);
+                            let message = cards.iter().find(|card| card.id == cid)
+                                .and_then(|card| card.messages.get(idx));
+                            if let Some((message, media)) = message.and_then(|m| m.media.as_ref().map(|media| (m, media))) {
+                                let (conversation, owner) = image_identity(message);
+                                let loaded = TOAST_IMAGES.with(|images| {
+                                    let images = images.borrow();
+                                    let url = media.thumbnail_url();
+                                    images.bitmaps.contains_key(url)
+                                        && images.cache.is_authorized(url, MediaVariant::Thumbnail, &owner)
+                                });
+                                let auto = self.image_prefs.enabled(&message.account, &conversation);
+                                if loaded || auto {
+                                    open_image(ui, media.clone(), owner);
+                                } else if self.toasts.items.iter().find(|t| t.card.id == cid).is_some_and(|t| {
+                                    let read = t.read_messages.iter().any(|m| toast::same_read_message(m, message));
+                                    reveal_manual_image(t.dimmed(presentation_now), highlighted, read)
+                                }) {
+                                    // Reveal the slot once. Only Tải may start the manual request.
+                                    self.pending_body_expand = Some((cid, idx));
+                                }
                             } else {
                                 self.pending_body_expand = Some((cid, idx));
                             }
@@ -2213,6 +2288,8 @@ impl NotifyApp {
         }
         let mgr = self.popup_mgr.clone();
         let images_ready = self.popup_ready;
+        let (conversation, image_owner) = image_identity(&card.message);
+        let auto_images = self.image_prefs.enabled(&card.message.account, &conversation);
         // card_ui owns its measurement contract, including direct renderers
         // which do not pass the previous frame's returned history viewport.
         let history_viewport_rect = history_viewport_rect
@@ -2653,7 +2730,7 @@ impl NotifyApp {
                                                                                 } else {
                                                                                     let visible = images_ready && !exiting && toast::image_visible(
                                                                                         message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
-                                                                                    toast_image_ui(ui, media, visible);
+                                                                                    toast_image_ui(ui, media, visible, &image_owner, auto_images);
                                                                                     if !message.text.trim().is_empty() {
                                                                                         let preview = body.compact_lines(ui.available_width(), ui.font_system(),
                                                                                             cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale), 1);
@@ -2996,6 +3073,44 @@ impl NotifyApp {
             // whenever a caller omits its optional measurement argument.
             if history_viewport_rect != Some(rect) { ui.request_repaint(); }
             self.history_viewports.insert(card.id, rect);
+        }
+        // Attach only to measured history. Keep the control outside scroll flow
+        // and independent of reply permissions, including locked groups.
+        self.image_toggle_rects.remove(&card.id);
+        let image_bounds = next_picker_card_rect.zip(next_history_rect)
+            .and_then(|(card, history)| overlay_body_bounds(card, history, ui.window_size()));
+        if let Some((x, y, w, h)) = image_bounds {
+            let width = 124.0;
+            let height = MESSAGE_LINE_HEIGHT;
+            // Leave the trailing edge available for reaction and reply hits where possible.
+            let left = (x + w - width - (2.0 * CONTROL_HOVER_SIZE + 6.0)).max(x);
+            let top = y + h - height;
+            if !exiting && w >= width && top >= y.max(header_bottom) {
+                self.image_toggle_rects.insert(card.id, (left, top, width, height));
+                let mut enabled = auto_images;
+                ui.key(("image-auto", card.id), |ui| {
+                    ui.overlay(Place::At(left, top)).w(width).h(height)
+                        .opacity(progress * (1.0 - 0.5 * dim))
+                        .children(|ui| {
+                            let label = if self.image_prefs_error.is_some() { "Tự tải ảnh ⚠" } else { "Tự tải ảnh" };
+                            ui.checkbox(&mut enabled, label);
+                        });
+                });
+                if enabled != auto_images {
+                    match self.image_prefs.set(&card.message.account, &conversation, enabled) {
+                        Ok(()) => {
+                            if !enabled {
+                                TOAST_IMAGES.with(|images| images.borrow().cache.cancel_conversation(&image_owner));
+                            }
+                            if self.env_path.is_some() { self.image_prefs_error = None; }
+                        }
+                        Err(error) => {
+                            self.image_prefs_error = Some(format!("Không lưu được image-prefs.json: {error}. Giữ nguyên tùy chọn."));
+                        }
+                    }
+                    ui.request_repaint();
+                }
+            }
         }
         // Send status is paint-only: never add a lane or change preview width.
         let sending = card.status == CardStatus::Sending;
@@ -3677,6 +3792,8 @@ pub fn run() {
     let env_path = std::env::current_exe()
         .ok()
         .and_then(|exe| settings::path_for_executable(&exe));
+    let (image_prefs, image_prefs_error) = env_path.as_deref().map(ImagePrefs::load)
+        .unwrap_or_else(|| (ImagePrefs::default(), Some("Không xác định được đường dẫn .env để lưu tùy chọn ảnh.".into())));
     let mut app = NotifyApp {
         bus,
         desktop_tray: tray_result.ok(),
@@ -3720,6 +3837,9 @@ pub fn run() {
         auto_connect: false,
         auto_connect_epoch: None,
         env_path,
+        image_prefs,
+        image_prefs_error,
+        image_toggle_rects: HashMap::new(),
         settings_status: String::new(),
         status,
         health: None,

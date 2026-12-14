@@ -50,13 +50,99 @@ fn img_c_lazy_gate_rejects_unmeasured_hidden_and_edge_touching_rows() {
 fn img_c_invisible_image_does_not_start_cache_request() {
     let url = "https://example.invalid/not-visible-img-c.png";
     assert!(TOAST_IMAGES.with(|images| !images.borrow().cache.contains(url)));
-    assert_eq!(image_bitmap(url, false).1, "Ảnh — chưa tải");
+    assert_eq!(bitmap_for(url, false, MediaVariant::Thumbnail, "test", true, false).1, "Ảnh — chưa tải");
     assert!(TOAST_IMAGES.with(|images| !images.borrow().cache.contains(url)));
 }
 
 #[test]
+fn imgbudget_c_owner_separates_accounts_and_conversation_kinds() {
+    let mut message = fields_restricted("");
+    message.account = "a:group:b".into();
+    message.conversation_id = "c".into();
+    message.is_group = true;
+    let group = image_identity(&message);
+    message.conversation_name = "renamed".into();
+    assert_eq!(group, image_identity(&message));
+    message.is_group = false;
+    assert_ne!(group.0, image_identity(&message).0);
+    message.is_group = true;
+    message.account = "a".into();
+    message.conversation_id = "bgroup:c".into();
+    assert_ne!(group.1, image_identity(&message).1);
+}
+
+#[test]
+fn imgbudget_c_blocked_thumbnail_is_idle_until_manual_click() {
+    let url = "http://example.invalid/imgbudget-c-manual.png";
+    let thumb = MediaVariant::Thumbnail;
+    let contains = || TOAST_IMAGES.with(|images| images.borrow().cache.contains_variant(url, thumb));
+    assert_eq!(bitmap_for(url, true, thumb, "owner", false, false).1, "Ảnh — chưa tải");
+    assert!(!contains());
+    assert!(bitmap_for(url, true, thumb, "owner", false, true).1.contains("HTTPS"));
+    assert!(contains());
+    assert!(TOAST_IMAGES.with(|images| !images.borrow().cache.contains(url)));
+}
+
+#[test]
+fn imgbudget_c_toggle_on_open_card_loads_then_cancels_only_its_queue() {
+    use MediaVariant::Thumbnail;
+
+    // Hold all four workers at a loopback TLS handshake. FIFO requests behind
+    // them stay queued until the listener drops, even on a fast network.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let current = format!("{base}/current");
+    let other = format!("{base}/other");
+    let cache = TOAST_IMAGES.with(|images| images.borrow().cache.clone());
+    let blockers = (0..4).map(|i| format!("{base}/hold-{i}")).collect::<Vec<_>>();
+    for url in &blockers {
+        cache.request(url);
+    }
+
+    let mut app = popup();
+    let mut source = fields_restricted("");
+    source.account = "account".into();
+    source.conversation_id = "current".into();
+    source.is_group = true;
+    source.media = Some(img_c_media());
+    source.media.as_mut().unwrap().thumb = current.clone();
+    let (conversation, owner) = image_identity(&source);
+    let mut sibling = source.clone();
+    sibling.conversation_id = "other".into();
+    let (_, other_owner) = image_identity(&sibling);
+    let id = app.0.popup_mgr.add(source);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert!(app.0.image_toggle_rects.contains_key(&id));
+    assert!(!app.0.image_prefs.enabled("account", &conversation));
+    assert!(!cache.contains_variant(&current, Thumbnail));
+
+    click_label(&mut app, &mut context, &mut target, "Tự tải ảnh");
+    context.frame(&mut target, &mut app);
+    assert!(app.0.image_prefs.enabled("account", &conversation));
+    // A missing entry also reports Loading, so require a real owner and key.
+    let assert_queued = |url: &str, owner: &str| {
+        assert!(cache.contains_variant(url, Thumbnail));
+        assert!(cache.is_authorized(url, Thumbnail, owner));
+        assert!(matches!(cache.state_variant(url, Thumbnail), MediaState::Loading));
+    };
+    assert_queued(&current, &owner);
+    cache.request_gated(&other, Thumbnail, true, &other_owner, true, false);
+    assert_queued(&other, &other_owner);
+
+    click_label(&mut app, &mut context, &mut target, "Tự tải ảnh");
+    context.frame(&mut target, &mut app);
+    assert!(app.0.image_toggle_rects.contains_key(&id));
+    assert!(!app.0.image_prefs.enabled("account", &conversation));
+    assert!(!cache.contains_variant(&current, Thumbnail));
+    assert!(!cache.is_authorized(&current, Thumbnail, &owner));
+    assert_queued(&other, &other_owner);
+    assert!(blockers.iter().all(|url| matches!(cache.state(url), MediaState::Loading)));
+}
+
+#[test]
 fn img_c_loader_rejection_reason_survives_ui_mapping() {
-    let (_, error) = image_bitmap("http://example.invalid/rejected.png", true);
+    let (_, error) = bitmap_for("http://example.invalid/rejected.png", true, MediaVariant::Thumbnail, "test", true, false);
     assert!(error.contains("HTTPS"), "{error}");
     assert!(!error.contains("hết hạn"));
 }
@@ -68,7 +154,7 @@ struct ImgCSlot {
 impl App for ImgCSlot {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let (_, response) = ui.column().w(300.0).children_with_response(|ui| {
-            toast_image_ui(ui, &self.media, false);
+            toast_image_ui(ui, &self.media, false, "test", false);
         });
         self.height = response.rect().h;
     }

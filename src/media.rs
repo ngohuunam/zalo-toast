@@ -10,6 +10,7 @@ pub const IMAGE_MEMORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 pub const THUMBNAIL_MAX_EDGE: u32 = 768;
 const CACHE_ENTRIES: usize = 64;
 const WORKERS: usize = 4;
+pub const MANUAL_RETRY: &str = "Đang bận — thử lại";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MediaVariant {
@@ -37,10 +38,26 @@ impl CacheKey {
 }
 
 #[derive(Default)]
+struct Owners {
+    auto: HashSet<String>,
+    manual: HashSet<String>,
+    ungated: bool,
+}
+
+impl Owners {
+    fn allows(&self, owner: &str) -> bool {
+        self.manual.contains(owner) || self.auto.contains(owner)
+    }
+}
+
+#[derive(Default)]
 struct Cache {
     entries: HashMap<CacheKey, MediaState>,
     order: VecDeque<CacheKey>,
     queue: VecDeque<CacheKey>,
+    // Grants live as long as the pixels (including an oversized viewer image).
+    owners: HashMap<CacheKey, Owners>,
+    pending: HashSet<CacheKey>,
     // A worker holds its own Arc until completion, so a retry of the same
     // key can never reuse a cancelled request's identity.
     in_flight: HashMap<CacheKey, Arc<()>>,
@@ -71,35 +88,85 @@ impl MediaCache {
     }
 
     pub fn request_variant(&self, url: &str, variant: MediaVariant) {
+        self.request_inner(url, variant, None);
+    }
+
+    /// Check before reusing a URL-keyed bitmap or treating Loading as a live job.
+    pub fn is_authorized(&self, url: &str, variant: MediaVariant, owner: &str) -> bool {
+        self.inner.lock().unwrap().owners.get(&CacheKey::new(url, variant))
+            .is_some_and(|owners| owners.allows(owner))
+    }
+
+    /// A manual click grants access for the lifetime of this entry only.
+    pub fn request_gated(
+        &self, url: &str, variant: MediaVariant, visible: bool, owner: &str,
+        auto: bool, manual: bool,
+    ) -> MediaState {
+        self.request_inner(url, variant, Some((owner, visible && auto, visible && manual)))
+    }
+
+    fn request_inner(&self, url: &str, variant: MediaVariant, grant: Option<(&str, bool, bool)>) -> MediaState {
         let mut cache = self.inner.lock().unwrap();
         let key = CacheKey::new(url, variant);
-        if cache.viewer.as_ref() == Some(&key) && cache.oversized.is_some() { return; }
-        if cache.entries.contains_key(&key) {
+        if let Some((owner, false, false)) = grant {
+            if !cache.owners.get(&key).is_some_and(|owners| owners.allows(owner)) {
+                return MediaState::Loading;
+            }
+        }
+        let oversized = cache.viewer.as_ref() == Some(&key) && cache.oversized.is_some();
+        let existing = oversized || cache.entries.contains_key(&key);
+        if !existing && cache.entries.len() >= CACHE_ENTRIES && !evict_one(&mut cache, None) {
+            if matches!(grant, Some((_, _, true))) {
+                return MediaState::Error(MANUAL_RETRY.into());
+            }
+            return MediaState::Loading;
+        }
+        let owners = cache.owners.entry(key.clone()).or_default();
+        if let Some((owner, auto, manual)) = grant {
+            if auto { owners.auto.insert(owner.to_owned()); }
+            if manual { owners.manual.insert(owner.to_owned()); }
+        } else {
+            owners.ungated = true;
+        }
+        if oversized { return cache.oversized.clone().unwrap(); }
+        if existing {
             touch(&mut cache, &key);
-            return;
-        }
-        if cache.entries.len() >= CACHE_ENTRIES {
-            if !evict_one(&mut cache, None) { return; }
-        }
-        if let Err(error) = https_url(url) {
-            cache.order.push_back(key.clone());
-            cache.entries.insert(key, MediaState::Error(error));
-            return;
+            return cache.entries[&key].clone();
         }
         cache.order.push_back(key.clone());
+        if let Err(error) = https_url(url) {
+            let state = MediaState::Error(error);
+            cache.entries.insert(key, state.clone());
+            return state;
+        }
+        cache.pending.insert(key.clone());
         cache.entries.insert(key.clone(), MediaState::Loading);
-        cache.queue.push_back(key);
-        if cache.active >= WORKERS { return; }
+        cache.queue.push_back(key.clone());
+        if cache.active >= WORKERS { return MediaState::Loading; }
         cache.active += 1;
         let inner = self.inner.clone();
         // Spawn failure must not strand a Loading entry or leak a worker slot.
         if std::thread::Builder::new().name("toast-media".into()).spawn(move || worker(inner)).is_err() {
             cache.active -= 1;
             if cache.active == 0 {
-                while let Some(key) = cache.queue.pop_front() {
-                    cache.entries.insert(key, MediaState::Error("Không khởi tạo được luồng tải ảnh.".into()));
+                while let Some(job) = cache.queue.pop_front() {
+                    cache.pending.remove(&job);
+                    cache.entries.insert(job, MediaState::Error("Không khởi tạo được luồng tải ảnh.".into()));
                 }
             }
+        }
+        cache.entries[&key].clone()
+    }
+
+    /// Disabling auto leaves explicit clicks and other conversations intact.
+    pub fn cancel_conversation(&self, owner: &str) {
+        let mut cache = self.inner.lock().unwrap();
+        let abandoned: Vec<_> = cache.owners.iter_mut().filter_map(|(key, owners)| {
+            (owners.auto.remove(owner) && owners.auto.is_empty()
+                && owners.manual.is_empty() && !owners.ungated).then(|| key.clone())
+        }).collect();
+        for key in abandoned {
+            if cache.pending.contains(&key) { cancel_job(&mut cache, &key); }
         }
     }
 
@@ -113,14 +180,11 @@ impl MediaCache {
         };
         // Dequeue and cancellation serialize on this lock. A job already
         // claimed by a worker loses permission to publish its completion.
-        cache.queue.retain(|key| !cancelled(key));
         let loading: Vec<_> = cache.entries.iter().filter_map(|(key, state)| {
             (cancelled(key) && matches!(state, MediaState::Loading)).then(|| key.clone())
         }).collect();
         for key in loading {
-            cache.in_flight.remove(&key);
-            cache.visible.remove(&key);
-            remove_key(&mut cache, &key);
+            cancel_job(&mut cache, &key);
         }
     }
 
@@ -158,7 +222,9 @@ impl MediaCache {
         let mut cache = self.inner.lock().unwrap();
         let viewer = url.map(|url| CacheKey::new(url, MediaVariant::Full));
         if cache.viewer != viewer {
-            cache.oversized = None;
+            if cache.oversized.take().is_some() {
+                if let Some(old) = cache.viewer.take() { cache.owners.remove(&old); }
+            }
             cache.viewer = viewer;
         }
     }
@@ -172,6 +238,14 @@ impl MediaCache {
     }
 }
 
+fn cancel_job(cache: &mut Cache, key: &CacheKey) {
+    cache.queue.retain(|queued| queued != key);
+    cache.pending.remove(key);
+    cache.in_flight.remove(key);
+    cache.visible.remove(key);
+    remove_key(cache, key);
+}
+
 fn touch(cache: &mut Cache, key: &CacheKey) {
     if let Some(index) = cache.order.iter().position(|candidate| candidate == key) {
         let key = cache.order.remove(index).unwrap();
@@ -183,6 +257,9 @@ fn remove_key(cache: &mut Cache, key: &CacheKey) -> Option<MediaState> {
     if let Some(index) = cache.order.iter().position(|candidate| candidate == key) {
         cache.order.remove(index);
     }
+    if cache.viewer.as_ref() != Some(key) || cache.oversized.is_none() {
+        cache.owners.remove(key);
+    }
     cache.entries.remove(key)
 }
 
@@ -193,6 +270,7 @@ fn evict_one(cache: &mut Cache, protected: Option<&[(&str, MediaVariant)]>) -> b
         cache.viewer.as_ref() != Some(key) && !cache.visible.contains(key) && !kept && !matches!(cache.entries.get(key), Some(MediaState::Loading))
     }) else { return false; };
     let key = cache.order.remove(index).unwrap();
+    cache.owners.remove(&key);
     cache.entries.remove(&key);
     true
 }
@@ -229,12 +307,13 @@ fn worker_with(
 }
 
 fn complete(cache: &mut Cache, key: CacheKey, state: MediaState) {
+    cache.pending.remove(&key);
     let bytes = match &state { MediaState::Ready { rgba, .. } => rgba.len(), _ => 0 };
     if bytes > IMAGE_MEMORY_BUDGET_BYTES {
-        remove_key(cache, &key);
         if cache.viewer.as_ref() == Some(&key) {
             cache.oversized = Some(state);
         }
+        remove_key(cache, &key);
         return;
     }
     while cache.entries.values().map(|entry| match entry {
@@ -360,6 +439,134 @@ fn decode_variant(bytes: &[u8], variant: MediaVariant) -> Result<MediaState, Str
 #[cfg(test)]
 mod media_pipeline_tests {
     use super::*;
+
+    #[test]
+    fn imgbudget_c_shared_url_requires_grant_and_manual_viewer_survives_opt_out() {
+        use MediaVariant::{Full, Thumbnail};
+        let cache = MediaCache::default();
+        cache.inner.lock().unwrap().active = WORKERS;
+        let url = "https://example.test/shared";
+        let poll = |variant, owner| cache.request_gated(url, variant, true, owner, false, false);
+        cache.request_gated(url, Thumbnail, true, "a", true, false);
+        assert!(matches!(poll(Thumbnail, "b"), MediaState::Loading));
+        assert!(!cache.is_authorized(url, Thumbnail, "b"));
+        cache.set_viewer(Some(url));
+        cache.request_gated(url, Full, true, "a", false, true);
+        cache.request_gated(url, Thumbnail, true, "c", true, false);
+        cache.cancel_conversation("a");
+        assert!(!cache.is_authorized(url, Thumbnail, "a"));
+        assert!(cache.is_authorized(url, Thumbnail, "c"));
+        assert!(cache.is_authorized(url, Full, "a"));
+        worker_with(cache.inner.clone(), |_, _| {
+            Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![1; 4].into() })
+        });
+        assert!(matches!(poll(Full, "a"), MediaState::Ready { .. }));
+        assert!(matches!(poll(Thumbnail, "c"), MediaState::Ready { .. }));
+        assert!(matches!(poll(Thumbnail, "b"), MediaState::Loading));
+        assert!(!cache.is_authorized(url, Thumbnail, "b"));
+        assert!(matches!(cache.request_gated(url, Thumbnail, true, "b", false, true),
+            MediaState::Ready { .. }));
+        cache.cancel_conversation("c");
+        assert!(!cache.is_authorized(url, Thumbnail, "c"));
+        assert!(matches!(poll(Thumbnail, "b"), MediaState::Ready { .. }));
+        assert!(evict_one(&mut cache.inner.lock().unwrap(), None));
+        assert!(!cache.is_authorized(url, Thumbnail, "b"));
+    }
+
+    #[test]
+    fn imgbudget_c_manual_saturation_reports_busy_and_allows_retry() {
+        use MediaVariant::Thumbnail;
+        let cache = MediaCache::default();
+        cache.inner.lock().unwrap().active = WORKERS;
+        for i in 0..CACHE_ENTRIES {
+            cache.request_thumbnail(&format!("https://example.test/{i}"));
+        }
+        let url = "https://example.test/manual";
+        let click = || cache.request_gated(url, Thumbnail, true, "chat", false, true);
+        assert!(matches!(click(), MediaState::Error(message) if message == "Đang bận — thử lại"));
+        assert!(!cache.is_authorized(url, Thumbnail, "chat"));
+        assert!(!cache.contains_variant(url, Thumbnail));
+        assert_eq!(cache.inner.lock().unwrap().queue.len(), CACHE_ENTRIES);
+
+        cache.cancel_thumbnails(&HashSet::from(["https://example.test/0".to_owned()]));
+        assert!(matches!(click(), MediaState::Loading));
+        assert!(cache.is_authorized(url, Thumbnail, "chat"));
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.entries.len(), CACHE_ENTRIES);
+        assert_eq!(inner.queue.back(), Some(&CacheKey::new(url, Thumbnail)));
+    }
+
+    #[test]
+    fn imgbudget_c_default_off_manual_once_and_lazy_auto() {
+        use MediaVariant::Thumbnail;
+        let cache = MediaCache::default();
+        // Reserve workers so only the recording fetch below can drain the queue.
+        cache.inner.lock().unwrap().active = WORKERS;
+        let first = "https://example.test/first";
+        let second = "https://example.test/second";
+        let poll = |url, visible, auto, manual| {
+            cache.request_gated(url, Thumbnail, visible, "a/chat", auto, manual)
+        };
+        poll(first, true, false, false);
+        poll(second, true, false, false);
+        poll(second, false, true, false);
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.entries.is_empty() && inner.queue.is_empty() && inner.pending.is_empty());
+        }
+        poll(first, true, false, true);
+        poll(first, true, false, false);
+        poll(second, true, false, false);
+        let calls = Mutex::new(Vec::new());
+        let drain = || worker_with(cache.inner.clone(), |url, variant| {
+            calls.lock().unwrap().push(CacheKey::new(url, variant));
+            Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![1; 4].into() })
+        });
+        drain();
+        assert_eq!(*calls.lock().unwrap(), [CacheKey::new(first, Thumbnail)]);
+        assert!(matches!(poll(first, true, false, false), MediaState::Ready { .. }));
+        assert!(!cache.contains_variant(second, Thumbnail));
+        cache.inner.lock().unwrap().active = WORKERS;
+        poll(second, true, true, false);
+        poll(second, true, true, false);
+        drain();
+        assert_eq!(*calls.lock().unwrap(), [
+            CacheKey::new(first, Thumbnail), CacheKey::new(second, Thumbnail),
+        ]);
+        assert!(cache.inner.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn imgbudget_c_cancel_only_last_owner_and_discard_late_result() {
+        use MediaVariant::Thumbnail;
+        let cache = MediaCache::default();
+        cache.inner.lock().unwrap().active = WORKERS;
+        let running = "https://example.test/running";
+        let queued = "https://example.test/queued";
+        let shared = "https://example.test/shared";
+        let other = "https://example.test/other";
+        let a = "account-a/chat";
+        let b = "account-b/chat";
+        for url in [running, queued, shared] {
+            cache.request_gated(url, Thumbnail, true, a, true, false);
+        }
+        cache.request_gated(queued, Thumbnail, true, b, false, false);
+        cache.request_gated(shared, Thumbnail, true, b, false, true);
+        cache.request_gated(other, Thumbnail, true, b, true, false);
+        let calls = Mutex::new(Vec::new());
+        worker_with(cache.inner.clone(), |url, _| {
+            calls.lock().unwrap().push(url.to_owned());
+            if url == running { cache.cancel_conversation(a); }
+            Ok(MediaState::Ready { width: 1, height: 1, rgba: vec![1; 4].into() })
+        });
+        assert_eq!(calls.into_inner().unwrap(), [running, shared, other]);
+        assert!(!cache.contains_variant(running, Thumbnail));
+        assert!(!cache.contains_variant(queued, Thumbnail));
+        cache.cancel_conversation(b);
+        assert!(matches!(cache.state_variant(shared, Thumbnail), MediaState::Ready { .. }));
+        let inner = cache.inner.lock().unwrap();
+        assert!(inner.pending.is_empty() && inner.in_flight.is_empty() && inner.queue.is_empty());
+    }
 
     #[test]
     fn dismiss_cancels_pending_thumbnails_and_preserves_viewer_and_new_requests() {
