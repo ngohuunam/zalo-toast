@@ -583,7 +583,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=1ee9b77237d3d705b8749ab58926af5fb37e89ce#1ee9b77237d3d705b8749ab58926af5fb37e89ce"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -613,7 +613,7 @@ dependencies = [
 [[package]]
 name = "cpui-desktop"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=1ee9b77237d3d705b8749ab58926af5fb37e89ce#1ee9b77237d3d705b8749ab58926af5fb37e89ce"
 dependencies = [
  "async-channel",
  "cpui",
@@ -628,12 +628,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=1ee9b77237d3d705b8749ab58926af5fb37e89ce#1ee9b77237d3d705b8749ab58926af5fb37e89ce"
 
 [[package]]
 name = "cpui-render"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=1ee9b77237d3d705b8749ab58926af5fb37e89ce#1ee9b77237d3d705b8749ab58926af5fb37e89ce"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -667,7 +667,7 @@ dependencies = [
 [[package]]
 name = "cpui-test"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=1ee9b77237d3d705b8749ab58926af5fb37e89ce#1ee9b77237d3d705b8749ab58926af5fb37e89ce"
 dependencies = [
  "cpui",
  "cpui-render",
