@@ -6433,7 +6433,7 @@ fn settings_render_filterui_g_fullwidth() {
             x1
         };
         group_right(&["Kết nối", "Ngắt kết nối", "Quét QR"]);
-        group_right(&["Kiểm tra cập nhật", "Cập nhật"]);
+        group_right(&["Kiểm tra cập nhật", "Cập nhật", "Nhật ký thay đổi"]);
         group_right(&["Chuyển màn hình thông báo", "Thử thông báo", "Ẩn vào khay"]);
         let save_b = btn("Lưu .env");
         let load_b = btn("Nạp .env");
@@ -7032,8 +7032,9 @@ fn settings_render_changelog_a_button_and_panel() {
         let tree = context.accessibility();
         let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|s| s.to_owned()).collect();
         assert!(labels.iter().any(|l| l == "Nhật ký thay đổi"), "button missing: {labels:?}");
-        // "Cập nhật" also labels the card heading; buttons are the tall nodes.
-        let bounds = |want: &str| tree.nodes.iter().filter(|(_, n)| n.label() == Some(want)).filter_map(|(_, n)| n.bounds()).find(|b| b.y1 - b.y0 >= 28.0);
+        // "Cập nhật" also labels the card heading; the button node is the
+        // widest bounds carrying the label (heading height varies by font).
+        let bounds = |want: &str| tree.nodes.iter().filter(|(_, n)| n.label() == Some(want)).filter_map(|(_, n)| n.bounds()).max_by(|a, b| (a.x1 - a.x0).partial_cmp(&(b.x1 - b.x0)).unwrap());
         let (b1, b2, b3) = (bounds("Kiểm tra cập nhật").expect("check btn"), bounds("Cập nhật").expect("update btn"), bounds("Nhật ký thay đổi").expect("changelog btn"));
         // Same row band, left-to-right order.
         assert!((b1.y0 - b3.y0).abs() < 2.0 && (b2.y0 - b3.y0).abs() < 2.0, "not same row: {b1:?} {b2:?} {b3:?}");
