@@ -136,8 +136,9 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
             "ZRUST_NOTIFY_MONITOR" => settings.monitor = decoded,
             "ZRUST_NOTIFY_PINNED_CONVERSATIONS" => settings.pinned_conversations = serde_json::from_str(&decoded)
                 .map_err(|_| ".env có cấu hình ghim không hợp lệ; không nạp hoặc ghi đè.")?,
-            "ZRUST_NOTIFY_TOAST_FILTER" => settings.toast_filter = serde_json::from_str(&decoded)
-                .map_err(|_| ".env có cấu hình lọc không hợp lệ; không nạp hoặc ghi đè.")?,
+            "ZRUST_NOTIFY_TOAST_FILTER" => settings.toast_filter = serde_json::from_str::<ToastFilter>(&decoded)
+                .map_err(|_| ".env có cấu hình lọc không hợp lệ; không nạp hoặc ghi đè.")?
+                .from_legacy(),
             _ => unreachable!(),
         }
     }

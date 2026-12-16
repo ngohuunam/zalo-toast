@@ -370,3 +370,162 @@ fn headless_rule21_inline_thumbnail_adds_only_decoded_slot() {
         images.borrow_mut().bitmaps.remove(&media.thumb);
     });
 }
+
+#[test]
+fn faded_a_faded_download_button_follows_card_dim() {
+    // Owner screenshot (v0.1.27): on a dimmed card the download button kept a
+    // solid dark fill while text/header icons faded. The card container
+    // opacity must reach the button surface too: no full-strength dark
+    // button pixel may survive on a dimmed card, for outline (manual) and
+    // for primary/accent (auto) buttons, at normal and compact widths.
+    // Full-strength = a pixel inside the 22x22 button rect that is
+    // near-opaque and far darker than the faded card surface around it.
+    let dark = |p: u32| -> bool {
+        let a = (p >> 24) & 255;
+        let r = ((p >> 16) & 255) as i32;
+        let g = ((p >> 8) & 255) as i32;
+        let b = (p & 255) as i32;
+        a > 200 && r < 90 && g < 90 && b < 90 && (r.max(g).max(b) - r.min(g).min(b)) < 24
+    };
+    let count_dark = |img: &(Vec<u32>, u32), rect: (f32, f32, f32, f32)| -> usize { let (pixels, width) = img; let width = *width as usize;
+        let (x, y, w, h) = rect;
+        let mut n = 0;
+        for py in y as i32..(y + h) as i32 {
+            for px in x as i32..(x + w) as i32 {
+                if px < 0 || py < 0 || px >= width as i32 || py as usize >= pixels.len() / width.max(1) { continue; }
+                if dark(pixels[py as usize * width + px as usize]) { n += 1; }
+            }
+        }
+        n
+    };
+    let run = |auto: bool, dimmed: bool, hover: bool| -> ((Vec<u32>, u32), (f32, f32, f32, f32), f32) {
+        TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
+        let mut app = popup();
+        let mut source = Message::display_only("acct", "room", "BÁO LIVE+ÚP HÀNG 1", "Giang Hà Linh", "[Ảnh]", "m0", true, 5);
+        source.is_group = true;
+        source.media = Some(img_c_media());
+        let id = app.0.popup_mgr.add(source.clone());
+        if auto {
+            let (_, owner) = image_identity(&source);
+            app.0.image_prefs.set(&source.account, &owner, true).unwrap();
+        }
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        if dimmed {
+            app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+            for _ in 0..8 { context.frame(&mut target, &mut app); }
+        }
+        assert_eq!(app.0.toasts.items[0].dimmed(Instant::now()), dimmed, "dim fixture auto={auto}");
+        let rect = app.0.image_toggle_rects[&id];
+        assert_eq!((rect.2, rect.3), (22.0, 22.0), "download btn stays 22x22 auto={auto}");
+        if hover {
+            hover_message_row(&mut app, &mut context, &mut target, id, 0);
+            for _ in 0..6 { context.frame(&mut target, &mut app); }
+        }
+        let rect = app.0.image_toggle_rects[&id];
+        // Card surface just left of the button, same row band.
+        let img = target.snapshot();
+        let dim_level = app.0.popup_dim();
+        ((img.pixels.clone(), img.width), rect, dim_level)
+    };
+    for auto in [false, true] {
+        let (img_faded, rect, dim_faded) = run(auto, true, false);
+        let dark_faded = count_dark(&img_faded, rect);
+        let (img_bright, _, _) = run(auto, false, false);
+        let dark_bright = count_dark(&img_bright, rect);
+        println!("faded_a auto={auto} dim={dim_faded:.2} btn={rect:?} dark_faded={dark_faded} dark_bright={dark_bright}");
+        assert!(dim_faded > 0.9, "fixture must be fully dimmed, got {dim_faded}");
+        assert!(dark_bright >= 40, "bright card must show the solid button, auto={auto} dark={dark_bright}");
+        assert!(dark_faded <= 2, "faded card button must fade with card, auto={auto} faded={dark_faded} bright={dark_bright}");
+    }
+}
+
+/// Faded-A visual gate harness (manual render, not an assertion suite):
+/// writes BMP snapshots of the REAL popup renderer for the faded/hover x
+/// normal/compact states when ZRUST_FADED_RENDER_DIR is set. Run with:
+///   ZRUST_FADED_RENDER_DIR=<dir> cargo test --test toast_headless \
+///     faded_a_render_harness -- --ignored --nocapture
+/// Convert BMP->PNG externally (ffmpeg/Pillow); alpha is composited on
+/// white because the snapshot is a transparent window over the desktop.
+#[test]
+#[ignore]
+fn faded_a_render_harness() {
+    let dir = std::env::var_os("ZRUST_FADED_RENDER_DIR").expect("set ZRUST_FADED_RENDER_DIR");
+    let save = |target: &Offscreen, name: &str| {
+        let image = target.snapshot();
+        let (w, h) = (image.width as usize, image.height as usize);
+        let bytes = (w * h * 4) as u32;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + bytes).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&image.pixels.iter().map(|p| p.to_le_bytes()).collect::<Vec<_>>().concat());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(&dir).join(name), bmp).unwrap();
+        println!("wrote {name} {w}x{h}");
+    };
+    let fixture = |_compact: bool| -> (Popup, u64) {
+        TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
+        let mut app = popup();
+        let names = ["BÁO LIVE+ÚP HÀNG 1", "HỘI NHÓM BÁN HÀNG THÁNG MƯỜI HAI RẤT DÀI ĐỂ KIỂM TRA HEADER NOWRAP"];
+        let mut id = 0;
+        for (i, &name) in names.iter().enumerate() {
+            for j in 0..5 {
+                let mut m = Message::display_only("acct", &format!("room{i}"), name, "Giang Hà Linh", "[Ảnh]", &format!("m{i}-{j}"), true, 1);
+                m.media = Some(img_c_media());
+                id = app.0.popup_mgr.add(m);
+            }
+        }
+        (app, id)
+    };
+    for (label, compact, dimmed, hover) in [
+        ("faded-normal", false, true, false),
+        ("hover-normal", false, false, true),
+        ("faded-compact", false, true, false),
+    ] {
+        let (mut app, id) = fixture(compact);
+        // Compact fixture: top card expanded (full history) shows the
+        // un-collapsed geometry; bottom card stays in its 1-line faded
+        // compact preview (expanded/pinned never fade, by design).
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        if label == "faded-compact" {
+            assert_eq!(app.0.toasts.items.len(), 2, "both fixture cards synced");
+            app.0.toasts.items[0].expanded = true;
+            for _ in 0..10 { context.frame(&mut target, &mut app); }
+        }
+        // Force the visual state last: dimmed = fully faded thumb, still
+        // 380px wide (offscreen width easing cannot spawn a narrower
+        // desktop; compact is shown via expanded history instead).
+        if dimmed {
+            app.0.toasts.items[1].dim_at = Some(Instant::now() - Duration::from_secs(1));
+            for _ in 0..10 { context.frame(&mut target, &mut app); }
+        }
+        assert_eq!(app.0.toasts.items[1].dimmed(Instant::now()), dimmed, "{label} dim fixture");
+        // The 22x22 download button exists for every unloaded image row;
+        // expanded card rows may be scrolled out of the retained map.
+        for rect in app.0.image_toggle_rects.values().chain(app.0.earlier_image_rects.values().flatten()) {
+            assert_eq!((rect.2, rect.3), (22.0, 22.0), "{label} dl 22x22");
+        }
+        if hover { hover_message_row(&mut app, &mut context, &mut target, id, 4); }
+        save(&target, &format!("faded-a-render-{label}.bmp"));
+        println!("{label}: popup={:?} card={:?} dls={:?} expanded={:?}", app.0.popup_size, app.0.picker_card_rects[&id], app.0.image_toggle_rects.get(&id), app.0.toasts.items.iter().map(|t| t.expanded).collect::<Vec<_>>());
+    }
+    // hover-compact: expanded card 2, hover last row.
+    let (mut app, id) = fixture(false);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    assert_eq!(app.0.toasts.items.len(), 2, "both fixture cards synced");
+    app.0.toasts.items[0].expanded = true;
+    for _ in 0..10 { context.frame(&mut target, &mut app); }
+    hover_message_row(&mut app, &mut context, &mut target, id, 4);
+    save(&target, "faded-a-render-hover-compact.bmp");
+    println!("hover-compact: popup={:?} card={:?} dl={:?} expanded={:?}", app.0.popup_size, app.0.picker_card_rects[&id], app.0.image_toggle_rects.get(&id), app.0.toasts.items.iter().map(|t| t.expanded).collect::<Vec<_>>());
+}

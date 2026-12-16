@@ -4,6 +4,23 @@
 #![allow(dead_code)]
 
 pub use zrust_notify_cpui::media;
+pub use zrust_notify_cpui::contacts;
+#[cfg(windows)]
+pub use zrust_notify_cpui::contacts_panel;
+#[cfg(not(windows))]
+pub mod contacts_panel {
+    use zrust_notify_cpui::contacts::Contact;
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum ToggleKind { Pin, Filter, AutoImage }
+    pub type PanelState = ();
+    #[derive(Default)]
+    pub struct Panel;
+    impl Panel {
+        pub fn set_pinned_keys(&mut self, _keys: std::collections::HashSet<String>) {}
+    }
+    pub fn _unused(_: &Contact) {}
+}
+
 const APP_TITLE: &str = "Zalo Toast headless regression";
 #[path = "../src/app.rs"]
 mod app;
@@ -32,13 +49,21 @@ mod winutil {
         pub primary: bool,
     }
     pub fn monitors() -> Vec<Monitor> {
-        Vec::new()
+        // Two fake displays so monitor-switching tests exercise the real
+        // selection/cycling semantics offscreen (empty list made
+        // `next_monitor(...).unwrap()` panic before any app code ran).
+        vec![
+            Monitor { device: "headless-main".into(), work_area: (0, 0, 1280, 960), primary: true },
+            Monitor { device: "headless-second".into(), work_area: (1280, 0, 2560, 960), primary: false },
+        ]
     }
-    pub fn selected_monitor<'a>(m: &'a [Monitor], _: &str) -> Option<&'a Monitor> {
-        m.first()
+    pub fn selected_monitor<'a>(m: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
+        m.iter().find(|x| x.device == device).or_else(|| m.iter().find(|x| x.primary)).or_else(|| m.first())
     }
-    pub fn next_monitor<'a>(m: &'a [Monitor], _: &str) -> Option<&'a Monitor> {
-        m.first()
+    pub fn next_monitor<'a>(m: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
+        let current = selected_monitor(m, device)?;
+        let index = m.iter().position(|x| x.device == current.device)?;
+        Some(&m[(index + 1) % m.len()])
     }
     // Opt in to production sizing for tests that mirror window resize requests.
     pub const OFFSCREEN_MONITOR: &str = "offscreen";

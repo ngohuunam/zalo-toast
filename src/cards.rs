@@ -18,20 +18,131 @@ pub struct ToastFilter {
     pub keyword: String,
     pub conversation: String,
     pub account: String,
+    /// "chỉ hội thoại này" flag: true when the conversation+account
+    /// pair was picked from the contacts list (exact match), false
+    /// for free-form substring filters. Serialized as a plain JSON
+    /// field (default false) so old .env files that lack it load as
+    /// substring mode; from_legacy promotes it to true when keyword
+    /// holds a legacy @pin key.
+    #[serde(default)]
+    pub selected: bool,
+    /// Group/direct discriminator for the exact selector (mirrors the
+    /// old @pin `is_group` element). `None` = substring mode / unknown.
+    #[serde(default)]
+    pub selected_group: Option<bool>,
+    /// Display name of the selected conversation, captured when the
+    /// user picks a contact from the directory. Kept separate from
+    /// `keyword` so the settings chip can show the name first and the
+    /// raw ID second; empty when unknown (e.g. a legacy `@pin:` load,
+    /// which never stored a name).
+    #[serde(default)]
+    pub selected_name: String,
 }
 
 impl ToastFilter {
     const EXACT_PREFIX: &'static str = "@pin:";
 
-    /// Keep both editable IDs visible. Clearing the selector restores substring mode.
-    pub(crate) fn for_contact(account: &str, conversation: &str, is_group: bool) -> Self {
-        let key = pin_identity(account, conversation, is_group);
+    /// Legacy .env compatibility: a saved filter whose `keyword` is
+    /// `@pin:<JSON>` means the user picked a contact and the engine
+    /// stored the pin key in the keyword slot. Restore it to the
+    /// `selected` flag (exact match) and clear the keyword so the UI
+    /// does not show the internal pin code.
+    pub fn from_legacy(mut self) -> Self {
+        let pin_json = self
+            .keyword
+            .strip_prefix(Self::EXACT_PREFIX)
+            .filter(|key| valid_pin_key(key))
+            .map(str::to_owned);
+        if let Some(key) = pin_json {
+            self.selected = true;
+            // Recover the exact identity from the pin JSON so the
+            // selector matches account + conversation + group even
+            // if the editable fields were later changed.
+            if let Ok((_v, acct, conv, is_group)) =
+                serde_json::from_str::<(u8, String, String, bool)>(&key)
+            {
+                self.account = acct;
+                self.conversation = conv;
+                self.selected_group = Some(is_group);
+            }
+            self.keyword.clear();
+            // A legacy @pin key carries no display name; the chip
+            // falls back to the ID + group/direct label.
+            self.selected_name.clear();
+        }
+        self
+    }
+
+    /// Picking a contact fills conversation + account + selected,
+    /// leaving keyword untouched (it is the user's own text). The
+    /// contact's display name is kept in `selected_name` (never in
+    /// `keyword`) so the settings chip can show it.
+    pub fn for_contact(account: &str, conversation: &str, is_group: bool, name: &str) -> Self {
         Self {
             enabled: true,
-            keyword: format!("{}{key}", Self::EXACT_PREFIX),
+            keyword: String::new(),
             conversation: conversation.to_owned(),
             account: account.to_owned(),
+            selected: true,
+            selected_group: Some(is_group),
+            selected_name: name.to_owned(),
         }
+    }
+
+    /// Short label for the exact selector's group/direct kind, for
+    /// the settings chip. `None` in substring mode or when unknown.
+    pub fn selected_kind_label(&self) -> Option<&'static str> {
+        if !self.selected {
+            return None;
+        }
+        match self.selected_group {
+            Some(true) => Some("nhóm"),
+            Some(false) => Some("cá nhân"),
+            None => None,
+        }
+    }
+
+    /// Readable settings-chip label for the exact selector: the
+    /// conversation name first when known, the raw ID second, plus
+    /// the group/direct label and the account. A legacy `@pin:` load
+    /// has no name, so it shows the ID as the primary text.
+    pub fn selected_chip_label(&self) -> String {
+        let account = if self.account.is_empty() {
+            "mọi tài khoản"
+        } else {
+            &self.account
+        };
+        let kind = self.selected_kind_label();
+        let name = self.selected_name.trim();
+        let primary = if name.is_empty() || name == self.conversation {
+            self.conversation.as_str()
+        } else {
+            name
+        };
+        let mut detail = String::new();
+        if let Some(kind) = kind {
+            detail.push_str(kind);
+            detail.push_str(" · ");
+        }
+        if primary == self.conversation.as_str() {
+            detail.push_str(&self.conversation);
+        } else {
+            detail.push_str("ID ");
+            detail.push_str(&self.conversation);
+        }
+        format!("Chỉ hội thoại: {primary} ({detail} — {account})")
+    }
+
+    /// Clear the "chỉ hội thoại này" selector: the conversation and
+    /// account fields are emptied and the filter falls back to
+    /// substring mode (keyword only).
+    pub fn clear_selected(mut self) -> Self {
+        self.selected = false;
+        self.selected_group = None;
+        self.selected_name.clear();
+        self.conversation.clear();
+        self.account.clear();
+        self
     }
 
     fn matches(&self, message: &Message) -> bool {
@@ -39,14 +150,28 @@ impl ToastFilter {
         let contains = |value: &str, query: &str| {
             value.to_lowercase().contains(&query.trim().to_lowercase())
         };
+        // Legacy pin key still works for .env files written by older
+        // versions; new filters use the `selected` flag instead.
         let keyword_matches = match self.keyword.strip_prefix(Self::EXACT_PREFIX) {
             Some(key) if valid_pin_key(key) => pin_key(message).as_deref() == Some(key),
             _ => contains(&message.text, &self.keyword),
         };
-        keyword_matches
-            && (contains(&message.conversation_id, &self.conversation)
-                || contains(&message.conversation_name, &self.conversation))
-            && contains(&message.account, &self.account)
+        let (conversation_matches, account_matches) = if self.selected {
+            // Exact conversation + account match (case-sensitive),
+            // group/direct discriminated like the old @pin key.
+            let group_ok = self
+                .selected_group
+                .is_none_or(|g| message.is_group == g);
+            (
+                message.conversation_id == self.conversation && group_ok,
+                message.account == self.account,
+            )
+        } else {
+            (contains(&message.conversation_id, &self.conversation)
+                || contains(&message.conversation_name, &self.conversation),
+             contains(&message.account, &self.account))
+        };
+        keyword_matches && conversation_matches && account_matches
     }
 
     fn matches_card(&self, card: &Card) -> bool {

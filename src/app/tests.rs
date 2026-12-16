@@ -1821,24 +1821,50 @@ fn save_render(target: &Offscreen, name: &str) {
     let Some(dir) = std::env::var_os("ZRUST_POPUP_RENDER_DIR") else {
         return;
     };
-    let image = target.snapshot();
-    let bytes = image.width * image.height * 4;
-    let mut bmp = Vec::new();
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(54 + bytes).to_le_bytes());
-    bmp.extend_from_slice(&[0; 4]);
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    bmp.extend_from_slice(&40u32.to_le_bytes());
-    bmp.extend_from_slice(&(image.width as i32).to_le_bytes());
-    bmp.extend_from_slice(&(-(image.height as i32)).to_le_bytes());
-    bmp.extend_from_slice(&1u16.to_le_bytes());
-    bmp.extend_from_slice(&32u16.to_le_bytes());
-    bmp.extend_from_slice(&[0; 24]);
-    for pixel in &image.pixels {
-        bmp.extend_from_slice(&pixel.to_le_bytes());
+    // filterui batches publish immutable PNGs: never let a later batch
+    // overwrite an earlier batch's artifact (the filterui-c baseline was
+    // overwritten this way in filterui-d; fixed in filterui-e). The
+    // guard stays pinned to the batch that owns the live render test:
+    // filterui-e allowed only filterui-e-*; filterui-f replaces it and
+    // allows only filterui-f-* (earlier artifacts stay immutable).
+    // filterui-g replaces it again: only filterui-g-* may be written.
+    if name.starts_with("filterui-") && !name.starts_with("filterui-g-") {
+        panic!("render harness must not write previous-batch artifact {name}");
     }
+    let image = target.snapshot();
+    let path = PathBuf::from(&dir).join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(PathBuf::from(dir).join(name), bmp).unwrap();
+    if path.extension().is_some_and(|ext| ext == "png") {
+        // PNG: RGBA, top-down, via the `image` crate (already a dep).
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|&px| {
+            let a = ((px >> 24) & 0xFF) as u8;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            // BGRA → RGBA
+            [b, g, r, a]
+        }).collect();
+        let img = image::RgbaImage::from_vec(image.width, image.height, rgba).unwrap();
+        img.save(&path).unwrap();
+    } else {
+        // BMP fallback (existing behaviour).
+        let bytes = image.width * image.height * 4;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + bytes).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(image.width as i32).to_le_bytes());
+        bmp.extend_from_slice(&((-(image.height as i32))).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        for pixel in &image.pixels {
+            bmp.extend_from_slice(&pixel.to_le_bytes());
+        }
+        std::fs::write(&path, bmp).unwrap();
+    }
 }
 
 #[test]
@@ -5808,6 +5834,9 @@ fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_mes
                 keyword: FILTER_KEYWORD.into(),
                 conversation: FILTER_CONVERSATION.into(),
                 account: FILTER_ACCOUNT.into(),
+                selected: false,
+                selected_group: None,
+                selected_name: String::new(),
             });
         let id = if with_message {
             let id = popup.0.popup_mgr.show_demo();
@@ -5952,6 +5981,218 @@ fn main_form_has_settings_controls_without_reply_or_history() {
         app.0.conn.lock().unwrap().is_none(),
         "rendering must not connect"
     );
+}
+
+/// Render the settings (main UI) before/after the @pin fix so the
+/// owner can visually compare. Before: @pin in keyword, English probe
+/// status. After: chip "Chỉ hội thoại", empty keyword, Vietnamese status.
+#[test]
+fn settings_render_before_after_pinfix() {
+    // BEFORE: legacy .env shape — @pin in keyword, English status.
+    {
+        let mut app = MainForm(popup().0);
+        app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            enabled: false,
+            keyword: r#"@pin:[1,"huunam","7416825031546633502",true]"#.into(),
+            conversation: "7416825031546633502".into(),
+            account: "huunam".into(),
+            selected: false,
+                selected_group: None,
+                selected_name: String::new(),
+        });
+        app.0.status = "Node status still disagrees with the event stream.".into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        // filterui-g: previous-batch artifact is immutable; do not rewrite it here.
+    }
+    // AFTER: new selector — chip "Chỉ hội thoại", empty keyword, Vietnamese status.
+    {
+        let mut app = MainForm(popup().0);
+        app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            enabled: false,
+            keyword: String::new(),
+            conversation: "7416825031546633502".into(),
+            account: "huunam".into(),
+            selected: true,
+                selected_group: None,
+                selected_name: String::new(),
+        });
+        app.0.status = zrust_notify_cpui::engine::Session::PROBE_RESYNC_NOTICE.into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        // filterui-g: previous-batch artifact is immutable; do not rewrite it here.
+    }
+}
+
+/// Render the settings (main UI) before/after the filterui-c chip fix.
+/// Before: raw ID chip with no name/kind label (filterui-b verdict
+/// state, enabled so the chip shows). After: picked name first, ID
+/// second, group label, empty keyword, Vietnamese silent-stream status.
+#[test]
+fn settings_render_before_after_chipname() {
+    // BEFORE: filterui-b state — chip "Chỉ hội thoại: <ID> — <account>"
+    // with no conversation name and no nhóm/cá nhân label.
+    {
+        let mut app = MainForm(popup().0);
+        app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            enabled: true,
+            keyword: String::new(),
+            conversation: "7416825031546633502".into(),
+            account: "huunam".into(),
+            selected: true,
+            selected_group: Some(true),
+            selected_name: String::new(),
+        });
+        app.0.status = "The event stream went silent — reconnecting.".into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        // filterui-g: previous-batch artifact is immutable; do not rewrite it here.
+    }
+    // AFTER: name first, ID second, kind label, empty keyword,
+    // Vietnamese silent-stream status line.
+    {
+        let mut app = MainForm(popup().0);
+        app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            enabled: true,
+            keyword: String::new(),
+            conversation: "7416825031546633502".into(),
+            account: "huunam".into(),
+            selected: true,
+            selected_group: Some(true),
+            selected_name: "Nhóm gia đình".into(),
+        });
+        app.0.status = zrust_notify_cpui::engine::STATUS_STREAM_SILENT.into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        // filterui-g: previous-batch artifact is immutable; do not rewrite it here.
+    }
+}
+
+/// filterui-g (supersedes filterui-f): same ONE vertical column at
+/// 720px and the same paired short inputs, but the owner flagged the
+/// dead right half of the Connection/Update/Display cards (buttons and
+/// status hugging the left edge). Cards now spread buttons over the
+/// full width (w_fill rows, three-across in Display), merge related
+/// controls onto shared rows (HTTP checkbox + .env buttons; Connect/
+/// Disconnect/QR in one row; filter checkbox + filtered-count pushed
+/// right with a spacer), and status lines truncate full-width with a
+/// tooltip. Geometry asserts below pin the full-width button rows.
+/// filterui-f (supersedes filterui-d/e): the settings window is ONE
+/// vertical column (cards stacked top-to-bottom: Danh ba, Loc, Ket noi,
+/// Cap nhat, Hien thi) at 720px wide; "two columns" means short inputs
+/// paired two-per-row (keyword+account in the filter card;
+/// account+conversation in the connection card), while long inputs
+/// (node URL, bearer token) take the full row. Renders filter-on (chip
+/// visible) and filter-off at the real window width 720, asserting the
+/// short label set is present, removed long explainer strings are gone,
+/// sections stack vertically (Ket noi below Loc), and each paired row
+/// really sits side by side on one horizontal line.
+#[test]
+fn settings_render_filterui_g_fullwidth() {
+    for (enabled, name) in [(true, "filterui-g-render-filter-on.png"), (false, "filterui-g-render-filter-off.png")] {
+        let mut app = MainForm(popup().0);
+        app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            enabled,
+            keyword: String::new(),
+            conversation: "7416825031546633502".into(),
+            account: "huunam".into(),
+            selected: enabled,
+            selected_group: Some(true),
+            selected_name: "Nhóm gia đình".into(),
+        });
+        app.0.status = zrust_notify_cpui::engine::STATUS_STREAM_SILENT.into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        save_render(&target, name);
+        let tree = context.accessibility();
+        let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|t| t.to_owned()).collect();
+        let labels_ref: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        for want in ["Kết nối", "Lọc thông báo", "Cập nhật", "Hiển thị", "Từ khóa", "Hội thoại/nhóm", "Tài khoản", "Địa chỉ node", "Bearer token", "Account ID", "Conversation ID", "Cho phép HTTP riêng", "Quét QR", "Chuyển màn hình thông báo"] {
+            assert!(labels_ref.contains(&want), "missing short label {want:?} in {name}");
+        }
+        for banned in ["khớp tất cả các ô dưới", "Chat qua popup riêng tự vẽ", "Nạp: chọn file .env. Lưu/khởi động", "Token lưu dạng văn bản thuần.", "Đóng cửa sổ để chạy nền. Menu khay", "Khởi động sẽ tự kết nối ẩn nếu .env"] {
+            assert!(!labels_ref.iter().any(|l| l.contains(banned)), "removed explainer still visible: {banned:?}");
+        }
+        // Geometry asserts use the INPUT nodes themselves: muted label
+        // texts expose no a11y bounds in CPUI, while each text_input
+        // node carries real bounds. Filter pair: keyword input (empty,
+        // x<360) left of the account input holding "huunam" on the same
+        // row band. Connection pair: the two empty inputs of the paired
+        // Account ID / Conversation ID row (document order: node url,
+        // token, then this pair, then the filter conversation field is
+        // in the earlier card) sit side by side on one row band.
+        let value_bounds = |want: &str| tree.nodes.iter().filter(|(_, node)| node.value() == Some(want)).find_map(|(_, node)| node.bounds());
+        let bounds = |want: &str| tree.nodes.iter().filter(|(_, node)| node.label() == Some(want)).find_map(|(_, node)| node.bounds());
+        // One vertical column: Kết nối heading sits BELOW the Lọc line.
+        if let (Some(loc), Some(kn)) = (bounds("Lọc thông báo"), bounds("Kết nối")) {
+            assert!(kn.y0 >= loc.y1 - 1.0, "sections not stacked vertically: Loc {loc:?} vs Ket noi {kn:?}");
+        } else {
+            panic!("missing bounds for vertical-stack check");
+        }
+        // Filter pair geometry: account input "huunam" is the right half
+        // (x0 > 300) and its row band starts above the full-width
+        // conversation input holding the long ID, which spans the card.
+        let account_b = value_bounds("huunam").expect("filter account input bounds");
+        let conversation_b = value_bounds("7416825031546633502").expect("filter conversation input bounds");
+        assert!(account_b.x0 > 300.0, "filter pair not side by side: account input should be right half, got {account_b:?}");
+        assert!(account_b.y1 < conversation_b.y0, "filter pair row should sit above full-width conversation row: account {account_b:?} vs conversation {conversation_b:?}");
+        assert!(conversation_b.x1 - conversation_b.x0 > 600.0, "conversation input should be full width, got {conversation_b:?}");
+        // Connection pair geometry: empty inputs with bounds in the
+        // Kết nối card region (below the Kết nối heading), in document
+        // order [node-url, token, account, conversation]. The paired
+        // account/conversation inputs share one row band side by side.
+        let kn_y = bounds("Kết nối").expect("Ket noi heading bounds").y0;
+        let mut below: Vec<cpui::accesskit::Rect> = tree.nodes.iter()
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|b| b.y0 > kn_y && b.y1 - b.y0 >= 28.0 && b.y1 - b.y0 <= 40.0 && b.x1 - b.x0 > 240.0)
+            .collect();
+        below.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap().then(a.x0.partial_cmp(&b.x0).unwrap()));
+        assert!(below.len() >= 4, "connection inputs below heading not found: {below:?}");
+        let (node_input, token_input, conn_account, conn_conversation) = (below[0], below[1], below[2], below[3]);
+        assert!(conn_account.x1 < conn_conversation.x0, "connection pair not side by side: account {conn_account:?} vs conversation {conn_conversation:?}");
+        assert!((conn_account.y0 - conn_conversation.y0).abs() < 2.0, "connection pair not on same row: account {conn_account:?} vs conversation {conn_conversation:?}");
+        assert!(node_input.x1 - node_input.x0 > 600.0 && token_input.x1 - token_input.x0 > 600.0, "node/token inputs should be full width: node {node_input:?} token {token_input:?}");
+        // filterui-g full-width geometry: every button row must reach the
+        // card right edge (dead-space fix). Buttons carry a11y bounds;
+        // assert each group spans >480px and its last button ends at the
+        // right edge (>650), and the Lưu/Nạp pair shares one row band.
+        // Heading nodes share labels with buttons ("Cập nhật", "Kết nối"):
+        // the button node is the widest bounds carrying the label.
+        let wide = |want: &str| tree.nodes.iter().filter(|(_, node)| node.label() == Some(want)).filter_map(|(_, node)| node.bounds()).max_by(|a, b| (a.x1 - a.x0).partial_cmp(&(b.x1 - b.x0)).unwrap());
+        let btn = |want: &str| wide(want).unwrap_or_else(|| panic!("missing button bounds {want}"));
+        let group_right = |names: &[&str]| -> f64 {
+            let bs: Vec<_> = names.iter().filter_map(|n| wide(n)).collect();
+            assert_eq!(bs.len(), names.len(), "button bounds missing in {names:?}: {bs:?}");
+            let x0 = bs.iter().map(|b| b.x0).fold(f64::INFINITY, f64::min);
+            let x1 = bs.iter().map(|b| b.x1).fold(0.0f64, f64::max);
+            assert!(x1 - x0 > 480.0, "button row {names:?} does not spread full width: x0={x0} x1={x1}");
+            assert!(x1 > 650.0, "button row {names:?} must reach right edge, got x1={x1}");
+            x1
+        };
+        group_right(&["Kết nối", "Ngắt kết nối", "Quét QR"]);
+        group_right(&["Kiểm tra cập nhật", "Cập nhật"]);
+        group_right(&["Chuyển màn hình thông báo", "Thử thông báo", "Ẩn vào khay"]);
+        let save_b = btn("Lưu .env");
+        let load_b = btn("Nạp .env");
+        let http_b = btn("Cho phép HTTP riêng");
+        assert!((save_b.y0 - load_b.y0).abs() < 2.0, "env buttons not on one row: {save_b:?} vs {load_b:?}");
+        assert!(http_b.y1 <= save_b.y1 + 2.0 && http_b.y0 >= save_b.y0 - 20.0, "HTTP checkbox should share the env-button row band: http {http_b:?} save {save_b:?}");
+        assert!(load_b.x1 > 650.0, "env buttons must reach right edge: {load_b:?}");
+        // Display's three buttons share one row band.
+        let disp_b = btn("Thử thông báo");
+        assert!((btn("Chuyển màn hình thông báo").y0 - disp_b.y0).abs() < 2.0, "display buttons not on one row");
+        assert!((btn("Ẩn vào khay").y0 - disp_b.y0).abs() < 2.0, "display buttons not on one row");
+        if enabled {
+            assert!(labels_ref.iter().any(|l| l.contains("Nhóm gia đình")), "chip name missing when selected");
+            assert!(labels_ref.contains(&"Xoá"), "chip Xoa button missing");
+        }
+        assert!(labels_ref.iter().any(|l| l.contains("tin bị lọc")), "filtered count line missing");
+    }
 }
 
 #[test]
@@ -6222,28 +6463,28 @@ fn startup_success_notice_waits_for_current_sse_and_fires_only_once() {
     app.epoch = 7;
     app.auto_connect_epoch = Some(7);
     app.status = "unchanged".to_string();
-    assert!(!app.session_status(6, "Connected to the message bus.".to_string()));
+    assert!(!app.session_status(6, "Đã kết nối tới luồng tin của node.".to_string()));
     assert_eq!(app.status, "unchanged");
     assert_eq!(app.auto_connect_epoch, Some(7));
     assert!(!app.session_status(
         7,
         "Đã kết nối — node sẵn sàng. Đang nhận tin nhắn…".to_string()
     ));
-    assert!(!app.session_status(7, "Connecting to the message bus…".to_string()));
+    assert!(!app.session_status(7, "Đang kết nối tới luồng tin của node…".to_string()));
     assert_eq!(app.auto_connect_epoch, Some(7));
-    assert!(app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(app.session_status(7, "Đã kết nối tới luồng tin của node.".to_string()));
     assert!(app.auto_connect_epoch.is_none());
     assert!(
-        !app.session_status(7, "Connected to the message bus.".to_string()),
+        !app.session_status(7, "Đã kết nối tới luồng tin của node.".to_string()),
         "reconnect must not repeat the startup balloon"
     );
     app.auto_connect_epoch = Some(7);
     app.tray_ready = false;
-    assert!(!app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(!app.session_status(7, "Đã kết nối tới luồng tin của node.".to_string()));
     assert!(app.auto_connect_epoch.is_none());
     app.auto_connect_epoch = Some(7);
     app.disconnect(false);
-    assert!(!app.session_status(7, "Connected to the message bus.".to_string()));
+    assert!(!app.session_status(7, "Đã kết nối tới luồng tin của node.".to_string()));
     assert!(app.auto_connect_epoch.is_none());
 }
 

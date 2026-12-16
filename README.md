@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml/badge.svg)](https://github.com/ngohuunam/zalo-toast/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ngohuunam/zalo-toast)](https://github.com/ngohuunam/zalo-toast/releases)
-![Tests](https://img.shields.io/badge/tests-183%2F183%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-188%2F188%20passing-brightgreen)
 
 **Thông báo Zalo dạng toast cho desktop Windows** — nhận tin nhắn Zalo theo thời gian thực từ một node [zrust](https://github.com/ngohuunam) qua giao thức zbus/1, hiển thị thành thẻ popup gọn ở góc màn hình, trả lời / react / trích dẫn ngay trên thẻ mà không cần mở ứng dụng Zalo.
 
@@ -28,9 +28,11 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 ### Danh bạ — Unreleased (contacts-a)
 
 1. Chọn **Danh bạ** trong menu khay hệ thống. Bảng mở dọc cạnh trái màn hình mà không lấy focus. Rời chuột để bảng tự thu, đưa chuột vào dải mỏng bên trái để mở lại. Nhấn **Esc** để thu ngay.
-2. Bấm ô tìm kiếm rồi nhập tên, ID hội thoại, tài khoản, **Nhóm** hoặc **Đã khóa trả lời**. Danh sách chỉ gồm tối đa 256 hội thoại gần nhất nhận từ node trong phiên. Với tin SSE cá nhân không có tên hội thoại (tên bằng ID), danh bạ hiện và tìm được theo tên người gửi; tên hội thoại thật được giữ nguyên. Trạng thái khóa đã biết vẫn còn khi dòng bị đẩy khỏi giới hạn rồi quay lại thiếu `can_reply`; chỉ `can_reply=true` tường minh mở khóa, nhóm khóa vẫn không cho trả lời hay thả cảm xúc. Khi trượt, nội dung trượt trong khung bị clip thay vì co ô tìm kiếm/danh sách. Bảng vẫn dock trái theo work area, không lấy focus, không tràn màn hình kế bên, **Esc** thu ngay. Chưa có thông tin từ node để tải toàn bộ danh bạ hoặc hiện ảnh đại diện.
+2. Bấm ô tìm kiếm rồi nhập tên, ID hội thoại, tài khoản, **Nhóm** hoặc **Đã khóa trả lời**. Danh sách gồm toàn bộ hội thoại node trả về khi mở bảng (phân trang qua con trỏ), cộng các hội thoại chỉ mới thấy qua luồng tin trong phiên (phần này vẫn giới hạn 256 dòng gần nhất). Nếu node chưa có endpoint danh bạ, mạng lỗi hoặc danh bạ thật sự trống, bảng hiện dòng trạng thái tương ứng thay vì danh sách trống câm; đóng/mở lại bảng để thử lại. Với tin SSE cá nhân không có tên hội thoại (tên bằng ID), danh bạ hiện và tìm được theo tên người gửi; tên hội thoại thật được giữ nguyên. Trạng thái khóa đã biết vẫn còn khi dòng bị đẩy khỏi giới hạn rồi quay lại thiếu `can_reply`; chỉ `can_reply=true` tường minh mở khóa, nhóm khóa vẫn không cho trả lời hay thả cảm xúc. Khi trượt, nội dung trượt trong khung bị clip thay vì co ô tìm kiếm/danh sách. Bảng vẫn dock trái theo work area, không lấy focus, không tràn màn hình kế bên, **Esc** thu ngay. Chưa có thông tin từ node để tải toàn bộ danh bạ hoặc hiện ảnh đại diện.
 3. Để chặn hoặc cho phép popup mới, chọn **Bấm dòng để bật/tắt lọc** rồi bấm dòng hội thoại. Kiểm tra trạng thái **Lọc bật** hoặc **Lọc tắt** trên dòng đó. Bạn cũng có thể bấm chuông trong **Danh bạ** ở cửa sổ chính, kể cả với nhóm khóa.
-4. Khi ô trên không được chọn, bấm một dòng để bật **Lọc thông báo**. Ứng dụng điền ID hội thoại và tài khoản, thay từ khóa cũ bằng mã `@pin:` rồi lưu bộ lọc vào `.env`. Mã này chỉ hiện đúng hội thoại đã chọn theo tài khoản, ID hội thoại và loại cá nhân/nhóm. Thao tác này không ghim thẻ. Xóa mã trong ô từ khóa để lọc thủ công theo chuỗi con không phân biệt hoa/thường. Để tắt, bỏ chọn **Lọc thông báo** trong cửa sổ chính hoặc bấm **Lọc: N — tắt** khi có tin bị lọc.
+4. Khi ô trên không được chọn, bấm một dòng để bật **Lọc thông báo**. Ứng dụng chọn chính xác hội thoại đã chọn (account + ID hội thoại + loại cá nhân/nhóm) và hiện chip đọc được **"Chỉ hội thoại: <tên> (nhóm/cá nhân · ID <ID> — <account>)"** kèm nút **Xoá** ở cửa sổ cài đặt; khi chưa biết tên (nạp từ `.env` cũ `@pin:`) chip hiện ID chính kèm nhãn nhóm/cá nhân. Tên hội thoại lưu riêng, không ghi vào ô Từ khóa; ô Từ khóa chỉ hiện từ khóa do user nhập, không chứa mã nội bộ. Thao tác này không ghim thẻ. Bấm **Xoá** để trở về lọc theo chuỗi con không phân biệt hoa/thường. .env cũ chứa mã `@pin:` trong ô từ khóa được nạp tự động thành bộ chọn hội thoại (ô từ khóa trống), lưu lại không ghi `@pin:` vào trường từ khóa. Để tắt, bỏ chọn **Lọc thông báo** trong cửa sổ chính hoặc bấm **Lọc: N — tắt** khi có tin bị lọc.
+
+- Panel Danh bạ bố cục B (contacts-g): ghim lên đầu bằng icon ghim trên hàng, lọc/tự tải cũng bật/tắt ngay trên hàng (icon sáng = bật); tìm kiếm lọc cả ghim lẫn gần đây; cuộn cuối tự nạp trang kế; lỗi tải có nút Thử lại. Trên thẻ ghim, dòng tin cuối nằm trọn phía trên hàng icon (contacts-h).
 
 ### Ghim và lọc toast — Unreleased (pinfilter-a)
 
@@ -81,22 +83,23 @@ Thời lượng animation là hằng số thiết kế, không phải số đo �
 Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Backend bắt buộc:
 
 - **Một node [zrust](https://github.com/ngohuunam) đang chạy, phiên bản ≥ 0.22.4** để có endpoint react/quote và `provide`/`extra.interaction` cho `can_reply`; node cũ hơn không cung cấp đầy đủ hành vi này.
-- **Tín hiệu sức khỏe kết nối** (thẻ "Mất kết nối Zalo" / "Phiên đã hết hạn") cần node có tính năng CONNECTION-HEALTH — bản zrust sau 0.22.4 (mục "Chưa phát hành" trong CHANGELOG của zrust, đã chạy trên node InstaBox từ 2026-12-09). Node chưa có tính năng này thì app chạy bình thường, chỉ không hiện các thẻ sức khỏe đó.
+- **Tín hiệu sức khỏe kết nối** (thẻ "Mất kết nối Zalo" / "Phiên đã hết hạn") cần node có tính năng CONNECTION-HEALTH — bản zrust sau 0.22.4 (đã nghiệm thu trên node thật từ 2026-12-09). Node chưa có tính năng này thì app chạy bình thường, chỉ không hiện các thẻ sức khỏe đó.
 - Node phục vụ **HTTP + SSE theo zbus/1**, có manifest `zrust-bus-manifest/1` để tiền kiểm tra.
+- **Danh bạ tải toàn bộ** dùng endpoint `GET /v1/accounts/{account}/conversations` trên node zrust. Endpoint này đã đạt verdict nhưng **chưa deploy trên node nào** tại thời điểm tài liệu này; khi node chưa có endpoint, danh bạ chỉ dùng các hội thoại quan sát được từ luồng tin đến trong phiên (xem mục Danh bạ — Unreleased).
 - **Ít nhất một tài khoản Zalo đã đăng nhập trên node**.
 - **Operator token** có ba capability `data.read`, `data.events`, `zalo.act`.
 - **Đường mạng** từ app tới node (LAN, Tailscale hoặc HTTPS; HTTP chỉ dùng trong mạng nội bộ tin cậy).
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản mới nhất là **0.1.3**.
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.27** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
 2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
 > Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
 
 ## Cách dùng
 
-1. Nhập **địa chỉ node**, **token nhà vận hành** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
+1. Cửa sổ cài đặt gồm 1 cột dọc: **Danh bạ/Lọc thông báo/Kết nối/Cập nhật/Hiển thị** xếp dọc; ô nhập ngắn ghép 2 ô trên một hàng (Từ khóa + Tài khoản; Account ID + Conversation ID), ô dài (địa chỉ node, Bearer token) chiếm trọn hàng; hàng nút và trạng thái dàn hết bề rộng thẻ (Kết nối/Ngắt kết nối/Quét QR một hàng; Cập nhật 2 nút dàn ngang; Hiển thị 3 nút một hàng; số tin bị lọc đẩy mép phải cùng hàng checkbox Lọc) nên không còn khoảng trống chết nửa phải; rê chuột lên nhãn/ô sẽ thấy chú thích chi tiết. Nhập **địa chỉ node**, **Bearer token** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
 2. Tin đến bật thẻ thu gọn; cuộn đọc lịch sử, bấm nội dung để mở rộng, trả lời/react/trích dẫn. **Thu gọn** giữ nháp. HTTP thành công chỉ có nghĩa node nhận yêu cầu, không chứng minh giao tận người nhận.
 3. **Thử thông báo** tạo demo cục bộ. **Tắt hết** xóa các thẻ không gửi tin, nháp tương ứng và bộ đếm tràn. Ứng dụng giữ lại cảnh báo và các thẻ đang gửi cùng ảnh của chúng. Với các thẻ bị tắt, ứng dụng hủy ảnh đang chờ tải và bỏ qua kết quả tải về muộn. Ảnh đã lưu vẫn nằm trong cache theo giới hạn 32 MiB. Cửa sổ xem ảnh lớn vẫn mở. Sau khi tắt các thẻ hoặc đóng popup, bạn vẫn nhận được tin mới và ảnh được tải theo tùy chọn của từng hội thoại.
 4. **Chuyển màn hình thông báo** trên form hoặc menu khay đổi màn hình mà không xóa thẻ. Bấm **Lưu .env** để nhớ lựa chọn.
@@ -106,7 +109,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 Mặc định, **Tự tải ảnh** tắt. Thẻ chỉ hiện `Tên người gửi: [Ảnh] ↓` và ứng dụng chưa gửi yêu cầu tải ảnh qua mạng. Bấm chuột trái vào **↓** để tải riêng ảnh đó một lần mà vẫn giữ nguyên tùy chọn. Trạng thái tải và lỗi hiện ngay trên dòng tin nhắn. Nếu tải lỗi, bấm lại để thử lại. Khi tải xong, ảnh thu nhỏ thay cả `[Ảnh]` và nút tải, kể cả khi tự tải.
 
-Nút **↓** có hình mũi tên xuống khay trên cả thẻ thường và thẻ hẹp. Khi rê chuột lên X, chỉ nút X sáng lên. Các nút ghim, lọc và tự tải vẫn hiện chú thích.
+Nút **↓** có hình mũi tên xuống khay trên cả thẻ thường và thẻ hẹp. Khi thẻ đã mờ (chưa hover, thu nhỏ), nút tải và icon tiêu đề đang bật bỏ nền đặc theo thẻ, chỉ còn biểu tượng nhạt; hover thẻ lên thì hiện lại đầy đủ. Khi rê chuột lên X, chỉ nút X sáng lên. Các nút ghim, lọc và tự tải vẫn hiện chú thích.
 
 Trên thẻ hẹp, tên dài được rút gọn để `[Ảnh] ↓` nằm trên cùng dòng. Dòng `+12 tin cũ hơn ↑` cho biết bạn có thể cuộn lên xem 12 tin trước đó.
 
@@ -144,9 +147,9 @@ Trên Windows, tại thư mục repo:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/monitor-resources.ps1
 ```
 
-CI chạy `cargo test --release` trên `windows-latest`; workflow release kiểm tag `v*` khớp version trước khi build/phát hành. Đợt merge này không tag hoặc release.
+CI chạy `cargo test --release` trên `windows-latest` với Rust toolchain `stable` (workflow `dtolnay/rust-toolchain@stable`); không có file `rust-toolchain` ghim phiên bản cụ thể và `Cargo.toml` không khai báo `rust-version`, nên dùng bản stable hiện hành trên Windows. Workflow release kiểm tag `v*` khớp version trước khi build/phát hành. Đợt merge này không tag hoặc release.
 
-CPUI ghim bất biến tại rev **`ba175f0fcb75f94c045a3ac5a3b1d82173d5220f`** của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui); không tự nâng dependency khi merge UI.
+CPUI ghim bất biến tại rev **`596e6337e59a7ea6415586b788eb15c9e8e5bb05`** của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui); không tự nâng dependency khi merge UI.
 
 ## Changelog
 
@@ -163,6 +166,8 @@ Chi tiết: [CHANGELOG.md](CHANGELOG.md).
 - Thẻ/nháp/history ở RAM và mất khi xóa thẻ hoặc tắt app; history không có trần dữ liệu nên RAM tăng theo nội dung. `Arc<Vec<Message>>` tránh clone sâu mỗi frame nhưng copy-on-write khi nhận tin có thể tốn chi phí với thẻ rất dài.
 - Chưa tích hợp Notification Center / Focus Assist / màn hình khóa; chưa ký số hoặc tự khởi động cùng Windows.
 - Offscreen tests không chứng minh compositor/taskbar, IME, click-through, balloon khay, mixed-DPI hoặc node/Zalo live. Các số test/build của nhánh UI trong docs là lịch sử có phạm vi riêng, không phải nghiệm thu 0.1.2.
+- **Chưa nghiệm thu GUI Windows thật** cho đợt tính năng sắp tới (danh bạ B tải toàn bộ, thẻ mờ theo thẻ, lọc AND + chip hội thoại, cài đặt 1 cột dàn rộng): các mục này đánh dấu *Unreleased* trong tài liệu; render/headless không thay thế kiểm tra trên Windows thật, DPI hỗn hợp và node/Zalo live.
+- **Chưa có LICENSE riêng trong repo**: `Cargo.toml` khai báo `Apache-2.0` nhưng chưa có file `LICENSE` — người dùng nên chờ quyết định của chủ sở hữu repo trước khi tái phân phối.
 - [Kế hoạch message actions](docs/message-actions-plan.md) là tài liệu lịch sử của nhánh UI trước merge; các đoạn nói reaction/quote “chưa triển khai” không phủ định implementation Issue #1 của main. Xem [ghi chú merge](docs/merge-ui-line.md) trước khi dùng làm contract hiện tại.
 
 Tài liệu chi tiết: [SPEC.md](SPEC.md) · [CHANGELOG.md](CHANGELOG.md)

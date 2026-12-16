@@ -190,11 +190,18 @@ fn github_target(target: &str) -> Result<(http::Base, String), Error> {
     ))
 }
 /// Emitted only after the SSE response status and content type are validated.
-pub const STATUS_CONNECTED: &str = "Connected to the message bus.";
+pub const STATUS_CONNECTED: &str = "Đã kết nối tới luồng tin của node.";
 
 /// Emitted when an established stream drops and the reconnect
 /// loop takes over. The app raises its link alert on this one.
-pub const STATUS_RECONNECTING: &str = "Connection interrupted. Reconnecting…";
+pub const STATUS_RECONNECTING: &str = "Kết nối bị gián đoạn — app đang kết nối lại…";
+
+/// Emitted while the engine is opening the event stream.
+pub const STATUS_CONNECTING: &str = "Đang kết nối tới luồng tin của node…";
+
+/// Emitted on the dead-man watchdog: no data for a keepalive
+/// multiple, so the stream is torn down and reconnected.
+pub const STATUS_STREAM_SILENT: &str = "Luồng sự kiện đã im lặng — app đang kết nối lại.";
 
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
@@ -269,7 +276,11 @@ pub struct Media {
 
 impl Media {
     pub fn thumbnail_url(&self) -> &str {
-        if self.thumb.is_empty() { &self.href } else { &self.thumb }
+        if self.thumb.is_empty() {
+            &self.href
+        } else {
+            &self.thumb
+        }
     }
 }
 
@@ -320,11 +331,16 @@ pub(crate) struct ConversationKey {
 
 impl Message {
     pub(crate) fn conversation_key(&self) -> Option<ConversationKey> {
-        if self.account.is_empty() || self.conversation_id.is_empty() { return None; }
+        if self.account.is_empty() || self.conversation_id.is_empty() {
+            return None;
+        }
         Some(ConversationKey {
-            account: self.account.clone(), conversation: self.conversation_id.clone(),
-            group: self.is_group, namespace: self.namespace.clone(),
-            route: self.route.clone(), route_account: self.route_account.clone(),
+            account: self.account.clone(),
+            conversation: self.conversation_id.clone(),
+            group: self.is_group,
+            namespace: self.namespace.clone(),
+            route: self.route.clone(),
+            route_account: self.route_account.clone(),
             route_conversation: self.route_conversation.clone(),
         })
     }
@@ -769,6 +785,28 @@ impl Session {
         Ok(verdict.to_string())
     }
 
+    /// Load one page of the full node conversation directory
+    /// (`GET /v1/accounts/{account}/conversations?limit=100&cursor=…`,
+    /// contacts-f). The account is the session's configured account;
+    /// the first page omits `cursor`. A 404/501 (endpoint not yet
+    /// deployed) surfaces as the raw engine error so callers can
+    /// classify it with `contacts::classify_fetch_error`.
+    pub fn fetch_conversations(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<crate::contacts::NodePage, Error> {
+        let relative = format!(
+            "v1/accounts/{}/conversations",
+            path_escape_segment(&self.opts.account)
+        );
+        let query = match cursor {
+            Some(c) if !c.is_empty() => encode_query(&[("cursor", c), ("limit", "100")]),
+            _ => encode_query(&[("limit", "100")]),
+        };
+        let data = self.request_json(&self.client, "GET", &relative, Some(&query), &[])?;
+        crate::contacts::NodePage::parse(&data).map_err(|e| failure("PROTOCOL", &e))
+    }
+
     /// Perform mandatory preflight, then receive events until the
     /// session closes or a fatal error occurs. Closing the session is
     /// a clean `Ok(())` return. A message-handler error stops the run
@@ -855,23 +893,34 @@ impl Session {
                         return Err(e);
                     }
                     if self.wait_reconnect(&mut failures, &status).is_err() {
-                        return if self.stopped() { Ok(()) } else { Err(network_error()) };
+                        return if self.stopped() {
+                            Ok(())
+                        } else {
+                            Err(network_error())
+                        };
                     }
                 }
             }
         };
         if verdict == "degraded" {
-            status("The node reports degraded bus health.");
+            status("Node báo tình trạng luồng tin đang suy giảm.");
         }
         loop {
             if self.stopped() {
                 return Ok(());
             }
-            status("Connecting to the message bus…");
+            status(STATUS_CONNECTING);
             let mut connected_since: Option<Instant> = None;
             let outcome = {
                 let mut on_connected = || connected_since = Some(self.now());
-                self.receive(&client, on_message, &status, &health, &login, &mut on_connected)
+                self.receive(
+                    &client,
+                    on_message,
+                    &status,
+                    &health,
+                    &login,
+                    &mut on_connected,
+                )
             };
             if self.stopped() {
                 return Ok(());
@@ -906,8 +955,10 @@ impl Session {
     ) -> ReceiveOutcome {
         // Negotiation is connection-local and never part of durable replay state.
         self.interaction_granted.store(false, Ordering::SeqCst);
-        let mut query: Vec<(&str, &str)> =
-            vec![("types", "message,health,login_progress"), ("provide", "interaction")];
+        let mut query: Vec<(&str, &str)> = vec![
+            ("types", "message,health,login_progress"),
+            ("provide", "interaction"),
+        ];
         if !self.opts.account.is_empty() {
             query.push(("account", self.opts.account.as_str()));
         }
@@ -974,13 +1025,24 @@ impl Session {
             RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
             RecvErr::Cancelled => ReceiveOutcome::Cancelled,
             RecvErr::Silent => {
-                status("The event stream went silent — reconnecting.");
+                status(STATUS_STREAM_SILENT);
                 ReceiveOutcome::Retryable
             }
             RecvErr::Resync => ReceiveOutcome::Retryable,
             RecvErr::Eof | RecvErr::Network => ReceiveOutcome::Retryable,
         }
     }
+
+    /// The probe's three Vietnamese user-facing notices and the
+    /// status that clears them. Shown while the probe has detected
+    /// a divergence / a probe-side failure; the app renders `self.status`
+    /// as-is (src/app.rs:1661), so the string is the whole user-facing
+    /// copy. The `clear` line is emitted when the divergence / failure
+    /// resolves and the stream is healthy again.
+    pub const PROBE_RESYNC_NOTICE: &str = "Trạng thái node chưa khớp luồng sự kiện — app đang tự đồng bộ lại.";
+    pub const PROBE_STILL_RESYNC_NOTICE: &str = "Trạng thái node vẫn chưa khớp; app đã thử đồng bộ lại — dòng kết nối có thể chưa cập nhật.";
+    pub const PROBE_CHECK_FAILING_NOTICE: &str = "Kiểm tra trạng thái node đang lỗi — app vẫn đang kết nối, nhưng chưa xác nhận được khớp.";
+    pub const PROBE_HEALTHY_CLEAR: &str = "Trạng thái node đã khớp lại với luồng sự kiện.";
 
     /// One self-check probe: read the node's ground-truth
     /// connection health from its status manifest and compare it
@@ -996,37 +1058,43 @@ impl Session {
     fn run_probe(&self, client: &Client, status: &dyn Fn(&str)) {
         match self.probe_connection(client) {
             Ok(probed) => {
+                let was_failing = *self.probe_failures.lock().unwrap() != 0;
                 *self.probe_failures.lock().unwrap() = 0;
                 let diverged = match (self.last_health.lock().unwrap().as_ref(), &probed) {
                     // No health delivered at all, yet the node
                     // reports an outage: the snapshot never landed.
                     (None, Some(p)) => p.state != "up",
                     (None, None) => false,
-                    (Some(last), Some(p)) => {
-                        p.state != last.state || p.since > last.since
-                    }
+                    (Some(last), Some(p)) => p.state != last.state || p.since > last.since,
                     (Some(_), None) => false,
                 };
                 if diverged {
                     let mut resyncs = self.probe_resyncs.lock().unwrap();
                     if *resyncs < 2 {
                         *resyncs += 1;
-                        status("Node status disagrees with the event stream — resyncing.");
+                        status(Self::PROBE_RESYNC_NOTICE);
                         self.force_resync.store(true, Ordering::SeqCst);
                     } else {
-                        status("Node status still disagrees with the event stream.");
+                        status(Self::PROBE_STILL_RESYNC_NOTICE);
                     }
                 } else {
+                    let was_flagged = was_failing
+                        || *self.probe_resyncs.lock().unwrap() != 0;
                     *self.probe_resyncs.lock().unwrap() = 0;
+                    if was_flagged {
+                        status(Self::PROBE_HEALTHY_CLEAR);
+                    }
                 }
             }
             Err(_) => {
                 let mut failures = self.probe_failures.lock().unwrap();
                 *failures += 1;
                 if *failures == 2 {
-                    status("Node status check is failing.");
+                    status(Self::PROBE_CHECK_FAILING_NOTICE);
                 }
             }
+            // Ok branch already resets probe_failures to 0 above, so a
+            // recovered probe silently clears any prior "check failing".
         }
     }
 
@@ -1234,20 +1302,34 @@ impl Session {
     /// The returned message is metadata-only; Manager must not count it as arrival.
     pub fn interaction_state(&self, msg: &Message) -> Result<Message, Error> {
         self.validate_address(msg)?;
-        if self.is_closed() { return Err(cancelled_error()); }
-        let relative = format!("v1/accounts/{}/interaction-state", path_escape_segment(&msg.account));
+        if self.is_closed() {
+            return Err(cancelled_error());
+        }
+        let relative = format!(
+            "v1/accounts/{}/interaction-state",
+            path_escape_segment(&msg.account)
+        );
         let body = if msg.is_group {
             serde_json::json!({"group": msg.conversation_id})
         } else {
             serde_json::json!({"to": msg.conversation_id})
         };
-        let payload = serde_json::to_vec(&body).map_err(|_| failure("INTERACTION", "Invalid query."))?;
+        let payload =
+            serde_json::to_vec(&body).map_err(|_| failure("INTERACTION", "Invalid query."))?;
         let data = self.request_json(&self.client, "POST", &relative, None, &payload)?;
         let mut updated = msg.clone();
         updated.interaction = Some(Interaction {
             can_reply: data.get("can_reply").and_then(Value::as_bool),
-            reason: data.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
-            basis: data.get("basis").and_then(Value::as_str).unwrap_or("").to_string(),
+            reason: data
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            basis: data
+                .get("basis")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
         updated.advisory_update_only = true;
         Ok(updated)
@@ -1820,7 +1902,9 @@ mod reconnect_regression {
     }
 
     impl Node {
-        fn new(reply: impl Fn(usize) -> (u16, &'static str, &'static str) + Send + 'static) -> Self {
+        fn new(
+            reply: impl Fn(usize) -> (u16, &'static str, &'static str) + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1831,11 +1915,15 @@ mod reconnect_regression {
                 while !done.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .unwrap();
                             let mut request = Vec::new();
                             let mut byte = [0];
                             while !request.ends_with(b"\r\n\r\n") {
-                                if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                                    break;
+                                }
                                 request.push(byte[0]);
                             }
                             let (status, kind, body) = reply(count.fetch_add(1, Ordering::SeqCst));
@@ -1848,7 +1936,12 @@ mod reconnect_regression {
                     }
                 }
             });
-            Self { url, calls, stop, worker: Some(worker) }
+            Self {
+                url,
+                calls,
+                stop,
+                worker: Some(worker),
+            }
         }
     }
 
@@ -1860,11 +1953,20 @@ mod reconnect_regression {
     }
 
     fn session(node: &Node) -> Session {
-        let dir = std::env::temp_dir().join(format!("rb-b-{}-{}", std::process::id(), node.url.rsplit(':').next().unwrap()));
-        let s = Session::new(Options {
-            node_url: node.url.clone(), token: "synthetic-rb-b-token".into(),
-            ..Options::default()
-        }, &dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rb-b-{}-{}",
+            std::process::id(),
+            node.url.rsplit(':').next().unwrap()
+        ));
+        let s = Session::new(
+            Options {
+                node_url: node.url.clone(),
+                token: "synthetic-rb-b-token".into(),
+                ..Options::default()
+            },
+            &dir,
+        )
+        .unwrap();
         *s.wait_fn.lock().unwrap() = Box::new(|_, _| Ok(()));
         *s.jitter_fn.lock().unwrap() = Box::new(|d| d);
         s
@@ -1878,9 +1980,17 @@ mod reconnect_regression {
             _ => (200, "text/event-stream", ""),
         });
         let s = session(&node);
-        s.run(&mut |_| Ok(()), Some(&|status| {
-            if status == STATUS_CONNECTED { s.cancel_run(); }
-        }), None, None).unwrap();
+        s.run(
+            &mut |_| Ok(()),
+            Some(&|status| {
+                if status == STATUS_CONNECTED {
+                    s.cancel_run();
+                }
+            }),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(node.calls.load(Ordering::SeqCst), 14);
     }
 
@@ -1892,9 +2002,17 @@ mod reconnect_regression {
             _ => (200, "text/event-stream", ""),
         });
         let s = session(&node);
-        s.run(&mut |_| Ok(()), Some(&|status| {
-            if status == STATUS_CONNECTED { s.cancel_run(); }
-        }), None, None).unwrap();
+        s.run(
+            &mut |_| Ok(()),
+            Some(&|status| {
+                if status == STATUS_CONNECTED {
+                    s.cancel_run();
+                }
+            }),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(node.calls.load(Ordering::SeqCst), 14);
     }
 
@@ -1903,18 +2021,30 @@ mod reconnect_regression {
         for status in [401, 200] {
             let node = Node::new(move |_| (status, "application/json", r#"{"ok":true,"data":{}}"#));
             let s = session(&node);
-            assert!(!s.run(&mut |_| Ok(()), None, None, None).unwrap_err().transient);
+            assert!(
+                !s.run(&mut |_| Ok(()), None, None, None)
+                    .unwrap_err()
+                    .transient
+            );
             assert_eq!(node.calls.load(Ordering::SeqCst), 1);
         }
     }
 
     #[test]
     fn fatal_receive_auth_is_terminal() {
-        let node = Node::new(|n| if n == 0 {
-            (200, "application/json", MANIFEST)
-        } else { (403, "application/json", "{}") });
+        let node = Node::new(|n| {
+            if n == 0 {
+                (200, "application/json", MANIFEST)
+            } else {
+                (403, "application/json", "{}")
+            }
+        });
         let s = session(&node);
-        assert!(!s.run(&mut |_| Ok(()), None, None, None).unwrap_err().transient);
+        assert!(
+            !s.run(&mut |_| Ok(()), None, None, None)
+                .unwrap_err()
+                .transient
+        );
         assert_eq!(node.calls.load(Ordering::SeqCst), 2);
     }
 
@@ -1927,7 +2057,11 @@ mod reconnect_regression {
             let cancel = s.clone();
             let trigger = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(30));
-                if close { cancel.close(); } else { cancel.cancel_run(); }
+                if close {
+                    cancel.close();
+                } else {
+                    cancel.cancel_run();
+                }
             });
             let started = Instant::now();
             s.run(&mut |_| Ok(()), None, None, None).unwrap();
@@ -1943,15 +2077,23 @@ mod reconnect_regression {
         let s = session(&node);
         let delays = Arc::new(Mutex::new(Vec::new()));
         let seen = delays.clone();
-        *s.wait_fn.lock().unwrap() = Box::new(move |_, d| { seen.lock().unwrap().push(d); Ok(()) });
+        *s.wait_fn.lock().unwrap() = Box::new(move |_, d| {
+            seen.lock().unwrap().push(d);
+            Ok(())
+        });
         *s.jitter_fn.lock().unwrap() = Box::new(|d| d + d / 4);
         let mut failures = 0;
-        for _ in 0..8 { s.wait_reconnect(&mut failures, &|_| {}).unwrap(); }
+        for _ in 0..8 {
+            s.wait_reconnect(&mut failures, &|_| {}).unwrap();
+        }
         let expected = [1250, 2500, 5000, 10000, 20000, 30000, 30000, 30000];
         assert_eq!(*delays.lock().unwrap(), expected.map(Duration::from_millis));
         failures = u32::MAX;
         s.wait_reconnect(&mut failures, &|_| {}).unwrap();
         assert_eq!(failures, u32::MAX);
-        assert_eq!(*delays.lock().unwrap().last().unwrap(), Duration::from_secs(30));
+        assert_eq!(
+            *delays.lock().unwrap().last().unwrap(),
+            Duration::from_secs(30)
+        );
     }
 }

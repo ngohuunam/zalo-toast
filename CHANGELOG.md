@@ -2,6 +2,68 @@
 
 Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.27** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
+## Unreleased — filterui-g
+
+### Changed — lấp khoảng trống chết nửa phải các thẻ Cài đặt (filterui-g)
+
+- Lệnh owner 2026-12-15 23:51 (screenshot khoanh đỏ 3 vùng trống nửa phải thẻ Kết nối/Cập nhật/Hiển thị): "mấy chỗ trống này chừa cho ai??? sao ko đẩy btn, input lên". Giữ 1 cột dọc 720px + input ghép 2 ô/hàng của filterui-f, KHÔNG chia cửa sổ 2 cột; đẩy nút/input/trạng thái dàn hết bề rộng thẻ và gộp các control liên quan lên cùng hàng: thẻ Lọc — checkbox Lọc thông báo trái, "N tin bị lọc" đẩy mép phải cùng hàng (spacer); thẻ Kết nối — checkbox Cho phép HTTP riêng trái + Lưu .env/Nạp .env dàn phần còn lại cùng hàng, Kết nối/Ngắt kết nối/Quét QR (+Đóng panel QR khi có) một hàng 3 nút w_fill, dòng trạng thái/.env trọn hàng truncate+tooltip; thẻ Cập nhật — Kiểm tra cập nhật/Cập nhật 2 nút w_fill dàn ngang; thẻ Hiển thị — Chuyển màn hình thông báo/Thử thông báo/Ẩn vào khay một hàng 3 nút w_fill (trước là 2 hàng ngắn lệch trái).
+- Thẻ co ôm nội dung: đo cùng cách scan hàng pixel (alpha>0 và max RGB>0) trên canvas 720x1600 — filterui-c đóng băng 1327px (hàng 21–1347), filterui-f 971px bật/933px tắt (hàng 19–989/19–951), filterui-g 843px bật/805px tắt (hàng 19–861/19–823); giảm thêm 128px so f cùng bề ngang. Cửa sổ thật thu từ 720x1050 xuống **720x920** (tối thiểu 430x500, cuộn khi thu nhỏ): ~880px nội dung gồm padding chứa trọn ở mặc định gồm cả thẻ Danh bạ khi có dữ liệu headroom; giữ rộng 720px vì nội dung thật (input dài + hàng 3 nút) cần bề ngang này, thu hẹp nữa sẽ cắt nhãn nút 3 hàng. Render tươi `results/filterui-g-render-filter-on.png`/`filterui-g-render-filter-off.png` (canvas 720x1600 như mốc f/c để đo cùng cách); save_render guard nay chỉ cho phép `filterui-g-*`, PNG c/d/e/f không đổi sha256.
+
+## Unreleased — filterui-f
+
+### Changed — cửa sổ Cài đặt 1 cột dọc, input ghép 2 ô/hàng (filterui-f)
+
+- Đính chính owner: gỡ bố cục chia cửa sổ 2 cột 1040px của filterui-d/e; cửa sổ về **1 cột dọc** 720px như baseline filterui-c, các mục xếp dọc (Danh bạ + Lọc thông báo + Kết nối + Cập nhật + Hiển thị). "2 cột" chỉ là ghép cặp ô input ngắn 2 ô trên một hàng: thẻ Lọc ghép **Từ khóa + Tài khoản**, thẻ Kết nối ghép **Account ID + Conversation ID**; ô dài (địa chỉ node, Bearer token) và ô **Hội thoại/nhóm** chiếm trọn hàng.
+- Chiều cao cửa sổ 1050px (tối thiểu 430×500, cuộn khi thu nhỏ): đo cùng cách scan hàng có nội dung trên canvas 720×1600, nội dung filterui-c đóng băng 1327px (hàng 21–1347); bố cục f nội dung 971px khi lọc bật (hàng 19–989) / 933px khi lọc tắt (hàng 19–951) — cửa sổ 720×1050 chứa trọn không cần cuộn ở kích thước mặc định.
+- Nhãn ngắn + tooltip/placeholder như filterui-d/e giữ nguyên (bỏ đoạn giải thích dài, dòng CPUI/Rust native). Không đổi chức năng/logic: mọi control cũ còn đủ (chip tên/nhóm/ID/account/Xoá, legacy @pin, 3 ô lọc, Lưu/Nạp .env, Kết nối/Ngắt, Kiểm tra/Cập nhật, Chuyển màn hình/Thử thông báo/Ẩn vào khay).
+
+## Unreleased — filterui-d
+
+### Changed — cửa sổ Cài đặt 2 cột, bớt text thừa (filterui-d)
+
+- Cửa sổ cài đặt chia 2 cột (rộng 1040px, tối thiểu 720px): cột trái **Kết nối** (địa chỉ node, Bearer token, Account ID, Conversation ID, Cho phép HTTP riêng, Lưu .env/Nạp .env, Kết nối/Ngắt kết nối, Quét QR); cột phải **Danh bạ + Lọc thông báo + Cập nhật + Hiển thị**. Cửa sổ đổi từ 720×680 sang 1040×680; ở bề ngang 1040px, 2 cột chứa trọn nội dung trong chiều cao cửa sổ 680px không cần cuộn (đo cùng cách scan hàng có nội dung: baseline 1 cột đóng băng 1327px trên canvas 720×1600; sau đổi 2 cột 633px khi lọc bật / 586px khi lọc tắt trên canvas 1040×680).
+- Bỏ các đoạn giải thích dài trong thân cửa sổ (giải thích AND của bộ lọc, các dòng .env/token, dòng CPUI/Rust native, dòng đóng cửa sổ chạy nền); chi tiết chuyển thành tooltip (hover chuột) hoặc placeholder trong ô nhập. Nhãn rút gọn: "Từ khóa", "Hội thoại/nhóm", "Tài khoản", "Bearer token", "Cho phép HTTP riêng", "Quét QR". Dòng trạng thái kết nối tiếng Việt và dòng "N tin bị lọc" giữ nguyên dạng ngắn.
+- Không đổi chức năng/logic: mọi control cũ còn đủ (chip tên/nhóm/ID/account/Xoá, legacy @pin, 3 ô lọc, Lưu/Nạp .env, Kết nối/Ngắt, Kiểm tra/Cập nhật, Chuyển màn hình/Thử thông báo/Ẩn vào khay).
+
+## Unreleased — filterui-c
+
+### Fixed — chip hội thoại đọc được + câu im lặng tiếng Việt (filterui-c)
+
+- Chip bộ chọn hội thoại ở cửa sổ cài đặt giờ hiện tên hội thoại làm chính khi đã chọn từ **Danh bạ** (lưu riêng trong trường `selected_name`, không vào ô **Từ khóa**), ID làm phụ và nhãn `nhóm`/`cá nhân`: "Chỉ hội thoại: <tên> (nhóm · ID <ID> — <account>)". Chọn từ danh bạ giữ tên; lưu/nạp `.env` giữ tên cùng bộ chọn. `.env` cũ dạng `@pin:` (không có tên) nạp thành chip hiện ID chính + nhãn nhóm/cá nhân. Bấm **Xoá** xoá cả tên và nhãn.
+- Câu trạng thái "The event stream went silent — reconnecting." Việt hoá thành "Luồng sự kiện đã im lặng — app đang kết nối lại." Cùng họ trạng thái luồng tin còn lại cũng sang tiếng Việt: "Đang kết nối tới luồng tin của node…", "Đã kết nối tới luồng tin của node.", "Kết nối bị gián đoạn — app đang kết nối lại…", "Node báo tình trạng luồng tin đang suy giảm." Cơ chế reconnect giữ nguyên.
+
+## Unreleased — filterui-b
+
+### Fixed — ô lọc rò mã @pin (filterui-b)
+
+- Chọn một dòng hội thoại trong **Danh bạ** không còn ghi mã `@pin:` vào ô **Từ khóa**; từ khóa do user nhập giữ nguyên. Cửa sổ cài đặt hiện chip "Chỉ hội thoại" kèm nút **Xoá**; bấm **Xoá** để trở về lọc theo chuỗi con.
+- `.env` cũ có `@pin:` trong ô từ khóa được nạp thành bộ chọn hội thoại (ô từ khóa trống), khớp chính xác giữ nguyên; lưu lại không ghi `@pin:` vào trường từ khóa.
+- Dòng trạng thái node (probe) viết bằng tiếng Việt, nêu rõ app đang làm gì: "Trạng thái node chưa khớp luồng sự kiện — app đang tự đồng bộ lại.", "…vẫn chưa khớp; app đã thử đồng bộ lại — dòng kết nối có thể chưa cập nhật.", "Kiểm tra trạng thái node đang lỗi — app vẫn đang kết nối, nhưng chưa xác nhận được khớp." Khi khớp lại: "Trạng thái node đã khớp lại với luồng sự kiện."
+- Nhãn ô lọc ngắn hơn: "Từ khóa (khớp chuỗi con, không phân biệt hoa/thường)", "Cuộc trò chuyện / nhóm — ID hoặc tên", "Tài khoản Zalo (để trống = mọi tài khoản)".
+- Hành vi lọc (AND các chiều, substring không phân biệt hoa/thường, khớp bất kỳ tin trong thẻ) không đổi ngoài việc tách bộ chọn hội thoại khỏi trường từ khóa.
+
+## [Unreleased]
+
+### Added — danh bạ toàn bộ từ node (contacts-f)
+
+- Mở panel **Danh bạ** nay nạp toàn bộ hội thoại từ node (`GET /v1/accounts/{account}/conversations?limit=100&cursor=…`, phân trang qua `next_cursor`), không chỉ các hội thoại đã có tin trong phiên. Danh sách node không còn bị giới hạn 256; giới hạn này chỉ còn cho phần chỉ-quan-sát-từ-SSE.
+- Tin SSE mới vẫn cập nhật hội thoại trùng khóa tại chỗ (tin cuối, số chưa đọc, đưa lên đầu) và hàng chỉ có ở SSE vẫn hiện; nạp trang không phát toast.
+- Panel hiện dòng trạng thái tối thiểu khi danh sách rỗng (đang tải / node chưa có endpoint / lỗi mạng / danh bạ trống) thay vì một "Danh bạ (0)" câm lặng; mở lại panel để thử lại. Endpoint thật và GUI Windows chưa được kiểm chứng trên máy thật (NOT_VERIFIED) — endpoint zrust đang triển khai song song, code đúng hợp đồng và test bằng mock/fixture trong nội bộ.
+
+### Added — panel Danh bạ bố cục B (contacts-g)
+
+- Panel Danh bạ theo mockup B: thẻ "Đã ghim" cạnh nhau trên cùng, danh sách "Gần đây" bên dưới, ô tìm kiếm lọc cả hai mục; cuộn tới cuối tự tải trang kế kèm chỉ báo đang tải, lỗi trang kế không xóa danh sách và có nút Thử lại.
+- Mỗi hàng có avatar tròn (ảnh khi có, chữ cái đầu khi thiếu/lỗi tải), tên/tin cuối ellipsis 1 dòng, giờ, số chưa đọc, khóa khi không trả lời được; icon ghim/lọc/tự tải trên hàng bật/tắt tại chỗ (tooltip khi rê chuột), bỏ checkbox "Bấm dòng để bật/tắt lọc".
+- Trạng thái trống/lỗi rõ ràng theo mockup rỗng (404 chưa deploy phân biệt lỗi khác) kèm nút Thử lại. GUI Windows thật và endpoint thật trên node vẫn NOT_VERIFIED.
+
+### Fixed — thẻ ghim không còn chồng tin cuối với hàng icon (contacts-h)
+
+- Thẻ ghim cao 120px (`PIN_CARD_HEIGHT`), tên neo y+48, tin cuối neo y+68, hàng icon neo đáy y+86: tin cuối (font 11px, kết thúc ~y+79) tách hẳn trên hàng icon ở mọi độ dài — trước đây tin cuối neo y+74 trùng hàng icon y+74 nên bị che cắt phần dưới glyph khi tin đủ dài. Không đổi hành vi khác; kèm test bất biến hình học `pin_card_preview_never_overlaps_icon_row`.
+
+### Fixed — nút/icon trên thẻ mờ theo thẻ (faded-a)
+
+- Thẻ toast đã mờ (chưa hover, thu nhỏ sau 7 giây) trước đây vẫn giữ nút tải ảnh nền đặc đen/teal chói trên nền thẻ nhạt (owner báo 2026-12-15 09:44 +07 "toast mờ nhưng btn mà ko hợp ui"). Nay thẻ mờ thì nút tải ảnh và icon tiêu đề đang bật (ghim/lọc/tự tải) chuyển sang dạng ghost không nền đặc, chỉ còn glyph nhạt cùng tông thẻ nhờ opacity của chính thẻ; hover thẻ hoặc mở rộng thì khôi phục đầy đủ nền như trước. Kích thước nút 22×22, tooltip và mọi hành vi khác giữ nguyên. GUI Windows thật NOT_VERIFIED.
+
 ## [0.1.27] — 2026-12-15
 
 ### Fixed

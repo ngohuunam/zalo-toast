@@ -1,7 +1,18 @@
-//! Session-local conversations observed on the node's incoming message stream.
+//! Session-local conversations observed on the node's incoming message stream,
+//! plus the full node-backed directory loaded on demand (contacts-f).
+//!
+//! Two sources merge into one list, keyed by
+//! `(account, conversation_id, is_group)` ("thread"):
+//! - the SSE stream (`observe`), bounded to the most recent
+//!   [`MAX_RECENT`] rows — kept for the legacy SSE-only behavior;
+//! - node pages (`GET /v1/accounts/{account}/conversations`, see
+//!   [`NodePage`]), unbounded, loaded when the contacts panel opens.
+//! SSE rows sort first (most recent activity = "Gần đây"); node-only
+//! rows follow in fetch order. Loading never emits a toast.
 
 use crate::cards::ToastFilter;
 use crate::engine::{ConversationKey, Message};
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
 const MAX_RECENT: usize = 256;
@@ -13,6 +24,10 @@ pub struct Contact {
     pub name: String,
     pub is_group: bool,
     pub can_reply: Option<bool>,
+    pub avatar_url: Option<String>,
+    pub last_text: Option<String>,
+    pub last_ts: Option<i64>,
+    pub unread_count: Option<u32>,
 }
 
 impl Contact {
@@ -38,17 +53,359 @@ impl Contact {
 
     /// Select the exact local conversation without creating a pin or reply target.
     pub fn filter(&self) -> ToastFilter {
-        ToastFilter::for_contact(&self.account, &self.conversation_id, self.is_group)
+        ToastFilter::for_contact(&self.account, &self.conversation_id, self.is_group, &self.name)
     }
+}
+
+fn contact_key(c: &Contact) -> (String, String, bool) {
+    (c.account.clone(), c.conversation_id.clone(), c.is_group)
+}
+
+// ---- Panel B view model (atom contacts-g) ----
+// Pure helpers shared by the Win32 owner-draw panel and the fresh PNG
+// renders, so panel geometry and the rendered evidence cannot drift.
+
+/// Fixed panel-B geometry (logical px). The PNG renders use these same
+/// constants; the result report quotes them.
+pub const PANEL_LAYOUT_WIDTH: i32 = 360;
+pub const AVATAR_SIZE: i32 = 40;
+pub const PIN_CARD_HEIGHT: i32 = 120;
+/// Pin-card text anchoring (local y, card-local): name at 48 (15px bold),
+/// last-preview at 68 (11px small, ends ~79). Icons anchor to the card
+/// bottom (`PIN_CARD_HEIGHT - ICON_SIZE - 8` = 86), leaving a >=6px clear
+/// gap between the preview glyphs and the icon row at any preview length
+/// (contacts-h fix for the contacts-g monitor finding: previously the
+/// preview at y+74 overlapped the icon row starting at y+74).
+pub const PIN_NAME_Y: i32 = 48;
+pub const PIN_LAST_Y: i32 = 68;
+pub const ROW_HEIGHT: i32 = 64;
+pub const ICON_SIZE: i32 = 26;
+
+/// Stable display identity for a pin-card / row toggle: the same JSON
+/// `(1, account, conversation_id, is_group)` key the toast manager
+/// persists for pinned conversations, so panel pins and toast pins agree.
+pub fn pin_identity(contact: &Contact) -> String {
+    serde_json::to_string(&(1u8, contact.account.clone(), contact.conversation_id.clone(), contact.is_group))
+        .unwrap_or_default()
+}
+
+/// Up to two initials for the fallback avatar: first letters of the
+/// first (and last, when present) word of the display name; a group
+/// falls back to its first letter. Never empty — an unnamed row shows
+/// the first character of its idupper-cased, or "?".
+pub fn initials(name: &str, is_group: bool) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let first = words.first().and_then(|w| w.chars().next());
+    match first {
+        None => "?".into(),
+        Some(f) if is_group => f.to_uppercase().collect(),
+        Some(f) => {
+            let mut out: String = f.to_uppercase().collect();
+            if words.len() > 1 {
+                if let Some(l) = words[words.len() - 1].chars().next() {
+                    out.extend(l.to_uppercase());
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Deterministic muted avatar background (index into [`AVATAR_COLORS`])
+/// from the conversation key, so the same row keeps its color.
+pub fn avatar_color_index(account: &str, conversation_id: &str, is_group: bool) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in account.bytes().chain(conversation_id.bytes()).chain(std::iter::once(is_group as u8)) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    (hash % AVATAR_COLORS.len() as u64) as usize
+}
+
+/// Muted per-contact avatar backgrounds (RGB) from the B mockup palette.
+pub const AVATAR_COLORS: [(u8, u8, u8); 7] = [
+    (0x6C, 0x5B, 0x8F),
+    (0x1F, 0x4D, 0x4A),
+    (0x7A, 0x40, 0x48),
+    (0x3A, 0x4A, 0x6B),
+    (0x8A, 0x6D, 0x3B),
+    (0x5E, 0x4A, 0x7A),
+    (0x4A, 0x6B, 0x35),
+];
+
+/// Single-line ellipsis to at most `max_chars` chars (never splits a
+/// char). Strings that fit are returned unchanged.
+pub fn ellipsize(text: &str, max_chars: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .collect();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    if max_chars == 1 {
+        return "…".into();
+    }
+    let kept: String = clean.chars().take(max_chars - 1).collect();
+    format!("{kept}…")
+}
+
+/// "HH:MM" for a same-day timestamp (`ts` in epoch ms, as sent by the
+/// node), an empty string when unknown. Pure UTC here; the panel passes
+/// local-adjusted millis. Far-past dates render as the day count.
+pub fn format_time_label(ts_ms: Option<i64>, now_ms: i64) -> String {
+    let Some(ts) = ts_ms else { return String::new() };
+    let day = 86_400_000i64;
+    let days = (now_ms - ts).div_euclid(day);
+    if days <= 0 {
+        let tod = ts.rem_euclid(day);
+        format!("{:02}:{:02}", tod / 3_600_000, (tod % 3_600_000) / 60_000)
+    } else if days == 1 {
+        "Hôm qua".into()
+    } else {
+        format!("{days} ngày")
+    }
+}
+
+/// One conversation row as the panel renders it. `pinned` rows go to
+/// the floating card strip; the rest form "Gần đây".
+#[derive(Clone, Debug)]
+pub struct ContactView {
+    pub contact: Contact,
+    pub pinned: bool,
+    pub filter_on: bool,
+    pub auto_on: bool,
+}
+
+/// Split the merged, searched list into pinned cards + recent rows.
+/// Search filtering happens in [`Directory::search`] first, so both
+/// sections honor the query.
+impl PartialEq for ContactView {
+    fn eq(&self, other: &Self) -> bool {
+        self.pinned == other.pinned && self.filter_on == other.filter_on && self.auto_on == other.auto_on
+            && self.contact.account == other.contact.account
+            && self.contact.conversation_id == other.contact.conversation_id
+            && self.contact.is_group == other.contact.is_group
+            && self.contact.name == other.contact.name
+            && self.contact.can_reply == other.contact.can_reply
+            && self.contact.avatar_url == other.contact.avatar_url
+            && self.contact.last_text == other.contact.last_text
+            && self.contact.last_ts == other.contact.last_ts
+            && self.contact.unread_count == other.contact.unread_count
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContactsView {
+    pub pinned: Vec<ContactView>,
+    pub recent: Vec<ContactView>,
+}
+
+/// What the panel body shows when there is nothing to list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyKind {
+    /// First load still in flight.
+    Loading,
+    /// Loaded successfully, zero conversations (mockup-empty copy).
+    TrulyEmpty,
+    /// Fetch failed with no rows to show; 404 keeps its own wording.
+    Failed(LoadErrorKind),
+}
+
+/// One conversation row from the node endpoint. Every field except
+/// `conv_id`/`thread`/`name` may be null or missing on the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeConversation {
+    pub conv_id: String,
+    pub is_group: bool,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub can_reply: Option<bool>,
+    pub last_text: Option<String>,
+    pub last_ts: Option<i64>,
+    pub unread_count: Option<u32>,
+}
+
+/// One page of `GET /v1/accounts/{account}/conversations?limit=100&cursor=…`.
+/// `next_cursor = None` means the last page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodePage {
+    pub items: Vec<NodeConversation>,
+    pub next_cursor: Option<String>,
+}
+
+impl NodePage {
+    /// Parse the envelope `data` object. Rows with a missing id or an
+    /// unknown `thread` are skipped; a structurally wrong page is an error.
+    pub fn parse(data: &Value) -> Result<NodePage, String> {
+        let items = data
+            .get("items")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "conversations page has no items array".to_string())?;
+        let next_cursor = match data.get("next_cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("conversations page next_cursor is not a string".into()),
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(conv_id) = item.get("conv_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if conv_id.trim().is_empty() {
+                continue;
+            }
+            let is_group = match item.get("thread").and_then(|v| v.as_str()) {
+                Some("user") => false,
+                Some("group") => true,
+                _ => continue,
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(conv_id)
+                .to_string();
+            let last = item.get("last_message").filter(|v| !v.is_null());
+            out.push(NodeConversation {
+                conv_id: conv_id.to_string(),
+                is_group,
+                name,
+                avatar_url: item
+                    .get("avatar_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                // Null stays None: node data never grants reply by itself.
+                can_reply: item.get("can_reply").and_then(|v| v.as_bool()),
+                last_text: last
+                    .and_then(|m| m.get("text"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                last_ts: last.and_then(|m| match m.get("ts") {
+                    Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+                    Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                }),
+                unread_count: item.get("unread_count").and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as u64))
+                        .and_then(|n| u32::try_from(n).ok())
+                }),
+            });
+        }
+        Ok(NodePage {
+            items: out,
+            next_cursor,
+        })
+    }
+}
+
+/// Why a node-directory fetch failed. `EndpointMissing` (HTTP 404/501)
+/// is kept distinct from every other failure so the UI can say the node
+/// has no such endpoint yet instead of showing an empty directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadErrorKind {
+    EndpointMissing,
+    NotConnected,
+    Network,
+    Other { status: u16, code: String },
+}
+
+/// Map an engine fetch error onto [`LoadErrorKind`].
+pub fn classify_fetch_error(status: u16, code: &str, transient: bool) -> LoadErrorKind {
+    if status == 404 || status == 501 || code == "NOT_SUPPORTED" {
+        return LoadErrorKind::EndpointMissing;
+    }
+    if code == "CLOSED" {
+        return LoadErrorKind::NotConnected;
+    }
+    if status == 0 && (transient || code == "NETWORK" || code == "UPDATE_TRANSPORT") {
+        return LoadErrorKind::Network;
+    }
+    LoadErrorKind::Other {
+        status,
+        code: code.to_string(),
+    }
+}
+
+/// A failed page fetch carried across threads: the classified kind for
+/// the load state, plus the human-readable engine message for logs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadFailure {
+    pub kind: LoadErrorKind,
+    pub message: String,
+}
+
+/// Fetch every page of the node directory through `fetch` (one page per
+/// call, `None` cursor first) and hand each page to `deliver`. Stops at
+/// the first error; the error is delivered once via `deliver_err`.
+/// Never emits a toast — delivery is the caller's bus.
+pub fn fetch_all_pages(
+    mut fetch: impl FnMut(Option<&str>) -> Result<NodePage, LoadFailure>,
+    mut deliver: impl FnMut(NodePage),
+    mut deliver_err: impl FnMut(LoadFailure),
+) {
+    let mut cursor: Option<String> = None;
+    loop {
+        match fetch(cursor.as_deref()) {
+            Ok(page) => {
+                let done = page.next_cursor.is_none();
+                cursor = page.next_cursor.clone();
+                deliver(page);
+                if done {
+                    break;
+                }
+            }
+            Err(failure) => {
+                deliver_err(failure);
+                break;
+            }
+        }
+    }
+}
+
+/// Explicit load state for the UI (atom g renders it; contacts-f only
+/// guarantees the transitions plus a one-line status text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadState {
+    NotLoaded,
+    Loading,
+    Loaded,
+    /// Fetch succeeded and the node returned zero conversations.
+    /// Distinct from `Failed`: an empty directory is not an error.
+    Empty,
+    Failed(LoadErrorKind),
 }
 
 #[derive(Default)]
 pub struct Directory {
     recent: VecDeque<(ConversationKey, Contact)>,
     locked: HashSet<ConversationKey>,
+    /// Full node-backed rows in fetch order; not bounded by MAX_RECENT.
+    node_rows: Vec<Contact>,
+    load_state: LoadState,
+    loading: bool,
+    generation: u64,
+    load_account: String,
+    next_cursor: Option<String>,
+}
+
+impl Default for LoadState {
+    fn default() -> Self {
+        LoadState::NotLoaded
+    }
 }
 
 impl Directory {
+    // ---- SSE observation (existing behavior, plus node-row sync) ----
+
     pub fn observe(&mut self, msg: &Message) {
         if msg.account.trim().is_empty() || msg.conversation_id.trim().is_empty() {
             return;
@@ -79,6 +436,17 @@ impl Directory {
         if msg.advisory_update_only {
             return;
         }
+        // Seed a brand-new SSE row from the node unread baseline so the
+        // increment below stacks on the node's count.
+        let node_unread = self
+            .node_rows
+            .iter()
+            .find(|row| {
+                row.account == msg.account
+                    && row.conversation_id == msg.conversation_id
+                    && row.is_group == msg.is_group
+            })
+            .and_then(|row| row.unread_count);
         let mut contact = position
             .and_then(|i| self.recent.remove(i))
             .map(|(_, c)| c)
@@ -88,6 +456,10 @@ impl Directory {
                 name: msg.conversation_id.clone(),
                 is_group: msg.is_group,
                 can_reply: advisory.or_else(|| self.locked.contains(&key).then_some(false)),
+                avatar_url: None,
+                last_text: None,
+                last_ts: None,
+                unread_count: node_unread,
             });
         let name = msg.conversation_name.trim();
         if !name.is_empty() {
@@ -95,22 +467,241 @@ impl Directory {
         } else if !msg.is_group && !msg.sender.trim().is_empty() {
             contact.name = msg.sender.trim().to_owned();
         }
+        if !msg.text.trim().is_empty() {
+            contact.last_text = Some(msg.text.clone());
+        }
+        if msg.timestamp != 0 {
+            contact.last_ts = Some(msg.timestamp);
+        }
+        contact.unread_count = Some(contact.unread_count.unwrap_or(0).saturating_add(1));
+        // Keep a matching node row in sync so it stays correct even after
+        // the bounded SSE list evicts it.
+        if let Some(row) = self.node_rows.iter_mut().find(|row| {
+            row.account == msg.account
+                && row.conversation_id == msg.conversation_id
+                && row.is_group == msg.is_group
+        }) {
+            row.name = contact.name.clone();
+            row.can_reply = contact.can_reply;
+            row.last_text = contact.last_text.clone();
+            row.last_ts = contact.last_ts;
+            row.unread_count = contact.unread_count;
+        }
         self.recent.push_front((key, contact));
         self.recent.truncate(MAX_RECENT);
     }
 
+    // ---- Node directory loading (pagination + load state) ----
+
+    pub fn load_state(&self) -> &LoadState {
+        &self.load_state
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.next_cursor.is_some()
+    }
+
+    pub fn next_cursor(&self) -> Option<&str> {
+        self.next_cursor.as_deref()
+    }
+
+    /// One-line Vietnamese status for the panel header / atom g.
+    pub fn load_status_line(&self) -> String {
+        match &self.load_state {
+            LoadState::NotLoaded => String::new(),
+            LoadState::Loading => "Đang tải danh bạ…".into(),
+            LoadState::Loaded => String::new(),
+            LoadState::Empty => "Danh bạ trống".into(),
+            LoadState::Failed(LoadErrorKind::EndpointMissing) => {
+                "Node chưa có danh bạ — mở lại panel để thử lại".into()
+            }
+            LoadState::Failed(LoadErrorKind::NotConnected) => "Chưa kết nối node".into(),
+            LoadState::Failed(LoadErrorKind::Network) => {
+                "Không tới được node — mở lại panel để thử lại".into()
+            }
+            LoadState::Failed(LoadErrorKind::Other { .. }) => {
+                "Lỗi tải danh bạ — mở lại panel để thử lại".into()
+            }
+        }
+    }
+
+    fn begin(&mut self, generation: u64, account: &str) {
+        self.generation = generation;
+        self.load_account = account.to_string();
+        self.loading = true;
+        self.load_state = LoadState::Loading;
+    }
+
+    /// Start a fresh load from the first page. Returns false when a load
+    /// is already in flight (no duplicate page requests).
+    pub fn start_load(&mut self, generation: u64, account: &str) -> bool {
+        if self.loading {
+            return false;
+        }
+        self.node_rows.clear();
+        self.next_cursor = None;
+        self.begin(generation, account);
+        true
+    }
+
+    /// Start loading the next page (scroll-to-load-more for atom g).
+    /// Returns false while loading or when there is no next page.
+    pub fn start_next_page(&mut self, generation: u64, account: &str) -> bool {
+        if self.loading || !self.has_more() {
+            return false;
+        }
+        self.begin(generation, account);
+        true
+    }
+
+    fn fresh(&self, generation: u64, account: &str) -> bool {
+        self.loading && generation == self.generation && account == self.load_account
+    }
+
+    /// Apply a fetched page. Stale responses (older generation or a
+    /// different account than the in-flight load) are dropped.
+    /// Duplicate keys across/within pages keep the first row, so
+    /// re-applied pages never duplicate a conversation.
+    pub fn apply_page(&mut self, generation: u64, account: &str, page: NodePage) -> bool {
+        if !self.fresh(generation, account) {
+            return false;
+        }
+        for item in page.items {
+            let contact = Contact {
+                account: account.to_string(),
+                conversation_id: item.conv_id,
+                name: item.name,
+                is_group: item.is_group,
+                can_reply: item.can_reply,
+                avatar_url: item.avatar_url,
+                last_text: item.last_text,
+                last_ts: item.last_ts,
+                unread_count: item.unread_count,
+            };
+            if !self
+                .node_rows
+                .iter()
+                .any(|row| contact_key(row) == contact_key(&contact))
+            {
+                self.node_rows.push(contact);
+            }
+        }
+        self.next_cursor = page.next_cursor;
+        self.loading = false;
+        self.load_state = if self.node_rows.is_empty() && self.next_cursor.is_none() {
+            LoadState::Empty
+        } else {
+            LoadState::Loaded
+        };
+        true
+    }
+
+    /// Record a failed fetch. Already-loaded rows are kept; the UI can
+    /// retry from the first page via [`Directory::start_load`].
+    pub fn fail_load(&mut self, generation: u64, account: &str, kind: LoadErrorKind) -> bool {
+        if !self.fresh(generation, account) {
+            return false;
+        }
+        self.loading = false;
+        self.load_state = LoadState::Failed(kind);
+        true
+    }
+
+    // ---- Merged view ----
+
+    /// SSE rows first (newest activity first), then node-only rows in
+    /// fetch order. On a key collision the SSE row wins for
+    /// name/last-message/unread/can-reply; node fills gaps (avatar,
+    /// can-reply when SSE has no advisory, real name when SSE only has
+    /// the conversation id). Node `can_reply = None` is never turned
+    /// into a grant.
+    fn merged(&self) -> Vec<Contact> {
+        let mut out: Vec<Contact> = Vec::with_capacity(self.recent.len() + self.node_rows.len());
+        let mut seen: HashSet<(String, String, bool)> = HashSet::new();
+        for (_, contact) in &self.recent {
+            let key = contact_key(contact);
+            seen.insert(key.clone());
+            let mut merged = contact.clone();
+            if let Some(node) = self.node_rows.iter().find(|row| contact_key(row) == key) {
+                if merged.name == merged.conversation_id && node.name != node.conversation_id {
+                    merged.name = node.name.clone();
+                }
+                if merged.can_reply.is_none() {
+                    merged.can_reply = node.can_reply;
+                }
+                if merged.avatar_url.is_none() {
+                    merged.avatar_url = node.avatar_url.clone();
+                }
+                if merged.last_text.is_none() {
+                    merged.last_text = node.last_text.clone();
+                    merged.last_ts = merged.last_ts.or(node.last_ts);
+                }
+                if merged.unread_count.is_none() {
+                    merged.unread_count = node.unread_count;
+                }
+            }
+            out.push(merged);
+        }
+        for row in &self.node_rows {
+            if seen.insert(contact_key(row)) {
+                out.push(row.clone());
+            }
+        }
+        out
+    }
+
     pub fn search(&self, query: &str) -> Vec<Contact> {
         let query = query.trim().to_lowercase();
-        self.recent
-            .iter()
-            .map(|(_, contact)| contact)
+        self.merged()
+            .into_iter()
             .filter(|contact| {
                 query.is_empty()
                     || contact.label().to_lowercase().contains(&query)
+                    || contact.name.to_lowercase().contains(&query)
                     || contact.conversation_id.to_lowercase().contains(&query)
             })
-            .cloned()
             .collect()
+    }
+
+    /// Panel-B view of the searched list: pinned conversations float
+    /// to the card strip (`pinned_keys` are [`pin_identity`] keys),
+    /// everything else stays in merged order under "Gần đây".
+    pub fn view(&self, query: &str, pinned_keys: &HashSet<String>, filters: &dyn Fn(&Contact) -> (bool, bool)) -> ContactsView {
+        let mut view = ContactsView::default();
+        for contact in self.search(query) {
+            let (filter_on, auto_on) = filters(&contact);
+            let pinned = pinned_keys.contains(&pin_identity(&contact));
+            let row = ContactView { contact, pinned, filter_on, auto_on };
+            if row.pinned { view.pinned.push(row); } else { view.recent.push(row); }
+        }
+        view
+    }
+
+    /// Empty-body classification for the panel: only consulted when
+    /// the searched list is empty.
+    pub fn empty_kind(&self) -> Option<EmptyKind> {
+        match &self.load_state {
+            LoadState::Loading => Some(EmptyKind::Loading),
+            LoadState::Empty | LoadState::Loaded => Some(EmptyKind::TrulyEmpty),
+            LoadState::Failed(kind) => Some(EmptyKind::Failed(kind.clone())),
+            LoadState::NotLoaded => Some(EmptyKind::Loading),
+        }
+    }
+
+    /// True when a page fetch failed. Rows already loaded stay valid
+    /// (atom g: a failed next page never clears the existing list;
+    /// the panel shows a retry strip instead of the empty state).
+    pub fn page_failed(&self) -> bool {
+        matches!(self.load_state, LoadState::Failed(_))
+    }
+
+    /// True once any page (node or SSE) has produced a row.
+    pub fn loaded_any(&self) -> bool {
+        !self.node_rows.is_empty() || !self.recent.is_empty()
     }
 }
 
@@ -121,6 +712,10 @@ mod tests {
 
     fn message(account: &str, id: &str, name: &str, group: bool) -> Message {
         Message::display_only(account, id, name, "Ánh", "private body", "m1", group, 1)
+    }
+
+    fn page(json: serde_json::Value) -> NodePage {
+        NodePage::parse(&json).expect("fixture page must parse")
     }
 
     #[test]
@@ -249,20 +844,409 @@ mod tests {
         let mut filter = dir.search("Team")[0].filter();
         assert_eq!(filter.account, "work");
         assert_eq!(filter.conversation, "room");
-        assert_eq!(filter.keyword, r#"@pin:[1,"work","room",true]"#);
+        assert!(filter.selected, "picking a contact arms the exact selector");
+        assert_eq!(filter.keyword, "", "selector must not leak @pin into the keyword slot");
+        assert_eq!(filter.selected_name, "Team", "picking a contact keeps its display name");
+        assert_eq!(filter.selected_kind_label(), Some("nhóm"));
+        assert_eq!(
+            filter.selected_chip_label(),
+            "Chỉ hội thoại: Team (nhóm · ID room — work)"
+        );
         manager.set_filter(filter.clone());
         let visible = manager.snapshot();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, id);
         assert_eq!(manager.filtered_count(), 4);
 
-        filter.keyword.clear();
-        manager.set_filter(filter.clone());
+        // Clearing the selector restores substring mode: all 5 cards
+        // are visible again because keyword/conversation/account are empty.
+        let cleared = filter.clone().clear_selected();
+        assert!(!cleared.selected);
+        assert!(cleared.selected_name.is_empty(), "clear drops the stored name");
+        manager.set_filter(cleared.clone());
         assert_eq!(manager.snapshot().len(), 5);
-        filter.keyword = " PrIvAtE ".into();
-        manager.set_filter(filter);
+        // Manual keyword in substring mode matches case-insensitively.
+        let mut manual = cleared;
+        manual.keyword = " PrIvAtE ".into();
+        manager.set_filter(manual);
         assert_eq!(manager.snapshot().len(), 5);
         manager.set_filter(ToastFilter::default());
         assert_eq!(manager.snapshot().len(), 5);
+    }
+
+    // ---- contacts-f: node pages, pagination, merge ----
+
+    #[test]
+    fn node_pagination_follows_cursor_dedupes_and_keeps_nulls() {
+        let mut dir = Directory::default();
+        assert_eq!(dir.load_state(), &LoadState::NotLoaded);
+        assert!(!dir.has_more());
+        assert!(dir.start_load(7, "work"));
+        // A second start while in flight must not double-fetch.
+        assert!(!dir.start_load(7, "work"));
+        assert!(!dir.start_next_page(7, "work"));
+
+        let p1 = page(serde_json::json!({
+            "items": [
+                {"conv_id": "dm1", "thread": "user", "name": "Ánh",
+                 "avatar_url": null, "can_reply": null,
+                 "last_message": null, "unread_count": null},
+                {"conv_id": "g1", "thread": "group", "name": "Team",
+                 "avatar_url": "https://x.test/a.png", "can_reply": false,
+                 "last_message": {"text": "hello", "ts": 42}, "unread_count": 3}
+            ],
+            "next_cursor": "c2"
+        }));
+        assert!(dir.apply_page(7, "work", p1));
+        assert_eq!(dir.load_state(), &LoadState::Loaded);
+        assert!(dir.has_more());
+        assert_eq!(dir.next_cursor(), Some("c2"));
+
+        assert!(dir.start_next_page(7, "work"));
+        assert!(!dir.start_next_page(7, "work"));
+        // Page 2 overlaps g1 (must not duplicate) and adds g2.
+        let p2 = page(serde_json::json!({
+            "items": [
+                {"conv_id": "g1", "thread": "group", "name": "Team dup"},
+                {"conv_id": "g2", "thread": "group", "name": "Club",
+                 "last_message": {"text": "later", "ts": "99"}}
+            ],
+            "next_cursor": null
+        }));
+        assert!(dir.apply_page(7, "work", p2));
+        assert!(!dir.has_more());
+        assert!(!dir.start_next_page(7, "work"));
+
+        let rows = dir.search("");
+        assert_eq!(rows.len(), 3);
+        let dm1 = rows.iter().find(|r| r.conversation_id == "dm1").unwrap();
+        assert_eq!(dm1.avatar_url, None);
+        assert_eq!(dm1.can_reply, None);
+        assert_eq!(dm1.last_text, None);
+        assert_eq!(dm1.last_ts, None);
+        assert_eq!(dm1.unread_count, None);
+        let g1 = rows.iter().find(|r| r.conversation_id == "g1").unwrap();
+        assert_eq!(g1.name, "Team");
+        assert_eq!(g1.avatar_url.as_deref(), Some("https://x.test/a.png"));
+        assert_eq!(g1.can_reply, Some(false));
+        assert_eq!(g1.last_text.as_deref(), Some("hello"));
+        assert_eq!(g1.last_ts, Some(42));
+        assert_eq!(g1.unread_count, Some(3));
+        let g2 = rows.iter().find(|r| r.conversation_id == "g2").unwrap();
+        assert_eq!(g2.last_ts, Some(99));
+        // Search spans the whole loaded directory, case-insensitive.
+        assert_eq!(dir.search("CLUB").len(), 1);
+        assert_eq!(dir.search("g1").len(), 1);
+    }
+
+    #[test]
+    fn node_page_skips_malformed_rows_and_requires_items() {
+        assert!(NodePage::parse(&serde_json::json!({"next_cursor": null})).is_err());
+        let p = page(serde_json::json!({
+            "items": [
+                {"thread": "user", "name": "no id"},
+                {"conv_id": "x", "thread": "channel", "name": "bad thread"},
+                {"conv_id": "ok", "thread": "user"}
+            ]
+        }));
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0].conv_id, "ok");
+        assert_eq!(p.items[0].name, "ok");
+        assert_eq!(p.next_cursor, None);
+    }
+
+    #[test]
+    fn sse_merge_wins_without_duplicating_and_keeps_sse_only_rows() {
+        let mut dir = Directory::default();
+        assert!(dir.start_load(1, "work"));
+        assert!(dir.apply_page(
+            1,
+            "work",
+            page(serde_json::json!({
+                "items": [
+                    {"conv_id": "dm1", "thread": "user", "name": "Ánh",
+                     "avatar_url": "https://x.test/me.png",
+                     "last_message": {"text": "old", "ts": 1}, "unread_count": 5},
+                    {"conv_id": "g1", "thread": "group", "name": "Team"}
+                ],
+                "next_cursor": null
+            }))
+        ));
+        let mut fresh = message("work", "dm1", "", false);
+        fresh.text = "brand new".into();
+        fresh.timestamp = 100;
+        dir.observe(&fresh);
+        dir.observe(&message("work", "sse-only", "Live", true));
+
+        let rows = dir.search("");
+        assert_eq!(rows.len(), 3);
+        // Newest SSE activity first, and the merged row appears once.
+        assert_eq!(rows[0].conversation_id, "sse-only");
+        let dm1 = rows.iter().find(|r| r.conversation_id == "dm1").unwrap();
+        assert_eq!(dm1.last_text.as_deref(), Some("brand new"));
+        assert_eq!(dm1.last_ts, Some(100));
+        assert_eq!(dm1.unread_count, Some(6));
+        // SSE had no display name (only the id); the node name fills in.
+        assert_eq!(dm1.name, "Ánh");
+        assert_eq!(dm1.avatar_url.as_deref(), Some("https://x.test/me.png"));
+        // Node-only row is still listed after the SSE rows.
+        assert_eq!(rows.last().unwrap().conversation_id, "g1");
+    }
+
+    #[test]
+    fn sse_lock_overrides_node_and_null_never_grants_reply() {
+        let mut dir = Directory::default();
+        assert!(dir.start_load(1, "work"));
+        assert!(dir.apply_page(
+            1,
+            "work",
+            page(serde_json::json!({
+                "items": [
+                    {"conv_id": "open", "thread": "group", "name": "Open",
+                     "can_reply": true},
+                    {"conv_id": "unknown", "thread": "user", "name": "Unknown",
+                     "can_reply": null}
+                ],
+                "next_cursor": null
+            }))
+        ));
+        let rows = dir.search("");
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.conversation_id == "unknown")
+                .unwrap()
+                .can_reply,
+            None
+        );
+        let mut locked = message("work", "open", "Open", true);
+        locked.interaction = Some(Interaction {
+            can_reply: Some(false),
+            reason: String::new(),
+            basis: String::new(),
+        });
+        dir.observe(&locked);
+        let rows = dir.search("");
+        assert_eq!(rows.len(), 2);
+        let open = rows.iter().find(|r| r.conversation_id == "open").unwrap();
+        assert_eq!(open.can_reply, Some(false));
+        assert!(open.label().contains("khóa trả lời"));
+    }
+
+    #[test]
+    fn endpoint_missing_is_distinct_from_empty_and_retry_recovers() {
+        assert_eq!(
+            classify_fetch_error(404, "HTTP", false),
+            LoadErrorKind::EndpointMissing
+        );
+        assert_eq!(
+            classify_fetch_error(501, "NOT_SUPPORTED", false),
+            LoadErrorKind::EndpointMissing
+        );
+        assert_eq!(
+            classify_fetch_error(0, "NETWORK", true),
+            LoadErrorKind::Network
+        );
+        assert_eq!(
+            classify_fetch_error(403, "FORBIDDEN", false),
+            LoadErrorKind::Other {
+                status: 403,
+                code: "FORBIDDEN".into()
+            }
+        );
+
+        let mut dir = Directory::default();
+        // An SSE-only row must survive a failed node load.
+        dir.observe(&message("work", "live", "Live", true));
+        assert!(dir.start_load(3, "work"));
+        assert!(dir.fail_load(3, "work", LoadErrorKind::EndpointMissing));
+        assert_eq!(
+            dir.load_state(),
+            &LoadState::Failed(LoadErrorKind::EndpointMissing)
+        );
+        assert!(dir.load_status_line().contains("chưa có"));
+        assert_eq!(dir.search("").len(), 1);
+
+        // Retry starts over from the first page.
+        assert!(dir.start_load(3, "work"));
+        assert_eq!(dir.load_state(), &LoadState::Loading);
+        assert!(dir.apply_page(
+            3,
+            "work",
+            page(serde_json::json!({"items": [], "next_cursor": null}))
+        ));
+        assert_eq!(dir.load_state(), &LoadState::Empty);
+        assert_ne!(
+            dir.load_state(),
+            &LoadState::Failed(LoadErrorKind::EndpointMissing)
+        );
+    }
+
+    #[test]
+    fn stale_generation_or_account_responses_are_dropped() {
+        let mut dir = Directory::default();
+        assert!(dir.start_load(9, "work"));
+        let p = page(serde_json::json!({
+            "items": [{"conv_id": "a", "thread": "user", "name": "A"}],
+            "next_cursor": null
+        }));
+        assert!(!dir.apply_page(8, "work", p.clone()));
+        assert!(!dir.apply_page(9, "home", p.clone()));
+        assert!(!dir.fail_load(8, "work", LoadErrorKind::Network));
+        assert_eq!(dir.load_state(), &LoadState::Loading);
+        assert!(dir.search("").is_empty());
+        assert!(dir.apply_page(9, "work", p));
+        assert_eq!(dir.search("").len(), 1);
+    }
+
+    #[test]
+    fn node_rows_are_not_bounded_by_the_sse_recent_limit() {
+        let mut dir = Directory::default();
+        for chunk in 0..4 {
+            assert!(dir.start_load(1, "work") || chunk > 0);
+            let items: Vec<serde_json::Value> = (0..100)
+                .map(|i| {
+                    serde_json::json!({
+                        "conv_id": format!("c{chunk}-{i}"),
+                        "thread": "group",
+                        "name": "Room"
+                    })
+                })
+                .collect();
+            let last = chunk == 3;
+            assert!(dir.apply_page(
+                1,
+                "work",
+                NodePage {
+                    items: NodePage::parse(&serde_json::json!({"items": items}))
+                        .unwrap()
+                        .items,
+                    next_cursor: if last {
+                        None
+                    } else {
+                        Some(format!("cur-{chunk}"))
+                    },
+                }
+            ));
+            if !last {
+                assert!(dir.start_next_page(1, "work"));
+            }
+        }
+        assert_eq!(dir.search("").len(), 400);
+    }
+
+    #[test]
+    fn full_fetch_loop_delivers_all_pages_then_stops_on_error() {
+        use std::cell::RefCell;
+        let pages: RefCell<Vec<Option<String>>> = RefCell::new(vec![None]);
+        let mut delivered = 0usize;
+        let mut failed: Option<LoadErrorKind> = None;
+        fetch_all_pages(
+            |cursor| match cursor {
+                None => Ok(NodePage {
+                    items: vec![],
+                    next_cursor: Some("c2".into()),
+                }),
+                Some("c2") => Err(LoadFailure {
+                    kind: LoadErrorKind::Network,
+                    message: "down".into(),
+                }),
+                Some(other) => panic!("unexpected cursor {other}"),
+            },
+            |_page| delivered += 1,
+            |failure| failed = Some(failure.kind),
+        );
+        assert_eq!(delivered, 1);
+        assert_eq!(failed, Some(LoadErrorKind::Network));
+        assert_eq!(pages.into_inner(), vec![None]);
+    }
+
+    #[test]
+    fn loading_node_pages_never_emits_a_toast() {
+        let manager = Manager::new(None);
+        let mut dir = Directory::default();
+        assert!(dir.start_load(1, "work"));
+        assert!(dir.apply_page(
+            1,
+            "work",
+            page(serde_json::json!({
+                "items": [{"conv_id": "a", "thread": "user", "name": "A",
+                           "last_message": {"text": "hi", "ts": 5},
+                           "unread_count": 9}],
+                "next_cursor": null
+            }))
+        ));
+        assert!(!dir.search("").is_empty());
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn panel_b_view_splits_pinned_search_filters_both_sections() {
+        let mut dir = Directory::default();
+        assert!(dir.start_load(3, "work"));
+        assert!(dir.apply_page(3, "work", page(serde_json::json!({
+            "items": [
+                {"conv_id": "g1", "thread": "group", "name": "Sản phẩm & Thiết kế"},
+                {"conv_id": "dm1", "thread": "user", "name": "Nguyễn Hoài An"},
+                {"conv_id": "dm2", "thread": "user", "name": "Trần Minh Quân", "can_reply": false},
+                {"conv_id": "g2", "thread": "group", "name": "Ban điều phối sự kiện Hà Nội mở rộng"}
+            ],
+            "next_cursor": null
+        }))));
+        let rows = dir.search("");
+        let pinned: HashSet<String> = rows.iter().filter(|c| c.conversation_id == "g1" || c.conversation_id == "dm1").map(pin_identity).collect();
+        let view = dir.view("", &pinned, &|c: &Contact| (c.conversation_id == "dm1", c.conversation_id == "g1"));
+        assert_eq!(view.pinned.len(), 2);
+        assert_eq!(view.pinned[0].contact.conversation_id, "g1");
+        assert_eq!(view.recent.len(), 2);
+        assert!(view.pinned[1].filter_on && view.pinned[0].auto_on);
+        // Search filters both sections.
+        let hit = dir.view("quân", &pinned, &|_| (false, false));
+        assert!(hit.pinned.is_empty() && hit.recent.len() == 1 && hit.recent[0].contact.conversation_id == "dm2");
+        assert_eq!(hit.recent[0].contact.can_reply, Some(false));
+        // Empty classification: loaded+zero vs failed-404 stay distinct.
+        let mut empty = Directory::default();
+        assert!(empty.start_load(1, "work"));
+        assert!(empty.apply_page(1, "work", page(serde_json::json!({"items": [], "next_cursor": null}))));
+        assert_eq!(empty.empty_kind(), Some(EmptyKind::TrulyEmpty));
+        let mut failed = Directory::default();
+        assert!(failed.start_load(1, "work"));
+        assert!(failed.fail_load(1, "work", LoadErrorKind::EndpointMissing));
+        assert_eq!(failed.empty_kind(), Some(EmptyKind::Failed(LoadErrorKind::EndpointMissing)));
+    }
+
+    #[test]
+    fn panel_b_helpers_initials_color_ellipsis_time() {
+        assert_eq!(initials("Nguyễn Hoài An", false), "NA");
+        assert_eq!(initials("Trần Minh Quân", false), "TQ");
+        assert_eq!(initials("Sản phẩm & Thiết kế", true), "S");
+        assert_eq!(initials("", false), "?");
+        assert_eq!(initials("Lan", false), "L");
+        let a = avatar_color_index("work", "dm1", false);
+        assert_eq!(a, avatar_color_index("work", "dm1", false));
+        assert!(a < AVATAR_COLORS.len());
+        assert_eq!(ellipsize("Ban điều phối sự kiện Hà Nội mở rộng", 12).chars().count(), 12);
+        assert!(ellipsize("Ban điều phối sự kiện Hà Nội mở rộng", 12).ends_with('…'));
+        assert_eq!(ellipsize("short", 12), "short");
+        assert_eq!(ellipsize("abc", 0), "");
+        assert_eq!(ellipsize("abc", 1), "…");
+        let now = 1_700_000_000_000i64;
+        assert_eq!(format_time_label(Some(now), now), "22:13");
+        assert_eq!(format_time_label(Some(now - 86_400_000), now), "Hôm qua");
+        assert_eq!(format_time_label(None, now), "");
+        assert_eq!(format_time_label(Some(now - 3 * 86_400_000), now), "3 ngày");
+    }
+
+    #[test]
+    fn pin_card_preview_never_overlaps_icon_row() {
+        // contacts-h: preview glyphs (11px small font anchored at
+        // PIN_LAST_Y) must end clear of the icon row anchored to the card
+        // bottom, whatever the preview text length (ellipsize is width-only,
+        // single line). Guard the invariant so geometry cannot regress.
+        let icon_y = PIN_CARD_HEIGHT - ICON_SIZE - 8;
+        assert_eq!(PIN_CARD_HEIGHT, 120);
+        assert_eq!((PIN_NAME_Y, PIN_LAST_Y, icon_y), (48, 68, 86));
+        assert!(PIN_LAST_Y + 11 <= icon_y - 6, "preview bottom must clear icons by >=6px");
+        assert!(PIN_NAME_Y + 15 <= PIN_LAST_Y, "name (15px) must clear preview top");
+        assert_eq!(PIN_CARD_HEIGHT - (icon_y + ICON_SIZE), 8, "bottom inset stays 8px");
     }
 }

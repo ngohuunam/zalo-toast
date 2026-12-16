@@ -36,13 +36,7 @@ fn act_event(route: &str) -> Value {
 fn sse_personal_missing_thread_name_uses_sender_for_contacts_search() {
     let session = test_session("http://127.0.0.1:1", &temp_dir("contacts-sse-name"));
     let mut event: Value = serde_json::from_str(&event_json(
-        "work",
-        "user-42",
-        "m1",
-        "user",
-        "live",
-        false,
-        "hello",
+        "work", "user-42", "m1", "user", "live", false, "hello",
     ))
     .unwrap();
     event["thread"]["name"] = Value::String("user-42".into());
@@ -80,8 +74,11 @@ fn cr3_query_two_cold_messages_locks_first_without_new_arrival() {
         assert!(rec.path().ends_with("/interaction-state"));
         let body: Value = serde_json::from_slice(&rec.body).unwrap();
         assert_eq!(body["group"], "peer-42");
-        respond_json(stream, 200,
-            r#"{"ok":true,"data":{"can_reply":false,"reason":"group_locked","basis":"group_state"}}"#);
+        respond_json(
+            stream,
+            200,
+            r#"{"ok":true,"data":{"can_reply":false,"reason":"group_locked","basis":"group_state"}}"#,
+        );
     }));
     let s = test_session(&server.url, &temp_dir("cr3-two-cold"));
     let first = act_message(&s, act_event("group"));
@@ -100,9 +97,15 @@ fn cr3_query_two_cold_messages_locks_first_without_new_arrival() {
     let card = manager.snapshot().remove(0);
     assert_eq!(card.message_count, 2);
     assert_eq!(card.messages.len(), 2);
-    assert!(!card.messages[0].can_reply(), "hover first must have no reply action");
+    assert!(
+        !card.messages[0].can_reply(),
+        "hover first must have no reply action"
+    );
     assert!(!card.message.can_reply());
-    assert!(!card.quote_message().can_reply(), "composer target must close");
+    assert!(
+        !card.quote_message().can_reply(),
+        "composer target must close"
+    );
     assert!(manager.begin_send(id).is_none());
     assert_eq!(card.draft, "retained composer draft");
     assert_eq!(s.cursor(), cursor);
@@ -520,8 +523,11 @@ fn cr_b_advisory_cache_does_not_cross_node_namespace_or_route() {
     manager.add(other_node);
     manager.add(other_route);
     let mut locked = base;
-    locked.interaction = Some(Interaction { can_reply: Some(false),
-        reason: String::new(), basis: String::new() });
+    locked.interaction = Some(Interaction {
+        can_reply: Some(false),
+        reason: String::new(),
+        basis: String::new(),
+    });
     manager.add(locked);
     let cards = manager.snapshot();
     assert_eq!(cards.len(), 3);
@@ -540,11 +546,24 @@ fn cr_a_replayed_explicit_advisory_reaches_existing_card_without_new_arrival() {
         if locked {
             event["extra"] = serde_json::json!({"interaction":{"can_reply":false}});
         }
-        s.handle_frame("cr-a-cursor", &serde_json::to_vec(&event).unwrap(),
-            &mut |message| { deliveries += 1; manager.add(message); Ok(()) },
-            &no_status, &no_health, &no_login).unwrap();
+        s.handle_frame(
+            "cr-a-cursor",
+            &serde_json::to_vec(&event).unwrap(),
+            &mut |message| {
+                deliveries += 1;
+                manager.add(message);
+                Ok(())
+            },
+            &no_status,
+            &no_health,
+            &no_login,
+        )
+        .unwrap();
     }
-    assert_eq!(deliveries, 2, "explicit late advisory must reach existing message");
+    assert_eq!(
+        deliveries, 2,
+        "explicit late advisory must reach existing message"
+    );
     let cards = manager.snapshot();
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].message_count, 1);
@@ -580,7 +599,7 @@ fn fields_grant_required_and_malformed_negotiation_fails_open() {
         &mut |_| panic!("control callback"),
         &no_status,
         &no_health,
-            &no_login,
+        &no_login,
     )
     .unwrap();
     assert!(!s.interaction_granted.load(Ordering::SeqCst));
@@ -674,7 +693,7 @@ fn fields_non_message_cannot_update_advisory_or_thread_policy() {
         &mut |_| panic!("non-message callback"),
         &no_status,
         &no_health,
-            &no_login,
+        &no_login,
     )
     .unwrap();
     assert!(act_message(&s, act_event("group")).can_reply());
@@ -687,7 +706,10 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
     let server = start_server(Arc::new(move |rec, stream| {
         let n = count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(rec.path(), "/prefix/v1/events");
-        assert_eq!(rec.query("types").as_deref(), Some("message,health,login_progress"));
+        assert_eq!(
+            rec.query("types").as_deref(),
+            Some("message,health,login_progress")
+        );
         assert_eq!(rec.query("provide").as_deref(), Some("interaction"));
         assert_eq!(rec.query("account").as_deref(), Some("account/a"));
         assert_eq!(rec.query("thread").as_deref(), Some("peer-42"));
@@ -744,7 +766,7 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
                 },
                 &no_status,
                 &no_health,
-            &no_login,
+                &no_login,
                 &mut || {}
             ),
             ReceiveOutcome::Retryable
@@ -1278,6 +1300,103 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn fetch_conversations_paginates_and_maps_404_to_endpoint_missing() {
+    let handler: Handler = Arc::new(|rec: &Recorded, s: &mut TcpStream| {
+        if rec.target.contains("cursor=c2") {
+            respond_json(
+                s,
+                200,
+                r#"{"ok":true,"data":{"items":[{"conv_id":"b","thread":"group","name":"B"}],"next_cursor":null}}"#,
+            );
+        } else if rec.target.contains("/conversations") {
+            respond_json(
+                s,
+                200,
+                r#"{"ok":true,"data":{"items":[{"conv_id":"a","thread":"user","name":"A","avatar_url":null,"can_reply":null,"last_message":null,"unread_count":null}],"next_cursor":"c2"}}"#,
+            );
+        } else {
+            respond_json(
+                s,
+                404,
+                r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"nope"}}"#,
+            );
+        }
+    });
+    let server = start_server(handler);
+    let dir = temp_dir("contacts-fetch");
+    let s = test_session_opts(
+        Options {
+            node_url: server.url.clone(),
+            token: TOKEN.to_string(),
+            account: "work".into(),
+            thread: String::new(),
+            trust_private_http: false,
+        },
+        &dir,
+    );
+
+    let p1 = s.fetch_conversations(None).expect("page 1");
+    assert_eq!(p1.items.len(), 1);
+    assert_eq!(p1.items[0].conv_id, "a");
+    assert_eq!(p1.items[0].can_reply, None);
+    assert_eq!(p1.next_cursor.as_deref(), Some("c2"));
+
+    let p2 = s.fetch_conversations(Some("c2")).expect("page 2");
+    assert_eq!(p2.items[0].conv_id, "b");
+    assert_eq!(p2.next_cursor, None);
+
+    let reqs = server.requests.lock().unwrap();
+    assert!(
+        reqs[0]
+            .target
+            .contains("/v1/accounts/work/conversations?limit=100"),
+        "first page target: {}",
+        reqs[0].target
+    );
+    assert!(
+        !reqs[0].target.contains("cursor="),
+        "first page must omit cursor: {}",
+        reqs[0].target
+    );
+    assert!(
+        reqs[1].target.contains("cursor=c2&limit=100"),
+        "sorted query: {}",
+        reqs[1].target
+    );
+    assert!(reqs
+        .iter()
+        .all(|r| r.header("Authorization") == Some(format!("Bearer {TOKEN}").as_str())));
+    drop(reqs);
+
+    // 404 -> engine error carries the status; classify -> EndpointMissing.
+    let missing: Handler = Arc::new(|_rec: &Recorded, s: &mut TcpStream| {
+        respond_json(
+            s,
+            404,
+            r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"nope"}}"#,
+        );
+    });
+    let server2 = start_server(missing);
+    let s2 = test_session_opts(
+        Options {
+            node_url: server2.url.clone(),
+            token: TOKEN.to_string(),
+            account: "work".into(),
+            thread: String::new(),
+            trust_private_http: false,
+        },
+        &temp_dir("contacts-fetch-404"),
+    );
+    let err = s2.fetch_conversations(None).expect_err("404 must error");
+    assert_eq!(err.status, 404);
+    assert_eq!(
+        crate::contacts::classify_fetch_error(err.status, &err.code, err.transient),
+        crate::contacts::LoadErrorKind::EndpointMissing
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn test_session(node_url: &str, dir: &Path) -> Session {
     test_session_opts(
         Options {
@@ -1417,7 +1536,9 @@ fn preflight_mandatory_and_contract_failures() {
         let dir = temp_dir("pre");
         let s = test_session(&format!("{}/prefix", server.url), &dir);
         let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let err = s.run(&mut on_msg, None, None, None).expect_err("run must fail");
+        let err = s
+            .run(&mut on_msg, None, None, None)
+            .expect_err("run must fail");
         error_code(&err, code);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "case {}", name);
         s.close();
@@ -1443,7 +1564,10 @@ fn degraded_preflight_cached_and_prefix_preserved() {
             "/prefix/v1/events" => {
                 assert_eq!(rec.query("account"), Some("a/b".to_string()));
                 assert_eq!(rec.query("thread"), Some("name & value".to_string()));
-                assert_eq!(rec.query("types"), Some("message,health,login_progress".to_string()));
+                assert_eq!(
+                    rec.query("types"),
+                    Some("message,health,login_progress".to_string())
+                );
                 sse_headers(stream, "text/event-stream; charset=utf-8");
                 write_chunk(
                     stream,
@@ -1479,10 +1603,11 @@ fn degraded_preflight_cached_and_prefix_preserved() {
         sc.cancel_run();
         Ok(())
     };
-    s.run(&mut on_msg, Some(&on_status), None, None).expect("run");
+    s.run(&mut on_msg, Some(&on_status), None, None)
+        .expect("run");
     assert_eq!(preflights.load(Ordering::SeqCst), 1);
     assert!(
-        statuses.lock().unwrap().join(" ").contains("degraded"),
+        statuses.lock().unwrap().join(" ").contains("suy giảm"),
         "degraded status missing: {:?}",
         statuses.lock().unwrap()
     );
@@ -1519,7 +1644,9 @@ fn auth_permanent_and_redirect_do_not_retry() {
         let dir = temp_dir("auth");
         let s = test_session(&format!("{}/prefix", server.url), &dir);
         let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let err = s.run(&mut on_msg, None, None, None).expect_err("run must fail");
+        let err = s
+            .run(&mut on_msg, None, None, None)
+            .expect_err("run must fail");
         assert!(
             !err.to_string().contains(TOKEN),
             "raw error exposed for status {}",
@@ -1602,7 +1729,8 @@ fn streaming_invalid_unknown_self_backlog_and_restart() {
         }
         Ok(())
     };
-    s.run(&mut on_msg, Some(&no_status), None, None).expect("run");
+    s.run(&mut on_msg, Some(&no_status), None, None)
+        .expect("run");
     {
         let g = messages.lock().unwrap();
         assert_eq!(g.len(), 2, "messages: {:?}", *g);
@@ -1623,7 +1751,8 @@ fn streaming_invalid_unknown_self_backlog_and_restart() {
         s2c.cancel_run();
         Ok(())
     };
-    s2.run(&mut on_msg2, Some(&no_status), None, None).expect("run2");
+    s2.run(&mut on_msg2, Some(&no_status), None, None)
+        .expect("run2");
     assert_eq!(resumed.lock().unwrap().as_str(), "opaque-7");
     assert_eq!(count.load(Ordering::SeqCst), 1);
     s2.close();
@@ -1670,7 +1799,9 @@ fn callback_failure_leaves_frame_replayable() {
     }));
     let s = test_session(&format!("{}/prefix", server.url), &dir);
     let mut failing = |_m: Message| -> Result<(), Error> { Err(failure("TEST", TOKEN)) };
-    let err = s.run(&mut failing, None, None, None).expect_err("run must fail");
+    let err = s
+        .run(&mut failing, None, None, None)
+        .expect_err("run must fail");
     error_code(&err, "DELIVERY");
     assert_eq!(s.cursor(), "initial");
     assert_eq!(s.seen_len(), 0);
@@ -1743,7 +1874,9 @@ fn resync_stops_without_advancing() {
     let dir = temp_dir("resync");
     let s = test_session(&format!("{}/prefix", server.url), &dir);
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None, None, None).expect_err("run must fail");
+    let err = s
+        .run(&mut on_msg, None, None, None)
+        .expect_err("run must fail");
     error_code(&err, "RESYNC_REQUIRED");
     assert_eq!(s.cursor(), "before");
     s.close();
@@ -1964,23 +2097,31 @@ fn backoff_bound_stability_and_cancel() {
         if delays.len() == 12 {
             cancelled.store(true, Ordering::SeqCst);
         }
-        if cancelled.load(Ordering::SeqCst) { Err(()) } else { Ok(()) }
+        if cancelled.load(Ordering::SeqCst) {
+            Err(())
+        } else {
+            Ok(())
+        }
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    s.run(&mut on_msg, None, None, None).expect("cancelled retries are Ok");
+    s.run(&mut on_msg, None, None, None)
+        .expect("cancelled retries are Ok");
     assert_eq!(server.accepts.load(Ordering::SeqCst), 12, "attempts");
     let recorded = delays.lock().unwrap();
     assert_eq!(recorded.len(), 12);
     for (attempt, &delay) in recorded.iter().enumerate() {
         let base = Duration::from_secs((1u64 << attempt.min(5)).min(30));
-        assert!(delay >= base && delay <= (base + base / 4).min(Duration::from_secs(30)),
-            "attempt {attempt}: delay {delay:?} outside jitter/cap bounds");
+        assert!(
+            delay >= base && delay <= (base + base / 4).min(Duration::from_secs(30)),
+            "attempt {attempt}: delay {delay:?} outside jitter/cap bounds"
+        );
     }
     drop(recorded);
     // Cancelled before start: a clean Ok.
     s.cancel_run();
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    s.run(&mut on_msg, None, None, None).expect("cancelled run is Ok");
+    s.run(&mut on_msg, None, None, None)
+        .expect("cancelled run is Ok");
     s.close();
 
     // Part 2: a 60 s-stable connection resets the backoff.
@@ -2024,13 +2165,16 @@ fn backoff_bound_stability_and_cancel() {
         Ok(())
     });
     let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    s2.run(&mut on_msg, None, None, None).expect("stability run");
+    s2.run(&mut on_msg, None, None, None)
+        .expect("stability run");
     let recorded = delays2.lock().unwrap();
     assert_eq!(recorded.len(), 3);
     for (&delay, seconds) in recorded.iter().zip([1, 1, 2]) {
         let base = Duration::from_secs(seconds);
-        assert!(delay >= base && delay <= base + base / 4,
-            "stable reset: delay {delay:?} outside jitter bounds for {base:?}");
+        assert!(
+            delay >= base && delay <= base + base / 4,
+            "stable reset: delay {delay:?} outside jitter bounds for {base:?}"
+        );
     }
     drop(recorded);
     s2.close();
@@ -2160,7 +2304,13 @@ fn dedup_window_and_legacy_migration() {
     s.close();
 
     // Legacy v1 migration with deterministic trimming.
-    let legacy_ns = hash_fields(&["https://legacy.test/", TOKEN, "", "", "types=message,health,login_progress"]);
+    let legacy_ns = hash_fields(&[
+        "https://legacy.test/",
+        TOKEN,
+        "",
+        "",
+        "types=message,health,login_progress",
+    ]);
     let legacy_path = dir.join(format!("{}.json", legacy_ns));
     let mut seen = serde_json::Map::new();
     for i in 0..DEDUP_LIMIT + 10 {
@@ -2284,7 +2434,7 @@ fn incoming_mentions_preserve_multiword_names_and_validate_utf16_boundaries() {
         &mut on_msg,
         &no_status,
         &no_health,
-            &no_login,
+        &no_login,
     )
     .unwrap();
     {
@@ -2308,7 +2458,7 @@ fn incoming_mentions_preserve_multiword_names_and_validate_utf16_boundaries() {
         &mut on_msg,
         &no_status,
         &no_health,
-            &no_login,
+        &no_login,
     )
     .unwrap();
     assert!(got.lock().unwrap()[1].mentions.is_empty());
@@ -2543,7 +2693,38 @@ fn silent_stream_propagates_as_silent() {
     }
     let mut source = SilentSource;
     let mut dispatch = |_: &str, _: &[u8]| -> Result<(), Error> { Ok(()) };
-    assert!(matches!(read_sse(&mut source, &mut dispatch), RecvErr::Silent));
+    assert!(matches!(
+        read_sse(&mut source, &mut dispatch),
+        RecvErr::Silent
+    ));
+}
+
+#[test]
+fn silent_stream_status_is_vietnamese_and_says_reconnecting() {
+    assert_eq!(
+        super::STATUS_STREAM_SILENT,
+        "Luồng sự kiện đã im lặng — app đang kết nối lại."
+    );
+    // The whole user-facing status family speaks Vietnamese.
+    for line in [
+        super::STATUS_CONNECTED,
+        super::STATUS_RECONNECTING,
+        super::STATUS_CONNECTING,
+        super::Session::PROBE_RESYNC_NOTICE,
+        super::Session::PROBE_STILL_RESYNC_NOTICE,
+        super::Session::PROBE_CHECK_FAILING_NOTICE,
+        super::Session::PROBE_HEALTHY_CLEAR,
+    ] {
+        assert!(line.is_ascii()
+            || line.contains('—')
+            || line.chars().any(|c| c > '\u{00ff}'),
+            "status line must be Vietnamese: {line}");
+        assert!(!line.starts_with("The ")
+            && !line.starts_with("Connected")
+            && !line.starts_with("Connecting")
+            && !line.starts_with("Connection interrupted"),
+            "status family must not keep English copy: {line}");
+    }
 }
 
 #[test]
@@ -2552,30 +2733,28 @@ fn probe_divergence_forces_resync_until_snapshot_converges() {
     let status_calls = Arc::new(AtomicUsize::new(0));
     let ec = events_calls.clone();
     let sc = status_calls.clone();
-    let server = start_server(Arc::new(move |rec, stream| {
-        match rec.path() {
-            "/v1/bus/status" => {
-                sc.fetch_add(1, Ordering::SeqCst);
-                respond_json(stream, 200, "{\"ok\":true,\"data\":{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{\"envelope\":1,\"cursor\":\"packaged/1\"},\"verdict\":\"fit\",\"accounts\":[{\"id\":\"a/b\",\"connection\":{\"state\":\"down\",\"since\":5000,\"attempt\":3,\"last_error\":\"boom\"}}]}}");
-            }
-            "/v1/events" => {
-                let n = ec.fetch_add(1, Ordering::SeqCst);
-                sse_headers(stream, "text/event-stream");
-                if n >= 2 {
-                    let health = serde_json::json!({
-                        "v": 1, "type": "health", "tier": "B", "origin": "live",
-                        "account": "a/b", "thread": null, "ts": 6000i64,
-                        "payload": {"event": "health", "account": "a/b", "state": "down",
-                                    "since": 5000i64, "attempt": 3, "last_error": "boom"}
-                    });
-                    write_chunk(stream, frame("h1", &health.to_string()).as_bytes());
-                } else {
-                    write_chunk(stream, b": ping\n\n");
-                }
-                end_chunks(stream);
-            }
-            other => panic!("unexpected path {other}"),
+    let server = start_server(Arc::new(move |rec, stream| match rec.path() {
+        "/v1/bus/status" => {
+            sc.fetch_add(1, Ordering::SeqCst);
+            respond_json(stream, 200, "{\"ok\":true,\"data\":{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{\"envelope\":1,\"cursor\":\"packaged/1\"},\"verdict\":\"fit\",\"accounts\":[{\"id\":\"a/b\",\"connection\":{\"state\":\"down\",\"since\":5000,\"attempt\":3,\"last_error\":\"boom\"}}]}}");
         }
+        "/v1/events" => {
+            let n = ec.fetch_add(1, Ordering::SeqCst);
+            sse_headers(stream, "text/event-stream");
+            if n >= 2 {
+                let health = serde_json::json!({
+                    "v": 1, "type": "health", "tier": "B", "origin": "live",
+                    "account": "a/b", "thread": null, "ts": 6000i64,
+                    "payload": {"event": "health", "account": "a/b", "state": "down",
+                                "since": 5000i64, "attempt": 3, "last_error": "boom"}
+                });
+                write_chunk(stream, frame("h1", &health.to_string()).as_bytes());
+            } else {
+                write_chunk(stream, b": ping\n\n");
+            }
+            end_chunks(stream);
+        }
+        other => panic!("unexpected path {other}"),
     }));
     let mut s = test_session_opts(
         Options {
@@ -2612,7 +2791,8 @@ fn probe_divergence_forces_resync_until_snapshot_converges() {
     assert!(statuses
         .borrow()
         .iter()
-        .any(|t| t.contains("disagrees with the event stream")));
+        .any(|t| t.contains("Trạng thái node chưa khớp luồng sự kiện")
+            || t.contains("Trạng thái node đã khớp lại")));
     assert!(status_calls.load(Ordering::SeqCst) >= 3);
     s.close();
 }

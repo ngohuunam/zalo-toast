@@ -19,7 +19,7 @@ use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
-use zrust_notify_cpui::contacts::{Contact, Directory};
+use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
     failure, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
 };
@@ -36,6 +36,8 @@ pub enum AppMsg {
     TrayOpen,
     #[cfg(windows)]
     Contacts,
+    /// The contacts panel was (re)shown: load the full node directory.
+    LoadContacts,
     ContactSelected(u64, Contact),
     ContactFilter(u64, Contact),
     ShortcutPopup,
@@ -59,6 +61,15 @@ pub enum AppMsg {
     LoginCall(u64, Result<LoginUpdate, Error>),
     /// Untagged status line (send outcomes, demo, tray problems).
     StatusLine(String),
+    /// Panel row icon toggled (pin / filter / auto-image) without opening.
+    ContactToggle(u64, Contact, crate::contacts_panel::ToggleKind),
+    /// Panel asked for the next directory page (scroll-to-load-more).
+    ContactsNextPage,
+    /// Panel retry button after a failed page load.
+    ContactsRetry,
+    /// A node-directory page (or its failure) arrived from the loader
+    /// thread. The generation guards against stale account/session.
+    ContactsPage(u64, Result<crate::contacts::NodePage, crate::contacts::LoadFailure>),
     /// The session thread ended; carries its error, if any.
     RunEnded(u64, Option<Error>),
     /// The popup card set changed.
@@ -215,6 +226,13 @@ fn image_row(
     ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str,
     auto: bool, sender: &str, prefs_error: Option<&str>, actions_w: f32,
 ) -> Option<cpui::Response> {
+    image_row_dimmed(ui, media, visible, owner, auto, sender, prefs_error, actions_w, false)
+}
+
+fn image_row_dimmed(
+    ui: &mut Ui<'_>, media: &zrust_notify_cpui::engine::Media, visible: bool, owner: &str,
+    auto: bool, sender: &str, prefs_error: Option<&str>, actions_w: f32, dimmed: bool,
+) -> Option<cpui::Response> {
     let url = media.thumbnail_url();
     let width = ui.available_width().max(1.0);
     let (bitmap, status) = bitmap_for(url, visible, MediaVariant::Thumbnail, owner, auto, false);
@@ -264,7 +282,11 @@ fn image_row(
         }
         let button = ui.with_theme(theme, |ui| {
             let button = ui.button("↓").small().icon(cpui::IconName::Download).icon_only();
-            let button = if auto { button.primary() } else if narrow { button.ghost() } else { button.outline() };
+            // A dimmed card must not keep a solid button fill: ghost has no
+            // background at rest, so only the glyph follows the card's own
+            // opacity fade (owner screenshot: solid black download buttons
+            // on an otherwise faded card). Hover/bright restores the fill.
+            let button = if dimmed { button.ghost() } else if auto { button.primary() } else if narrow { button.ghost() } else { button.outline() };
             let state = if auto { "bật" } else { "tắt" };
             let detail = prefs_error.unwrap_or(if failed { "Tải lỗi. Bấm lại để thử lại." }
                 else if loading { "Đang tải ảnh…" } else { "" });
@@ -383,7 +405,20 @@ fn dark_theme() -> Theme {
 
 fn main_options() -> Options {
     let options = Options::new(crate::APP_TITLE)
-        .size(720.0, 680.0)
+        // filterui-g: still one vertical column at 720px wide (never a
+        // left/right split), but every card now spreads its buttons and
+        // status across the full card width and merges related controls
+        // onto shared rows, so no card keeps a dead right half (owner
+        // screenshot 2026-12-15 23:51). Height fits the measured
+        // content (see filterui-g result); min_size keeps the 430x500
+        // floor so a resized window can still scroll via ui.scroll().
+        // filterui-g measured: content rows 19-861 (843px, filter-on) on
+        // the 720x1600 canvas; with the 16px page padding the cards need
+        // ~880px, so 720x920 fits them with headroom (incl. the contacts
+        // card when present) instead of f's 1050 -- narrower claim would
+        // scroll the default window. Width stays 720 (owner: fill the
+        // width, do not split or shrink the column).
+        .size(720.0, 920.0)
         .min_size(430.0, 500.0)
         .appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme());
@@ -1226,6 +1261,93 @@ impl NotifyApp {
 }
 
 impl NotifyApp {
+    /// Kick a background node-directory load (first page only; further
+    /// pages load lazily on scroll via `load_next_contacts_page`).
+    /// Called when the contacts panel opens. No-op without a session.
+    /// Loader results return via AppMsg::ContactsPage and are applied
+    /// on the app thread, so page application never emits a toast.
+    fn load_contacts_directory(&self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let generation = self.epoch;
+        // Mark the in-flight load on the app thread so stale pages drop.
+        let started = self
+            .contacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .start_load(generation, &self.account);
+        if !started {
+            return;
+        }
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let result = session.fetch_conversations(None).map_err(|error| LoadFailure {
+                kind: zrust_notify_cpui::contacts::classify_fetch_error(
+                    error.status, &error.code, error.transient,
+                ),
+                message: error.to_string(),
+            });
+            bus.push(AppMsg::ContactsPage(generation, result));
+        });
+    }
+
+    /// Scroll-to-end lazy pagination: fetch the next page once.
+    /// A failed next page keeps the loaded rows (`fail_load` never
+    /// clears them) and the panel shows a retry strip.
+    fn load_next_contacts_page(&self) {
+        let Some(session) = self.session.clone() else { return };
+        let generation = self.epoch;
+        let cursor = {
+            let mut dir = self.contacts.lock().unwrap_or_else(|p| p.into_inner());
+            if !dir.start_next_page(generation, &self.account) { return; }
+            dir.next_cursor().map(str::to_string)
+        };
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let result = session.fetch_conversations(cursor.as_deref()).map_err(|error| LoadFailure {
+                kind: zrust_notify_cpui::contacts::classify_fetch_error(
+                    error.status, &error.code, error.transient,
+                ),
+                message: error.to_string(),
+            });
+            bus.push(AppMsg::ContactsPage(generation, result));
+        });
+    }
+
+    /// Retry after a failed load: a fresh first-page load when no rows
+    /// exist yet, otherwise resume from the retained cursor (loaded
+    /// rows are never cleared by a failed page).
+    fn retry_contacts_directory(&self) {
+        let any = self.contacts.lock().unwrap_or_else(|p| p.into_inner()).loaded_any();
+        if any {
+            self.load_next_contacts_page();
+        } else {
+            self.load_contacts_directory();
+        }
+    }
+
+    fn apply_contacts_page(&mut self, generation: u64, result: Result<crate::contacts::NodePage, LoadFailure>) {
+        if generation != self.epoch {
+            return;
+        }
+        let account = self.account.clone();
+        match result {
+            Ok(page) => {
+                self.contacts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .apply_page(generation, &account, page);
+            }
+            Err(failure) => {
+                self.contacts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .fail_load(generation, &account, failure.kind);
+            }
+        }
+    }
+
     // Observe node traffic independently of notification pause and toast filters.
     // Demo cards bypass this path. Release the directory lock before manager callbacks.
     fn observe_contact(&self, message: &Message) {
@@ -1361,17 +1483,77 @@ impl App for NotifyApp {
                         bus.push(AppMsg::ContactSelected(epoch, contact));
                     });
                     let bus = self.bus.clone();
-                    let on_filter = Arc::new(move |contact| {
-                        bus.push(AppMsg::ContactFilter(epoch, contact));
+                    let on_toggle = Arc::new(move |contact, kind| {
+                        bus.push(AppMsg::ContactToggle(epoch, contact, kind));
+                    });
+                    let bus_retry = self.bus.clone();
+                    let on_retry = Arc::new(move || {
+                        bus_retry.push(AppMsg::ContactsRetry);
                     });
                     self.contacts_panel.set_filters(&self.filter_prefs);
-                    if let Err(error) = self.contacts_panel.open(self.contacts.clone(), on_select, on_filter) {
+                    self.contacts_panel.set_auto_images(&self.image_prefs);
+                    self.contacts_panel.set_pinned_keys(
+                        self.popup_mgr.pinned_conversations().into_iter().collect(),
+                    );
+                    {
+                        let bus_open = self.bus.clone();
+                        self.contacts_panel.set_on_open(Some(Arc::new(move || {
+                            bus_open.push(AppMsg::LoadContacts);
+                        })));
+                    }
+                    {
+                        let bus_next = self.bus.clone();
+                        self.contacts_panel.set_next_page(Some(Arc::new(move || {
+                            bus_next.push(AppMsg::ContactsNextPage);
+                        })));
+                    }
+                    if let Err(error) = self.contacts_panel.open_full(self.contacts.clone(), on_select, on_toggle, on_retry) {
                         self.status = format!("Không mở được danh bạ: {error}");
                         app.open_window(Window::MAIN, main_options());
                     }
                 }
+                AppMsg::LoadContacts => self.load_contacts_directory(),
+                AppMsg::ContactsNextPage => self.load_next_contacts_page(),
+                AppMsg::ContactsRetry => self.retry_contacts_directory(),
+                AppMsg::ContactsPage(generation, result) => {
+                    self.apply_contacts_page(generation, result);
+                }
                 AppMsg::ContactFilter(epoch, contact) => {
                     if epoch == self.epoch { self.toggle_filter(&contact.account, &contact.popup_key()); }
+                }
+                AppMsg::ContactToggle(epoch, contact, kind) => {
+                    if epoch == self.epoch {
+                        let key = contact.popup_key();
+                        match kind {
+                            crate::contacts_panel::ToggleKind::Pin => {
+                                let ident = zrust_notify_cpui::contacts::pin_identity(&contact);
+                                let mut keys: std::collections::HashSet<String> =
+                                    self.popup_mgr.pinned_conversations().into_iter().collect();
+                                let now = !keys.contains(&ident);
+                                if now { keys.insert(ident); } else { keys.remove(&ident); }
+                                self.popup_mgr.set_pinned_conversations(keys.iter().cloned().collect());
+                                self.save_toast_preferences();
+                                #[cfg(windows)]
+                                self.contacts_panel.set_pinned_keys(keys);
+                            }
+                            crate::contacts_panel::ToggleKind::Filter => {
+                                self.toggle_filter(&contact.account, &key);
+                            }
+                            crate::contacts_panel::ToggleKind::AutoImage => {
+                                let active = self.image_prefs.enabled(&contact.account, &key);
+                                match self.image_prefs.set(&contact.account, &key, !active) {
+                                    Ok(()) => {
+                                        if self.env_path.is_some() { self.image_prefs_error = None; }
+                                        #[cfg(windows)]
+                                        self.contacts_panel.set_auto_images(&self.image_prefs);
+                                    }
+                                    Err(e) => {
+                                        self.image_prefs_error = Some(format!("Không lưu được image-prefs.json: {e}. Giữ nguyên tùy chọn."));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 AppMsg::ContactSelected(epoch, contact) => {
                     if epoch == self.epoch && !self.select_contact(contact) {
@@ -1601,70 +1783,115 @@ impl NotifyApp {
             ui.column().w_fill().p(16.0).gap(10.0).children(|ui| {
                 ui.heading(crate::APP_TITLE);
                 if let Some(error) = &self.filter_prefs_error { ui.text(error.as_str()); }
-                self.contacts_filter_ui(ui);
                 if let Some(error) = &self.image_prefs_error {
                     ui.text(format!("Tự tải ảnh — {error}"));
                 }
+                // filterui-f: một cột dọc như baseline filterui-c (bố cục
+                // chia cửa sổ 2 cột của filterui-d/e đã bị owner gỡ bỏ);
+                // "2 cột" chỉ là ghép cặp ô input ngắn 2 ô trên một hàng,
+                // ô dài (địa chỉ node, bearer token) chiếm trọn hàng. Đoạn
+                // giải thích dài nằm ở tooltip/placeholder, thân cửa sổ
+                // chỉ còn nhãn ngắn.
+                self.contacts_filter_ui(ui);
                 ui.card().w_fill().p(12.0).gap(6.0).children(|ui| {
-                    ui.checkbox(&mut toast_filter.enabled, "Lọc thông báo");
-                    ui.text("Từ khóa (tin mới nhất; các chiều khớp tất cả)").muted();
-                    ui.text_input(&mut toast_filter.keyword).max_length(512);
-                    ui.text("Cuộc trò chuyện/nhóm — ID hoặc tên").muted();
-                    ui.text_input(&mut toast_filter.conversation).max_length(512);
-                    ui.text("Account ID").muted();
-                    ui.text_input(&mut toast_filter.account).max_length(512);
-                    ui.text(format!("{} tin bị lọc — tắt lọc để hiện lại", self.popup_mgr.filtered_count())).muted();
+                    // filterui-g: checkbox left, filtered-count pushed to
+                    // the right edge on the same row (no dead right half).
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        ui.checkbox(&mut toast_filter.enabled, "Lọc thông báo")
+                            .tooltip("Chỉ hiện tin khớp tất cả các ô đã điền; ô trống không giới hạn chiều đó.");
+                        ui.spacer();
+                        ui.text(format!("{} tin bị lọc", self.popup_mgr.filtered_count())).muted();
+                    });
+                    if toast_filter.selected {
+                        let chip_label = toast_filter.selected_chip_label();
+                        ui.row().gap(8.0).children(|ui| {
+                            ui.text(chip_label).w_fill();
+                            if ui.button("Xoá").ghost().clicked() {
+                                toast_filter =
+                                    std::mem::take(&mut toast_filter).clear_selected();
+                            }
+                        });
+                    }
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        ui.column().w_fill().gap(4.0).children(|ui| {
+                            ui.text("Từ khóa").muted();
+                            ui.text_input(&mut toast_filter.keyword)
+                                .max_length(512)
+                                .placeholder("Chuỗi con, hoa/thường");
+                        });
+                        ui.column().w_fill().gap(4.0).children(|ui| {
+                            ui.text("Tài khoản").muted();
+                            ui.text_input(&mut toast_filter.account)
+                                .max_length(512)
+                                .placeholder("Để trống = mọi tài khoản");
+                        });
+                    });
+                    ui.text("Hội thoại/nhóm").muted();
+                    ui.text_input(&mut toast_filter.conversation)
+                        .max_length(512)
+                        .placeholder("ID hoặc tên — trống = mọi hội thoại");
                 });
-                ui.text("Chat qua popup riêng tự vẽ (CPUI) · Rust native")
-                    .muted();
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
                     ui.heading("Kết nối");
                     ui.text("Địa chỉ node").muted();
                     ui.text_input(&mut self.node_url).max_length(4096);
-                    ui.text("Bearer token (ẩn; chỉ lưu khi bấm Lưu .env)")
-                        .muted();
-                    ui.text_input(&mut self.token).password().max_length(4096);
-                    ui.text("Account ID — để trống: theo quyền token").muted();
-                    ui.text_input(&mut self.account).max_length(512);
-                    ui.text("Conversation ID — để trống: theo quyền token")
-                        .muted();
-                    ui.text_input(&mut self.thread).max_length(512);
-                    ui.checkbox(
-                        &mut self.trust_http,
-                        "Cho phép HTTP riêng (LAN / Tailnet, chỉ trên mạng tin cậy)",
-                    );
-                    ui.row().gap(8.0).children(|ui| {
-                        if ui.button("Lưu .env").clicked() {
+                    ui.text("Bearer token").muted();
+                    ui.text_input(&mut self.token)
+                        .password()
+                        .max_length(4096)
+                        .tooltip("Ẩn; chỉ lưu khi bấm Lưu .env. Token lưu dạng văn bản thuần.");
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        ui.column().w_fill().gap(4.0).children(|ui| {
+                            ui.text("Account ID").muted();
+                            ui.text_input(&mut self.account)
+                                .max_length(512)
+                                .placeholder("Để trống: theo quyền token");
+                        });
+                        ui.column().w_fill().gap(4.0).children(|ui| {
+                            ui.text("Conversation ID").muted();
+                            ui.text_input(&mut self.thread)
+                                .max_length(512)
+                                .placeholder("Để trống: theo quyền token");
+                        });
+                    });
+                    // filterui-g: checkbox left, .env buttons spread over
+                    // the remaining width on the same row.
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        ui.checkbox(&mut self.trust_http, "Cho phép HTTP riêng")
+                            .tooltip("LAN / Tailnet, chỉ trên mạng tin cậy");
+                        ui.spacer();
+                        if ui.button("Lưu .env").w_fill().clicked() {
                             save = true;
                         }
-                        if ui.button("Nạp .env").clicked() {
+                        if ui.button("Nạp .env").w_fill().clicked() {
                             load = true;
                         }
                     });
-                    ui.text("Nạp: chọn file .env. Lưu/khởi động: .env cạnh executable.")
-                        .muted();
-                    ui.text("Khởi động sẽ tự kết nối ẩn nếu .env có địa chỉ node và token.")
-                        .muted();
-                    ui.text("Token lưu dạng văn bản thuần.").muted();
-                    ui.text(env_label).muted();
+                    let env_tip = env_label.clone();
+                    ui.text(env_label).muted().truncate().tooltip(env_tip);
                     if !settings_status.is_empty() {
                         ui.text(settings_status).muted();
                     }
-                    ui.row().gap(8.0).children(|ui| {
-                        if ui.button("Kết nối").primary().clicked() {
+                    // filterui-g: connect buttons + status + QR share rows
+                    // across the full width instead of stacking short
+                    // left-aligned rows with a dead right half.
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        if ui
+                            .button("Kết nối")
+                            .w_fill()
+                            .primary()
+                            .tooltip("Khởi động sẽ tự kết nối ẩn nếu .env có địa chỉ node và token.")
+                            .clicked()
+                        {
                             connect = true;
                         }
-                        if ui.button("Ngắt kết nối").clicked() {
+                        if ui.button("Ngắt kết nối").w_fill().clicked() {
                             disconnect = true;
                         }
-                    });
-                    ui.text(status);
-                    if !health_line.is_empty() {
-                        ui.text(health_line);
-                    }
-                    ui.row().gap(8.0).children(|ui| {
                         if ui
-                            .button("Quét QR đăng nhập lại")
+                            .button("Quét QR")
+                            .w_fill()
+                            .tooltip("Quét QR đăng nhập lại")
                             .disabled(!has_session)
                             .clicked()
                         {
@@ -1676,6 +1903,12 @@ impl NotifyApp {
                             close_login = true;
                         }
                     });
+                    let status_tip = status.clone();
+                    ui.text(status).truncate().tooltip(status_tip);
+                    if !health_line.is_empty() {
+                        let health_tip = health_line.clone();
+                        ui.text(health_line).truncate().tooltip(health_tip);
+                    }
                     if let Some((phase, qr_bitmap, expires_at_ms, attempt, error, busy)) =
                         &login_view
                     {
@@ -1692,19 +1925,23 @@ impl NotifyApp {
                 });
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
                     ui.heading("Cập nhật");
-                    ui.text(update_status);
+                    // filterui-g: buttons spread across the full width on
+                    // the row under the status (no dead right half).
+                    let update_tip = update_status.clone();
+                    ui.text(update_status).truncate().tooltip(update_tip);
                     // Worker ownership is authoritative; no status-string matching.
                     let updating = update_running().load(std::sync::atomic::Ordering::SeqCst);
                     if updating {
                         ui.progress(None).w_fill();
                         ui.request_repaint_after(Duration::from_millis(100));
                     }
-                    ui.row().gap(8.0).children(|ui| {
-                        if ui.button("Kiểm tra cập nhật").disabled(updating).clicked() {
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        if ui.button("Kiểm tra cập nhật").w_fill().disabled(updating).clicked() {
                             check_update = true;
                         }
                         if ui
                             .button("Cập nhật")
+                            .w_fill()
                             .disabled(updating || self.pending_update.is_none())
                             .clicked()
                         {
@@ -1714,24 +1951,32 @@ impl NotifyApp {
                 });
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
                     ui.heading("Hiển thị");
-                    ui.text(monitor_label).muted();
-                    if ui
-                        .button("Chuyển màn hình thông báo")
-                        .disabled(monitors.len() < 2)
-                        .clicked()
-                    {
-                        next_monitor = true;
-                    }
-                    ui.row().gap(8.0).children(|ui| {
-                        if ui.button("Thử thông báo").clicked() {
+                    let monitor_tip = monitor_label.clone();
+                    ui.text(monitor_label).muted().truncate().tooltip(monitor_tip);
+                    // filterui-g: all three actions spread across the
+                    // full width on one row (was a lone button row plus
+                    // a short row, right half dead).
+                    ui.row().w_fill().gap(8.0).children(|ui| {
+                        if ui
+                            .button("Chuyển màn hình thông báo")
+                            .w_fill()
+                            .disabled(monitors.len() < 2)
+                            .clicked()
+                        {
+                            next_monitor = true;
+                        }
+                        if ui.button("Thử thông báo").w_fill().clicked() {
                             demo = true;
                         }
-                        if ui.button("Ẩn vào khay").clicked() {
+                        if ui
+                            .button("Ẩn vào khay")
+                            .w_fill()
+                            .tooltip("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
+                            .clicked()
+                        {
                             hide = true;
                         }
                     });
-                    ui.text("Đóng cửa sổ để chạy nền. Menu khay → Thoát để dừng.")
-                        .muted();
                 });
             });
         });
@@ -2636,17 +2881,17 @@ impl NotifyApp {
                                     if !time.is_empty() {
                                         header_metadata(ui, &time);
                                     }
-                                    if expanded && header_button(ui, "Thu nhỏ", IconName::ChevronUp, false, false) {
+                                    if expanded && header_button_dimmed(ui, "Thu nhỏ", IconName::ChevronUp, false, false, dimmed) {
                                         collapse = true;
                                     }
                                     let pin = if card.pinned { "Bỏ ghim" } else { "Ghim" };
-                                    toggle_pin = header_button(ui, pin, IconName::Pin, card.pinned, false);
-                                    filter_clicked = filter_button(ui, filtered);
+                                    toggle_pin = header_button_dimmed(ui, pin, IconName::Pin, card.pinned, false, dimmed);
+                                    filter_clicked = filter_button_dimmed(ui, filtered, dimmed);
                                     let auto = if auto_images { "Tắt tự tải ảnh" } else { "Bật tự tải ảnh" };
-                                    if header_button(ui, auto, IconName::Image, auto_images, false) {
+                                    if header_button_dimmed(ui, auto, IconName::Image, auto_images, false, dimmed) {
                                         enabled = !auto_images;
                                     }
-                                    dismiss = header_button(ui, "✕", IconName::Close, false, busy);
+                                    dismiss = header_button_dimmed(ui, "✕", IconName::Close, false, busy, dimmed);
                                 }));
                                 header_bottom = header.rect().y + header.rect().h;
                                 ui.key("history", |ui| {
@@ -2845,7 +3090,7 @@ impl NotifyApp {
                                                                                 let visible = images_ready && !exiting && toast::image_visible(
                                                                                     message_rows.get(&(card.id, index)).copied(), history_viewport_rect);
                                                                                 let sender = if message.is_group { message.sender.as_str() } else { "" };
-                                                                                if let Some(button) = image_row(ui, media, visible, &image_owner, auto_images, sender, prefs_error, actions_w) {
+                                                                                if let Some(button) = image_row_dimmed(ui, media, visible, &image_owner, auto_images, sender, prefs_error, actions_w, dimmed) {
                                                                                     let rect = button.rect();
                                                                                     if !exiting && rect.w > 0.0 {
                                                                                         toggle_rects.push((rect.x, rect.y, rect.w, rect.h));
@@ -3752,6 +3997,17 @@ fn header_button(
     active: bool,
     disabled: bool,
 ) -> bool {
+    header_button_dimmed(ui, label, icon, active, disabled, false)
+}
+
+fn header_button_dimmed(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: cpui::IconName,
+    active: bool,
+    disabled: bool,
+    dimmed: bool,
+) -> bool {
     let mut theme = ui.theme();
     theme.control_height_sm = theme.control_height_sm.min(26.0);
     // CPUI requires a tooltip on icon_only. Use a square, labelled ghost
@@ -3765,18 +4021,24 @@ fn header_button(
     }
     ui.with_theme(theme, |ui| {
         let button = ui.button(label).small().icon(icon).icon_only().disabled(disabled);
-        let button = if active { button.primary() } else { button.ghost() };
+        // Active header icons are solid primary buttons; on a dimmed card
+        // they must fade like the rest (ghost: no solid fill at rest).
+        let button = if active && !dimmed { button.primary() } else { button.ghost() };
         button.tooltip(label).clicked()
     })
 }
 
 fn filter_button(ui: &mut Ui<'_>, active: bool) -> bool {
+    filter_button_dimmed(ui, active, false)
+}
+
+fn filter_button_dimmed(ui: &mut Ui<'_>, active: bool, dimmed: bool) -> bool {
     let (label, icon) = if active {
         ("Tắt lọc", cpui::IconName::BellOff)
     } else {
         ("Bật lọc", cpui::IconName::Bell)
     };
-    header_button(ui, label, icon, active, false)
+    header_button_dimmed(ui, label, icon, active, false, dimmed)
 }
 
 fn loading_glyph(elapsed: Duration, motion: bool) -> &'static str {
