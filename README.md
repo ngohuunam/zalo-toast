@@ -10,6 +10,8 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 
 ## Tính năng
 
+- **Bus unfit/degraded**: cửa sổ cài đặt hiện tiếng Việt nêu cụ thể mục fitness fail/warn từ manifest (tên check, vệ tinh/tài khoản, detail); degraded có warn vẫn kết nối và cảnh báo không bị trạng thái kết nối ghi đè mất.
+
 - **Toast thời gian thực**: popup neo góc dưới-phải vùng làm việc của màn hình đã chọn, tối đa **5 thẻ hội thoại** + bộ đếm thẻ tràn, nền trong suốt theo pixel, không cướp focus khi tin đến.
 - **Gom theo hội thoại, giữ lịch sử**: tin cùng tài khoản / Conversation ID / loại user-group và provenance cập nhật một thẻ, không gom theo tên người gửi. Giữ nháp, focus và trạng thái mở rộng; chặn replay cùng message ID khác rỗng trong thẻ đang mở. Thẻ thu gọn mặc định hiện khoảng 5 preview mới nhất, tối đa 3 dòng đã wrap mỗi tin và dấu `...` nếu còn nội dung; cuộn lên xem tin cũ. Mở rộng để đọc đủ và soạn trả lời. Lịch sử ở RAM, không bị cắt theo viewport.
 - **Trả lời ngay trên thẻ**: Enter để gửi; đích trả lời luôn là đúng tài khoản / hội thoại của tin nguồn. Tin mới hoặc nháp sửa trong lúc gửi phải được giữ, kể cả buffer editor trong cùng frame hoàn tất gửi.

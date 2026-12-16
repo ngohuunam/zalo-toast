@@ -2,6 +2,14 @@
 
 Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.28** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
+## Unreleased — unfit-a
+
+### Fixed — lỗi unfit bus hiện check fail cụ thể bằng tiếng Việt
+
+- Trước đây cửa sổ cài đặt hiện nguyên câu tiếng Anh chung chung "The node reports an unfit bus…" khi node trả verdict `unfit`, không nói check nào fail. Nay preflight đọc mảng `fitness[]` trong manifest: lỗi `UNFIT` tiếng Việt nêu cụ thể từng mục fail (nhãn tiếng Việt + mã check gốc như `satellite_in_sync`, vệ tinh/tài khoản nếu có, `detail` nguyên văn — mức lag nằm trong detail), tối đa 3 mục + đếm phần còn lại; thiếu `fitness[]` thì câu chung tiếng Việt nêu rõ node không kèm chi tiết. Verdict lạ (`INCOMPATIBLE`) cũng đã Việt hoá kèm verdict gốc.
+- `degraded`: vẫn kết nối như cũ; manifest có mục `warn` thì câu cảnh báo nêu warn đầu tiên + số còn lại và được ghép vào trạng thái kết nối nên hiện thật, không bị "Đang kết nối…"/"Đã kết nối…" ghi đè mất. Không warn: giữ nguyên câu "Node báo tình trạng luồng tin đang suy giảm." Dòng trạng thái cửa sổ cài đặt nay wrap toàn hàng thay vì truncate để chữ dài đọc trọn.
+- Kiểm chứng: 5 test engine mới (unfit fail/warn/cap 3/thiếu fitness/verdict lạ/cat trạng thái degraded) + 2 test cũ liên quan đều xanh trên Linux; `cargo check --target x86_64-pc-windows-gnu --all-targets` exit 0. Render cài đặt với status unfit/degraded: test `settings_render_unfit_b_statuses` chạy qua harness headless Linux `tests/toast_headless.rs` (`ZRUST_POPUP_RENDER_DIR`, 1 passed) sinh 2 PNG tươi `results/unfit-b-render-unfit.png`/`results/unfit-b-render-degraded.png`, đã tự nhìn — chữ Việt trọn, status wrap trong thẻ Kết nối không cắt/tràn, câu degraded nay kết thúc bằng dấu chấm trước trạng thái kết nối (`…lag 120 bytes. Đã kết nối tới luồng tin của node.`); GUI Windows thật + endpoint zrust thật vẫn NOT_VERIFIED. (unfit-a trước đó khai BLOCKED vì tưởng test chỉ thuộc bin Windows không chạy được trên Linux — sửa ở unfit-b.)
+
 ## [0.1.28] — 2026-12-16
 
 ### Changed — filterui-g

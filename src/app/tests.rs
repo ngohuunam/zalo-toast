@@ -1828,7 +1828,14 @@ fn save_render(target: &Offscreen, name: &str) {
     // filterui-e allowed only filterui-e-*; filterui-f replaces it and
     // allows only filterui-f-* (earlier artifacts stay immutable).
     // filterui-g replaces it again: only filterui-g-* may be written.
-    if name.starts_with("filterui-") && !name.starts_with("filterui-g-") {
+    // unfit-b (supersedes unfit-a's test, which only compiled in the
+    // Windows bin) adds unfit-b-* render artifacts via the Linux
+    // toast_headless harness; unfit-a-* stays blocked like other
+    // previous batches, never widened.
+    if name.starts_with("filterui-") && !name.starts_with("filterui-g-") && !name.starts_with("unfit-a-") {
+        panic!("render harness must not write previous-batch artifact {name}");
+    }
+    if name.starts_with("unfit-a-") {
         panic!("render harness must not write previous-batch artifact {name}");
     }
     let image = target.snapshot();
@@ -6091,6 +6098,24 @@ fn settings_render_before_after_chipname() {
 /// short label set is present, removed long explainer strings are gone,
 /// sections stack vertically (Ket noi below Loc), and each paired row
 /// really sits side by side on one horizontal line.
+#[test]
+fn settings_render_unfit_b_statuses() {
+    for (status, name) in [
+        ("Kết nối dừng: Node báo bus chưa đạt (unfit) — Đồng bộ vệ tinh (satellite_in_sync), vệ tinh cloud-bussync, tài khoản huunam: lag 37325440 bytes. Cần chủ node xử lý các mục fail trên rồi kết nối lại.", "unfit-b-render-unfit.png"),
+        ("Node báo tình trạng luồng tin đang suy giảm — Đồng bộ vệ tinh (satellite_in_sync), vệ tinh cloud-bussync: lag 120 bytes. Đã kết nối tới luồng tin của node.", "unfit-b-render-degraded.png"),
+    ] {
+        let mut app = MainForm(popup().0);
+        app.0.status = status.into();
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        save_render(&target, name);
+        let tree = context.accessibility();
+        let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|t| t.to_owned()).collect();
+        assert!(labels.iter().any(|l| l.contains("satellite_in_sync")), "status check name missing in {name}: {labels:?}");
+    }
+}
+
 #[test]
 fn settings_render_filterui_g_fullwidth() {
     for (enabled, name) in [(true, "filterui-g-render-filter-on.png"), (false, "filterui-g-render-filter-off.png")] {

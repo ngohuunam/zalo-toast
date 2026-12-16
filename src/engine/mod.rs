@@ -543,7 +543,10 @@ pub struct Session {
     namespace: String,
     state_path: PathBuf,
     state: Mutex<DurableState>,
-    verdict: Mutex<Option<String>>,
+    /// Cached successful preflight: (verdict, degraded-warn
+    /// message in Vietnamese when the manifest carried warn
+    /// entries; None for fit or degraded-without-warn).
+    verdict: Mutex<Option<(String, Option<String>)>>,
     preflight_lock: Mutex<()>,
     running: AtomicBool,
     interaction_granted: AtomicBool,
@@ -560,6 +563,80 @@ pub struct Session {
     wait_fn: Mutex<WaitFn>,
     now_fn: Mutex<NowFn>,
     jitter_fn: Mutex<JitterFn>,
+}
+
+
+/// Vietnamese label for a known fitness check, keeping the raw
+/// check code in parentheses so it stays greppable in node logs.
+/// Unknown checks keep their raw name (never swallowed).
+fn fitness_label(check: &str) -> String {
+    let label = match check {
+        "guard_log_active" => Some("Nhật ký bảo vệ đang hoạt động"),
+        "account_live" => Some("Tài khoản trực tiếp"),
+        "envelope_supported" => Some("Envelope được hỗ trợ"),
+        "log_size" => Some("Kích thước nhật ký"),
+        "satellite_in_sync" => Some("Đồng bộ vệ tinh"),
+        "cursor_valid" => Some("Con trỏ hợp lệ"),
+        "promote_backlog" => Some("Thúc đẩy tồn đọng"),
+        "auth_mode" => Some("Chế độ xác thực"),
+        _ => None,
+    };
+    match label {
+        Some(l) => format!("{l} ({check})"),
+        None => check.to_string(),
+    }
+}
+
+/// One manifest fitness[] entry rendered for the status line:
+/// "<Nhãn VN> (<check>), vệ tinh <s>, tài khoản <a>: <detail>".
+fn fitness_item_text(item: &serde_json::Value) -> String {
+    let check = item.get("check").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = fitness_label(check);
+    if let Some(sat) = item.get("satellite").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+        out.push_str(&format!(", vệ tinh {sat}"));
+    }
+    if let Some(acc) = item.get("account").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+        out.push_str(&format!(", tài khoản {acc}"));
+    }
+    if let Some(detail) = item.get("detail").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
+        out.push_str(&format!(": {detail}"));
+    }
+    out
+}
+
+fn fitness_entries(data: &serde_json::Value, wanted: &str) -> Vec<String> {
+    data.get("fitness").and_then(|v| v.as_array()).map(|items| {
+        items.iter().filter(|i| i.get("status").and_then(|v| v.as_str()) == Some(wanted)).map(fitness_item_text).collect()
+    }).unwrap_or_default()
+}
+
+/// Vietnamese UNFIT message naming up to 3 failing fitness checks
+/// (plus a count of the rest); generic sentence when the manifest
+/// carries no fitness[] failures.
+fn unfit_message(data: &serde_json::Value) -> String {
+    let fails = fitness_entries(data, "fail");
+    if fails.is_empty() {
+        return "Node báo bus chưa đạt (unfit) nhưng không kèm chi tiết mục kiểm tra fail. Cần chủ node kiểm tra rồi kết nối lại.".to_string();
+    }
+    let mut listed = fails[..fails.len().min(3)].join("; ");
+    if fails.len() > 3 {
+        listed.push_str(&format!("; và {} mục fail nữa", fails.len() - 3));
+    }
+    format!("Node báo bus chưa đạt (unfit) — {listed}. Cần chủ node xử lý các mục fail trên rồi kết nối lại.")
+}
+
+/// Vietnamese degraded warning naming the first warn fitness
+/// entry (+ count of the rest); None when no warn entries.
+fn degraded_warning(data: &serde_json::Value) -> Option<String> {
+    let warns = fitness_entries(data, "warn");
+    let first = warns.first()?;
+    let mut out = format!("Node báo tình trạng luồng tin đang suy giảm — {first}");
+    if warns.len() > 1 {
+        out.push_str(&format!(" (và {} cảnh báo nữa).", warns.len() - 1));
+    } else {
+        out.push('.');
+    }
+    Some(out)
 }
 
 fn default_wait(closed: &AtomicBool, d: Duration) -> Result<(), ()> {
@@ -736,10 +813,14 @@ impl Session {
 
     /// Validate zbus/1 compatibility, caching only a successful result.
     pub fn preflight(&self) -> Result<String, Error> {
-        self.preflight_with(&self.client)
+        self.preflight_with(&self.client).map(|(verdict, _)| verdict)
     }
 
-    fn preflight_with(&self, client: &Client) -> Result<String, Error> {
+    /// Internal preflight returning (verdict, degraded warning).
+    /// The warning is the Vietnamese status text built from the
+    /// manifest's warn fitness[] entries (None when degraded has
+    /// no warn entries, or verdict is fit).
+    fn preflight_with(&self, client: &Client) -> Result<(String, Option<String>), Error> {
         let _guard = self.preflight_lock.lock().unwrap();
         if self.is_closed() {
             return Err(failure("CLOSED", "The connection has been closed."));
@@ -762,27 +843,26 @@ impl Session {
         if format != "zrust-bus-manifest/1" || envelope != 1 || !cursor.starts_with("packaged/") {
             return Err(failure(
                 "INCOMPATIBLE",
-                "This node does not provide the required zbus/1 manifest and cursor contract.",
+                "Node không cung cấp manifest zbus/1 và hợp đồng cursor bắt buộc.",
             ));
         }
         let verdict = data.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-        match verdict {
-            "fit" | "degraded" => {}
+        let warning = match verdict {
+            "fit" => None,
+            "degraded" => degraded_warning(&data),
             "unfit" => {
-                return Err(failure(
-                    "UNFIT",
-                    "The node reports an unfit bus. Ask the node owner to resolve its fitness failures.",
-                ))
+                return Err(failure("UNFIT", &unfit_message(&data)))
             }
             _ => {
                 return Err(failure(
                     "INCOMPATIBLE",
-                    "The node returned an unknown bus fitness verdict.",
+                    &format!("Node trả verdict fitness không nhận diện được: {verdict}."),
                 ))
             }
-        }
-        *self.verdict.lock().unwrap() = Some(verdict.to_string());
-        Ok(verdict.to_string())
+        };
+        let outcome = (verdict.to_string(), warning);
+        *self.verdict.lock().unwrap() = Some(outcome.clone());
+        Ok(outcome)
     }
 
     /// Load one page of the full node conversation directory
@@ -879,7 +959,7 @@ impl Session {
             }
         };
         let mut failures: u32 = 0;
-        let verdict = loop {
+        let (verdict, degraded_warn) = loop {
             if self.stopped() {
                 return Ok(());
             }
@@ -902,21 +982,42 @@ impl Session {
                 }
             }
         };
-        if verdict == "degraded" {
-            status("Node báo tình trạng luồng tin đang suy giảm.");
-        }
+        // Degraded warning (specific warn entry when the manifest
+        // carried one, else the plain sentence) is composed into
+        // the connecting/connected statuses below so later status
+        // updates cannot overwrite it away unseen.
+        let degraded_msg: Option<String> = if verdict == "degraded" {
+            Some(degraded_warn.unwrap_or_else(|| "Node báo tình trạng luồng tin đang suy giảm.".to_string()))
+        } else {
+            None
+        };
         loop {
             if self.stopped() {
                 return Ok(());
             }
-            status(STATUS_CONNECTING);
+            match &degraded_msg {
+                Some(w) => status(&format!("{w} {STATUS_CONNECTING}")),
+                None => status(STATUS_CONNECTING),
+            }
             let mut connected_since: Option<Instant> = None;
             let outcome = {
                 let mut on_connected = || connected_since = Some(self.now());
+                // Keep the degraded warning visible in the
+                // connected status too (receive() emits
+                // STATUS_CONNECTED itself).
+                let effective_status = |s: &str| {
+                    if s == STATUS_CONNECTED {
+                        if let Some(w) = &degraded_msg {
+                            status(&format!("{w} {s}"));
+                            return;
+                        }
+                    }
+                    status(s);
+                };
                 self.receive(
                     &client,
                     on_message,
-                    &status,
+                    &effective_status,
                     &health,
                     &login,
                     &mut on_connected,

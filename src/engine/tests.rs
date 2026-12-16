@@ -301,7 +301,7 @@ fn act_send_known_non_delivery_is_not_success_and_never_retries() {
                 respond_json(stream, 200, &body.to_string());
             }));
             let s = test_session(&server.url, &temp_dir("act-nondelivery"));
-            *s.verdict.lock().unwrap() = Some("fit".into());
+            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
             let m = act_message(&s, act_event("group"));
             let result = if quoted {
                 s.send_reply_quoted(&m, "keep draft", "same-operation")
@@ -335,7 +335,7 @@ fn act_send_opaque_and_deduped_responses_remain_accepted() {
             respond_json(stream, 200, &body.to_string());
         }));
         let s = test_session(&server.url, &temp_dir("act-accepted"));
-        *s.verdict.lock().unwrap() = Some("fit".into());
+        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
         let m = act_message(&s, act_event("user"));
         s.send_reply_quoted(&m, "quoted", "quoted-operation")
             .unwrap();
@@ -447,7 +447,7 @@ fn act_uncertain_requests_are_not_automatically_retried() {
                 }
             }));
             let s = test_session(&server.url, &temp_dir("act-uncertain"));
-            *s.verdict.lock().unwrap() = Some("fit".into());
+            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
             let m = act_message(&s, act_event("user"));
             let send = || {
                 if action == "react" {
@@ -818,7 +818,7 @@ fn fields_refusal_and_119_http_and_ok_false_are_verbatim_without_auto_retry() {
                     respond_json(stream, status, &body)
                 }));
                 let s = test_session(&server.url, &temp_dir("fields-refusal"));
-                *s.verdict.lock().unwrap() = Some("fit".into());
+                *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
                 let m = act_message(&s, act_event("group"));
                 let original = m.clone();
                 let send = || {
@@ -872,7 +872,7 @@ fn fields_119_negative_tokens_keep_existing_transient_retry_contract() {
             serde_json::json!({"ok":false,"error":{"code":code,"message":message}}).to_string();
         let server = start_server(Arc::new(move |_, stream| respond_json(stream, 502, &body)));
         let s = test_session(&server.url, &temp_dir("fields-negative-119"));
-        *s.verdict.lock().unwrap() = Some("fit".into());
+        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
         let m = act_message(&s, act_event("user"));
         let err = s.send_reply(&m, "draft", "same-idem").unwrap_err();
         error_code(&err, "NODE_UNAVAILABLE");
@@ -923,6 +923,13 @@ fn fields_malformed_or_unrecognized_errors_retain_safe_fallbacks() {
             "status-qualified override"
         );
     }
+}
+
+fn manifest_fitness(verdict: &str, fitness_json: &str) -> String {
+    format!(
+        "{{\"ok\":true,\"data\":{{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{{\"envelope\":1,\"cursor\":\"packaged/1\"}},\"verdict\":\"{}\",\"fitness\":{}}}}}",
+        verdict, fitness_json
+    )
 }
 
 fn manifest(verdict: &str) -> String {
@@ -1057,7 +1064,7 @@ fn fields_http_refusals_stop_and_explicit_retry_reuses_payload() {
                 );
             }));
             let s = test_session(&server.url, &temp_dir("fields-refusal"));
-            *s.verdict.lock().unwrap() = Some("fit".into());
+            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
             let m = act_message(&s, act_event("group"));
             let send = || {
                 if quoted {
@@ -1546,6 +1553,114 @@ fn preflight_mandatory_and_contract_failures() {
 }
 
 #[test]
+fn unfit_names_failing_fitness_checks_in_vietnamese() {
+    let body = manifest_fitness("unfit", r#"[{"check":"satellite_in_sync","status":"fail","satellite":"cloud-bussync","account":"huunam","detail":"lag 37325440 bytes"}]"#);
+    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
+        respond_json(stream, 200, &body);
+    }));
+    let dir = temp_dir("unfit1");
+    let s = test_session(&server.url, &dir);
+    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
+    error_code(&err, "UNFIT");
+    let m = err.message().to_string();
+    assert!(m.contains("satellite_in_sync"), "{m}");
+    assert!(m.contains("cloud-bussync"), "{m}");
+    assert!(m.contains("huunam"), "{m}");
+    assert!(m.contains("lag 37325440 bytes"), "{m}");
+    assert!(m.contains("Đồng bộ vệ tinh"), "{m}");
+    assert!(!m.contains("unfit bus. Ask"), "{m}");
+    assert!(!m.contains("The node reports"), "{m}");
+    s.close();
+}
+
+#[test]
+fn unfit_caps_listed_fails_at_three() {
+    let fit = (0..5).map(|i| format!(r#"{{"check":"check_{}","status":"fail","detail":"d{}"}}"#, i, i)).collect::<Vec<_>>().join(",");
+    let body = manifest_fitness("unfit", &format!("[{fit}]"));
+    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
+        respond_json(stream, 200, &body);
+    }));
+    let dir = temp_dir("unfit2");
+    let s = test_session(&server.url, &dir);
+    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
+    error_code(&err, "UNFIT");
+    let m = err.message().to_string();
+    assert!(m.contains("check_0") && m.contains("check_2"), "{m}");
+    assert!(!m.contains("check_3"), "{m}");
+    assert!(m.contains("và 2 mục fail nữa"), "{m}");
+    s.close();
+}
+
+#[test]
+fn unfit_without_fitness_is_generic_vietnamese() {
+    let body = manifest("unfit");
+    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
+        respond_json(stream, 200, &body);
+    }));
+    let dir = temp_dir("unfit3");
+    let s = test_session(&server.url, &dir);
+    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
+    error_code(&err, "UNFIT");
+    let m = err.message().to_string();
+    assert!(m.contains("không kèm chi tiết"), "{m}");
+    assert!(!m.contains("Ask the node owner"), "{m}");
+    s.close();
+}
+
+#[test]
+fn unknown_verdict_message_is_vietnamese() {
+    let body = manifest("future");
+    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
+        respond_json(stream, 200, &body);
+    }));
+    let dir = temp_dir("unfit4");
+    let s = test_session(&server.url, &dir);
+    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+    let err = s.run(&mut on_msg, None, None, None).expect_err("unknown verdict must fail");
+    error_code(&err, "INCOMPATIBLE");
+    let m = err.message().to_string();
+    assert!(m.contains("không nhận diện được: future"), "{m}");
+    assert!(!m.contains("unknown bus fitness"), "{m}");
+    s.close();
+}
+
+#[test]
+fn degraded_warn_stays_visible_in_statuses_and_events_flow() {
+    let body = manifest_fitness("degraded", r#"[{"check":"satellite_in_sync","status":"warn","satellite":"cloud-bussync","detail":"lag 120 bytes"},{"check":"log_size","status":"warn","detail":"log lon"}]"#);
+    let server = start_server(std::sync::Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
+    }));
+    let dir = temp_dir("degwarn");
+    let s = std::sync::Arc::new(test_session(&server.url, &dir));
+    let statuses: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> { sc.cancel_run(); Ok(()) };
+    s.run(&mut on_msg, Some(&on_status), None, None).expect("degraded must connect");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(joined.contains("satellite_in_sync"), "warn check missing: {joined}");
+    assert!(joined.contains("cloud-bussync"), "warn satellite missing: {joined}");
+    assert!(joined.contains("lag 120 bytes"), "warn detail missing: {joined}");
+    assert!(joined.contains("và 1 cảnh báo nữa)."), "warn count missing: {joined}");
+    // The LAST connecting/connected statuses also carry the warning
+    // (not overwritten away by STATUS_CONNECTING/CONNECTED alone).
+    let last = statuses.lock().unwrap().iter().rev().find(|x| x.contains("kết nối") || x.contains("kết nối tới")).cloned().unwrap_or_default();
+    assert!(last.contains("satellite_in_sync"), "final status lost warning: {joined}");
+    s.close();
+}
+
+#[test]
 fn degraded_preflight_cached_and_prefix_preserved() {
     let preflights = Arc::new(AtomicUsize::new(0));
     let pf = preflights.clone();
@@ -2004,7 +2119,7 @@ fn send_network_retry_same_operation_and_bounded() {
     let server = start_server(Arc::new(move |_rec: &Recorded, _s: &mut TcpStream| {}));
     let dir = temp_dir("sendnet");
     let s = test_session(&server.url, &dir);
-    *s.verdict.lock().unwrap() = Some("fit".to_string());
+    *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
     let m = Message::incoming(
         "a".to_string(),
         "u".to_string(),
@@ -2053,7 +2168,7 @@ fn send_permanent_and_cancellation() {
         }));
         let dir = temp_dir("sendperm");
         let s = test_session(&server.url, &dir);
-        *s.verdict.lock().unwrap() = Some("fit".to_string());
+        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
         let m = Message::incoming(
             "a".to_string(),
             "u".to_string(),
@@ -2088,7 +2203,7 @@ fn backoff_bound_stability_and_cancel() {
     let server = start_server(Arc::new(move |_rec: &Recorded, _s: &mut TcpStream| {}));
     let dir = temp_dir("backoff");
     let s = test_session(&server.url, &dir);
-    *s.verdict.lock().unwrap() = Some("fit".to_string());
+    *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
     let delays: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let dl = delays.clone();
     *s.wait_fn.lock().unwrap() = Box::new(move |cancelled: &AtomicBool, d: Duration| {
@@ -2148,7 +2263,7 @@ fn backoff_bound_stability_and_cancel() {
     }));
     let dir2 = temp_dir("backoff2");
     let s2 = Arc::new(test_session(&server2.url, &dir2));
-    *s2.verdict.lock().unwrap() = Some("fit".to_string());
+    *s2.verdict.lock().unwrap() = Some(("fit".to_string(), None));
     let ck2 = clock.clone();
     *s2.now_fn.lock().unwrap() = Box::new(move || *ck2.lock().unwrap());
     let delays2: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));

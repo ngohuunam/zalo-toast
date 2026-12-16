@@ -1904,7 +1904,10 @@ impl NotifyApp {
                         }
                     });
                     let status_tip = status.clone();
-                    ui.text(status).truncate().tooltip(status_tip);
+                    // unfit/degraded messages name the failing checks and can
+                    // be long: wrap instead of truncate so the detail (e.g.
+                    // satellite lag) is actually readable in the window.
+                    ui.text(status).w_fill().tooltip(status_tip);
                     if !health_line.is_empty() {
                         let health_tip = health_line.clone();
                         ui.text(health_line).truncate().tooltip(health_tip);
