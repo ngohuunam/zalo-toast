@@ -1,8 +1,14 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.31** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.32** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
+
+## [0.1.32] — 2026-12-16
+
+### Fixed — nút Danh bạ bấm được thật (ghim/lọc/tự tải/Thử lại/thân hàng)
+
+- Ca thật 2026-12-16 14:44: mọi nút panel Danh bạ bấm không phản ứng. Gốc: `zone_at` kiểm `LB_GETITEMRECT == 0` trong khi thành công trả TRUE, lỗi −1 nên mọi click return im lặng; Thử lại bị chặn khi chưa cursor/endpoint; freshness gate so generation sai epoch làm trang danh bạ bị drop. Nay vùng bấm icon/thân hàng riêng, Thử lại tải trang đầu giữ dòng đang hiện (chưa kết nối hiện `Failed(NotConnected)`), endpoint conversations đã deploy canary (1.155 hội thoại thật). Kiểm chứng: Q3 6/6, lib 243/243, windows-gnu exit 0, render trạng thái bấm đã tự nhìn. Hit-test Windows thật NOT_VERIFIED.
 
 ## [0.1.31] — 2026-12-16
 
