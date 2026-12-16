@@ -1,15 +1,17 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.27** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.28** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
-## Unreleased — filterui-g
+## [0.1.28] — 2026-12-16
+
+### Changed — filterui-g
 
 ### Changed — lấp khoảng trống chết nửa phải các thẻ Cài đặt (filterui-g)
 
 - Lệnh owner 2026-12-15 23:51 (screenshot khoanh đỏ 3 vùng trống nửa phải thẻ Kết nối/Cập nhật/Hiển thị): "mấy chỗ trống này chừa cho ai??? sao ko đẩy btn, input lên". Giữ 1 cột dọc 720px + input ghép 2 ô/hàng của filterui-f, KHÔNG chia cửa sổ 2 cột; đẩy nút/input/trạng thái dàn hết bề rộng thẻ và gộp các control liên quan lên cùng hàng: thẻ Lọc — checkbox Lọc thông báo trái, "N tin bị lọc" đẩy mép phải cùng hàng (spacer); thẻ Kết nối — checkbox Cho phép HTTP riêng trái + Lưu .env/Nạp .env dàn phần còn lại cùng hàng, Kết nối/Ngắt kết nối/Quét QR (+Đóng panel QR khi có) một hàng 3 nút w_fill, dòng trạng thái/.env trọn hàng truncate+tooltip; thẻ Cập nhật — Kiểm tra cập nhật/Cập nhật 2 nút w_fill dàn ngang; thẻ Hiển thị — Chuyển màn hình thông báo/Thử thông báo/Ẩn vào khay một hàng 3 nút w_fill (trước là 2 hàng ngắn lệch trái).
 - Thẻ co ôm nội dung: đo cùng cách scan hàng pixel (alpha>0 và max RGB>0) trên canvas 720x1600 — filterui-c đóng băng 1327px (hàng 21–1347), filterui-f 971px bật/933px tắt (hàng 19–989/19–951), filterui-g 843px bật/805px tắt (hàng 19–861/19–823); giảm thêm 128px so f cùng bề ngang. Cửa sổ thật thu từ 720x1050 xuống **720x920** (tối thiểu 430x500, cuộn khi thu nhỏ): ~880px nội dung gồm padding chứa trọn ở mặc định gồm cả thẻ Danh bạ khi có dữ liệu headroom; giữ rộng 720px vì nội dung thật (input dài + hàng 3 nút) cần bề ngang này, thu hẹp nữa sẽ cắt nhãn nút 3 hàng. Render tươi `results/filterui-g-render-filter-on.png`/`filterui-g-render-filter-off.png` (canvas 720x1600 như mốc f/c để đo cùng cách); save_render guard nay chỉ cho phép `filterui-g-*`, PNG c/d/e/f không đổi sha256.
 
-## Unreleased — filterui-f
+### filterui-f
 
 ### Changed — cửa sổ Cài đặt 1 cột dọc, input ghép 2 ô/hàng (filterui-f)
 
@@ -17,7 +19,7 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 - Chiều cao cửa sổ 1050px (tối thiểu 430×500, cuộn khi thu nhỏ): đo cùng cách scan hàng có nội dung trên canvas 720×1600, nội dung filterui-c đóng băng 1327px (hàng 21–1347); bố cục f nội dung 971px khi lọc bật (hàng 19–989) / 933px khi lọc tắt (hàng 19–951) — cửa sổ 720×1050 chứa trọn không cần cuộn ở kích thước mặc định.
 - Nhãn ngắn + tooltip/placeholder như filterui-d/e giữ nguyên (bỏ đoạn giải thích dài, dòng CPUI/Rust native). Không đổi chức năng/logic: mọi control cũ còn đủ (chip tên/nhóm/ID/account/Xoá, legacy @pin, 3 ô lọc, Lưu/Nạp .env, Kết nối/Ngắt, Kiểm tra/Cập nhật, Chuyển màn hình/Thử thông báo/Ẩn vào khay).
 
-## Unreleased — filterui-d
+### filterui-d
 
 ### Changed — cửa sổ Cài đặt 2 cột, bớt text thừa (filterui-d)
 
@@ -25,14 +27,14 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 - Bỏ các đoạn giải thích dài trong thân cửa sổ (giải thích AND của bộ lọc, các dòng .env/token, dòng CPUI/Rust native, dòng đóng cửa sổ chạy nền); chi tiết chuyển thành tooltip (hover chuột) hoặc placeholder trong ô nhập. Nhãn rút gọn: "Từ khóa", "Hội thoại/nhóm", "Tài khoản", "Bearer token", "Cho phép HTTP riêng", "Quét QR". Dòng trạng thái kết nối tiếng Việt và dòng "N tin bị lọc" giữ nguyên dạng ngắn.
 - Không đổi chức năng/logic: mọi control cũ còn đủ (chip tên/nhóm/ID/account/Xoá, legacy @pin, 3 ô lọc, Lưu/Nạp .env, Kết nối/Ngắt, Kiểm tra/Cập nhật, Chuyển màn hình/Thử thông báo/Ẩn vào khay).
 
-## Unreleased — filterui-c
+### filterui-c
 
 ### Fixed — chip hội thoại đọc được + câu im lặng tiếng Việt (filterui-c)
 
 - Chip bộ chọn hội thoại ở cửa sổ cài đặt giờ hiện tên hội thoại làm chính khi đã chọn từ **Danh bạ** (lưu riêng trong trường `selected_name`, không vào ô **Từ khóa**), ID làm phụ và nhãn `nhóm`/`cá nhân`: "Chỉ hội thoại: <tên> (nhóm · ID <ID> — <account>)". Chọn từ danh bạ giữ tên; lưu/nạp `.env` giữ tên cùng bộ chọn. `.env` cũ dạng `@pin:` (không có tên) nạp thành chip hiện ID chính + nhãn nhóm/cá nhân. Bấm **Xoá** xoá cả tên và nhãn.
 - Câu trạng thái "The event stream went silent — reconnecting." Việt hoá thành "Luồng sự kiện đã im lặng — app đang kết nối lại." Cùng họ trạng thái luồng tin còn lại cũng sang tiếng Việt: "Đang kết nối tới luồng tin của node…", "Đã kết nối tới luồng tin của node.", "Kết nối bị gián đoạn — app đang kết nối lại…", "Node báo tình trạng luồng tin đang suy giảm." Cơ chế reconnect giữ nguyên.
 
-## Unreleased — filterui-b
+### filterui-b
 
 ### Fixed — ô lọc rò mã @pin (filterui-b)
 
@@ -42,7 +44,7 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 - Nhãn ô lọc ngắn hơn: "Từ khóa (khớp chuỗi con, không phân biệt hoa/thường)", "Cuộc trò chuyện / nhóm — ID hoặc tên", "Tài khoản Zalo (để trống = mọi tài khoản)".
 - Hành vi lọc (AND các chiều, substring không phân biệt hoa/thường, khớp bất kỳ tin trong thẻ) không đổi ngoài việc tách bộ chọn hội thoại khỏi trường từ khóa.
 
-## [Unreleased]
+### Danh bạ B + thẻ mờ
 
 ### Added — danh bạ toàn bộ từ node (contacts-f)
 
