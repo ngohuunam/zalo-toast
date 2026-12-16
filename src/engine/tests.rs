@@ -1661,6 +1661,74 @@ fn degraded_warn_stays_visible_in_statuses_and_events_flow() {
 }
 
 #[test]
+fn degraded_groups_failed_cdn_and_buffered_samples_separately() {
+    // Real case 2026-12-16: 19 failed are CDN load errors
+    // (SIZE_MISMATCH / HTTP 400 / HTTP 404 / transport), 6 buffered
+    // carry the TOO_LARGE sample. The warning must pair each group
+    // with its OWN sample; TOO_LARGE must never read as the failed
+    // group's sample.
+    let cdn = [
+        "SIZE_MISMATCH expected=102400 got=90112 ref=img-1",
+        "HTTP 400 ref=img-2",
+        "HTTP 404 ref=img-3",
+        "transport error: connection reset by peer ref=img-4",
+    ];
+    let mut fitness: Vec<Value> = (0..19)
+        .map(|i| {
+            serde_json::json!({"check": "media_cdn_failed", "status": "warn",
+                   "detail": cdn[i % cdn.len()]})
+        })
+        .collect();
+    fitness.extend((0..6).map(|i| {
+        if i == 0 {
+            serde_json::json!({"check": "media_buffered", "status": "warn",
+                   "detail": "TOO_LARGE size=52428800 limit=33554432 ref=img-2"})
+        } else {
+            serde_json::json!({"check": "media_buffered", "status": "warn",
+                   "detail": format!("TOO_LARGE ref=img-b{i}")})
+        }
+    }));
+    // Buffered first in the array on purpose: output order must not
+    // let the buffered sample lead or leak into the failed group.
+    fitness.rotate_left(19);
+    let data = serde_json::json!({"fitness": fitness});
+    let warning = degraded_warning(&data).expect("warn entries");
+    assert_eq!(
+        warning,
+        "Node báo tình trạng luồng tin đang suy giảm — failed: media_cdn_failed: SIZE_MISMATCH expected=102400 got=90112 ref=img-1 (19 mục); buffered: media_buffered: TOO_LARGE size=52428800 limit=33554432 ref=img-2 (6 mục)."
+    );
+    let (failed_part, buffered_part) = warning.split_once("; buffered:").unwrap();
+    assert!(failed_part.contains("SIZE_MISMATCH"), "{warning}");
+    assert!(!failed_part.contains("TOO_LARGE"), "buffered sample leaked into failed group: {warning}");
+    assert!(buffered_part.contains("TOO_LARGE"), "{warning}");
+}
+
+#[test]
+fn degraded_group_without_own_sample_shows_count_only() {
+    let data = serde_json::json!({"fitness": [
+        {"check": "media_cdn_failed", "status": "warn"},
+        {"check": "media_cdn_failed", "status": "warn"},
+        {"check": "media_buffered", "status": "warn", "detail": "TOO_LARGE ref=img-2"},
+    ]});
+    let warning = degraded_warning(&data).expect("warn entries");
+    assert_eq!(
+        warning,
+        "Node báo tình trạng luồng tin đang suy giảm — failed (2 mục, chưa có mẫu riêng); buffered: media_buffered: TOO_LARGE ref=img-2 (1 mục)."
+    );
+}
+
+#[test]
+fn degraded_without_group_keeps_original_wording_verbatim() {
+    let data = serde_json::json!({"fitness": [
+        {"check": "satellite_in_sync", "status": "warn", "satellite": "cloud-bussync", "detail": "lag 120 bytes"},
+        {"check": "log_size", "status": "warn", "detail": "log lon"},
+    ]});
+    assert_eq!(
+        degraded_warning(&data).as_deref(),
+        Some("Node báo tình trạng luồng tin đang suy giảm — Đồng bộ vệ tinh (satellite_in_sync), vệ tinh cloud-bussync: lag 120 bytes (và 1 cảnh báo nữa).")
+    );
+}
+#[test]
 fn degraded_preflight_cached_and_prefix_preserved() {
     let preflights = Arc::new(AtomicUsize::new(0));
     let pf = preflights.clone();

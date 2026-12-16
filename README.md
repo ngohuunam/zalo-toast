@@ -10,7 +10,7 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 
 ## Tính năng
 
-- **Bus unfit/degraded**: cửa sổ cài đặt hiện tiếng Việt nêu cụ thể mục fitness fail/warn từ manifest (tên check, vệ tinh/tài khoản, detail); degraded có warn vẫn kết nối và cảnh báo không bị trạng thái kết nối ghi đè mất.
+- **Bus unfit/degraded**: cửa sổ cài đặt hiện tiếng Việt nêu cụ thể mục fitness fail/warn từ manifest (tên check, vệ tinh/tài khoản, detail); degraded có warn vẫn kết nối và cảnh báo không bị trạng thái kết nối ghi đè mất. **DEGRADED-A (Unreleased):** cảnh báo degraded liệt kê warn THEO NHÓM (`failed`/`buffered`/nhóm khác) kèm count + mẫu `detail` riêng từng nhóm — không gắn mẫu nhóm này cho nhóm khác; nhóm thiếu mẫu riêng chỉ hiện count "chưa có mẫu riêng"; warn không suy được nhóm giữ nguyên văn cũ. Ca thật 19 failed CDN + 6 buffered `TOO_LARGE` nay hiện đúng nhóm (xem SPEC.md mục DEGRADED-A + `results/degraded-a-render-degraded.png`).
 
 - **Toast thời gian thực**: popup neo góc dưới-phải vùng làm việc của màn hình đã chọn, tối đa **5 thẻ hội thoại** + bộ đếm thẻ tràn, nền trong suốt theo pixel, không cướp focus khi tin đến.
 - **Gom theo hội thoại, giữ lịch sử**: tin cùng tài khoản / Conversation ID / loại user-group và provenance cập nhật một thẻ, không gom theo tên người gửi. Giữ nháp, focus và trạng thái mở rộng; chặn replay cùng message ID khác rỗng trong thẻ đang mở. Thẻ thu gọn mặc định hiện khoảng 5 preview mới nhất, tối đa 3 dòng đã wrap mỗi tin và dấu `...` nếu còn nội dung; cuộn lên xem tin cũ. Mở rộng để đọc đủ và soạn trả lời. Lịch sử ở RAM, không bị cắt theo viewport.
@@ -35,6 +35,7 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 4. Khi ô trên không được chọn, bấm một dòng để bật **Lọc thông báo**. Ứng dụng chọn chính xác hội thoại đã chọn (account + ID hội thoại + loại cá nhân/nhóm) và hiện chip đọc được **"Chỉ hội thoại: <tên> (nhóm/cá nhân · ID <ID> — <account>)"** kèm nút **Xoá** ở cửa sổ cài đặt; khi chưa biết tên (nạp từ `.env` cũ `@pin:`) chip hiện ID chính kèm nhãn nhóm/cá nhân. Tên hội thoại lưu riêng, không ghi vào ô Từ khóa; ô Từ khóa chỉ hiện từ khóa do user nhập, không chứa mã nội bộ. Thao tác này không ghim thẻ. Bấm **Xoá** để trở về lọc theo chuỗi con không phân biệt hoa/thường. .env cũ chứa mã `@pin:` trong ô từ khóa được nạp tự động thành bộ chọn hội thoại (ô từ khóa trống), lưu lại không ghi `@pin:` vào trường từ khóa. Để tắt, bỏ chọn **Lọc thông báo** trong cửa sổ chính hoặc bấm **Lọc: N — tắt** khi có tin bị lọc.
 
 - Panel Danh bạ bố cục B (contacts-g): ghim lên đầu bằng icon ghim trên hàng, lọc/tự tải cũng bật/tắt ngay trên hàng (icon sáng = bật); tìm kiếm lọc cả ghim lẫn gần đây; cuộn cuối tự nạp trang kế; lỗi tải có nút Thử lại. Trên thẻ ghim, dòng tin cuối nằm trọn phía trên hàng icon (contacts-h).
+- Mở Danh bạ từ khay an toàn ở mọi trạng thái (traycrash-a): chưa kết nối hiện "Chưa kết nối node" kèm Thử lại; node chưa có endpoint hiện "Node chưa có danh bạ"; avatar lỗi/chậm hiện chữ cái đầu thay vì treo bảng. Đóng/mở lặp không rò cửa sổ, app không tắt. GUI Windows thật chờ owner kiểm chứng sau release.
 
 ### Ghim và lọc toast — Unreleased (pinfilter-a)
 
@@ -101,11 +102,12 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cách dùng
 
-1. Cửa sổ cài đặt gồm 1 cột dọc: **Danh bạ/Lọc thông báo/Kết nối/Cập nhật/Hiển thị** xếp dọc; ô nhập ngắn ghép 2 ô trên một hàng (Từ khóa + Tài khoản; Account ID + Conversation ID), ô dài (địa chỉ node, Bearer token) chiếm trọn hàng; hàng nút và trạng thái dàn hết bề rộng thẻ (Kết nối/Ngắt kết nối/Quét QR một hàng; Cập nhật 2 nút dàn ngang; Hiển thị 3 nút một hàng; số tin bị lọc đẩy mép phải cùng hàng checkbox Lọc) nên không còn khoảng trống chết nửa phải; rê chuột lên nhãn/ô sẽ thấy chú thích chi tiết. Nhập **địa chỉ node**, **Bearer token** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
+1. Cửa sổ cài đặt gồm 1 cột dọc: **Danh bạ/Lọc thông báo/Kết nối/Cập nhật/Hiển thị** xếp dọc; ô nhập ngắn ghép 2 ô trên một hàng (Từ khóa + Tài khoản; Account ID + Conversation ID), ô dài (địa chỉ node, Bearer token) chiếm trọn hàng; hàng nút và trạng thái dàn hết bề rộng thẻ (Kết nối/Ngắt kết nối/Quét QR một hàng; Cập nhật 3 nút dàn ngang (thêm Nhật ký thay đổi); Hiển thị 3 nút một hàng; số tin bị lọc đẩy mép phải cùng hàng checkbox Lọc) nên không còn khoảng trống chết nửa phải; rê chuột lên nhãn/ô sẽ thấy chú thích chi tiết. Nhập **địa chỉ node**, **Bearer token** và Account ID / Conversation ID nếu muốn lọc; nhấn **Kết nối**. App kiểm tra manifest trước khi mở SSE.
 2. Tin đến bật thẻ thu gọn; cuộn đọc lịch sử, bấm nội dung để mở rộng, trả lời/react/trích dẫn. **Thu gọn** giữ nháp. HTTP thành công chỉ có nghĩa node nhận yêu cầu, không chứng minh giao tận người nhận.
 3. **Thử thông báo** tạo demo cục bộ. **Tắt hết** xóa các thẻ không gửi tin, nháp tương ứng và bộ đếm tràn. Ứng dụng giữ lại cảnh báo và các thẻ đang gửi cùng ảnh của chúng. Với các thẻ bị tắt, ứng dụng hủy ảnh đang chờ tải và bỏ qua kết quả tải về muộn. Ảnh đã lưu vẫn nằm trong cache theo giới hạn 32 MiB. Cửa sổ xem ảnh lớn vẫn mở. Sau khi tắt các thẻ hoặc đóng popup, bạn vẫn nhận được tin mới và ảnh được tải theo tùy chọn của từng hội thoại.
 4. **Chuyển màn hình thông báo** trên form hoặc menu khay đổi màn hình mà không xóa thẻ. Bấm **Lưu .env** để nhớ lựa chọn.
-5. Đóng cửa sổ chính / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; chuột phải → **Thoát** để dừng hẳn. Version trên form/title/menu lấy từ `CARGO_PKG_VERSION`.
+5. **Nhật ký thay đổi** (nút cùng hàng Kiểm tra cập nhật/Cập nhật trong thẻ Cập nhật, hoặc mục cùng tên ở menu khay) mở panel xem CHANGELOG nhúng trong binary, cuộn được, đóng bằng ×/Esc; sau cập nhật panel tự hiện đúng 1 lần ở lần khởi động đầu (version đã xem lưu bền trong `.env` cạnh exe).
+6. Đóng cửa sổ chính / **Ẩn vào khay** để chạy nền; nhấp đúp biểu tượng khay để mở lại; chuột phải → **Thoát** để dừng hẳn. Version trên form/title/menu lấy từ `CARGO_PKG_VERSION`.
 
 ### Tự tải ảnh theo hội thoại
 

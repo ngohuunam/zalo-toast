@@ -145,3 +145,16 @@ fn resolves_next_to_executable_not_working_directory() {
         Some(PathBuf::from("deploy/.env"))
     );
 }
+
+#[test]
+fn changelog_seen_roundtrip_and_old_file_without_key_loads() {
+    let temp = Temp::new();
+    // Old .env without the new key still loads (default empty).
+    fs::write(temp.path(), "ZRUST_NOTIFY_NODE_URL=\"http://127.0.0.1:8790\"\n").unwrap();
+    let loaded = load(&temp.path()).unwrap().unwrap();
+    assert_eq!(loaded.changelog_seen_version, "");
+    let mut s = Settings::default();
+    s.changelog_seen_version = "0.1.29".into();
+    save(&temp.path(), &s).unwrap();
+    assert_eq!(load(&temp.path()).unwrap().unwrap().changelog_seen_version, "0.1.29");
+}

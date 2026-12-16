@@ -25,6 +25,7 @@ use zrust_notify_cpui::engine::{
 };
 use zrust_notify_cpui::settings::{self, Settings};
 use zrust_notify_cpui::update::{self, UpdateEvent};
+use zrust_notify_cpui::changelog;
 
 use crate::tray;
 use crate::winutil;
@@ -43,6 +44,7 @@ pub enum AppMsg {
     ShortcutPopup,
     TrayDemo,
     TrayCheckUpdate,
+    TrayChangelog,
     InstallUpdate,
     TrayNextMonitor,
     TrayQuit,
@@ -382,6 +384,16 @@ fn image_viewer_ui(ui: &mut Ui<'_>) {
             }
         });
     }
+}
+
+fn changelog_window() -> Window { Window::named("toast-changelog") }
+
+fn changelog_options() -> Options {
+    Options::new("Nhật ký thay đổi — Zalo Toast")
+        .size(720.0, 760.0)
+        .min_size(430.0, 420.0)
+        .appearance(Appearance::Dark)
+        .themes(dark_theme(), dark_theme())
 }
 
 fn popup_window() -> Window {
@@ -736,7 +748,9 @@ pub struct NotifyApp {
     bus: Arc<Bus>,
     desktop_tray: Option<tray::DesktopTray>,
     contacts: Arc<Mutex<Directory>>,
-    #[cfg(windows)]
+    // Unconditional (traycrash-a): the real Win32 panel thread on Windows,
+    // the headless stub Panel in tests/toast_headless.rs on Linux, so the
+    // tray-open path is replayable offscreen without a desktop.
     contacts_panel: crate::contacts_panel::Panel,
     instance: Option<cpui_desktop::SingleInstance>,
     shortcuts: Option<cpui_desktop::GlobalShortcuts>,
@@ -828,6 +842,10 @@ pub struct NotifyApp {
     tray_ready: bool,
     demo_on_start: bool,
     tray_mode: bool,
+    changelog_seen: String,
+    changelog_auto_done: bool,
+    changelog_scroll_pending: bool,
+    changelog_scroll_frames: u8,
 }
 
 impl NotifyApp {
@@ -948,6 +966,7 @@ impl NotifyApp {
             monitor: self.monitor.clone(),
             pinned_conversations: self.popup_mgr.pinned_conversations(),
             toast_filter: self.popup_mgr.filter(),
+            changelog_seen_version: self.changelog_seen.clone(),
         }
     }
 
@@ -960,6 +979,7 @@ impl NotifyApp {
         self.thread = settings.thread;
         self.trust_http = settings.trust_http;
         self.monitor = settings.monitor;
+        self.changelog_seen = settings.changelog_seen_version.clone();
     }
 
     fn save_settings(&mut self) {
@@ -1013,6 +1033,36 @@ impl NotifyApp {
             Err(message) => self.settings_status = message.to_string(),
         }
         false
+    }
+
+    fn mark_changelog_seen(&mut self) {
+        // Persist seen=current; on failure keep in-memory seen=current so
+        // this session never loops auto-open (brief: no crash/loop).
+        self.changelog_seen = env!("CARGO_PKG_VERSION").to_string();
+        if let Some(path) = &self.env_path {
+            let mut saved = settings::load(path).unwrap_or_default().unwrap_or_default();
+            saved.changelog_seen_version = self.changelog_seen.clone();
+            // Preserve on-disk credentials/prefs: only overwrite seen key fields
+            // that load/save round-trip; other form edits are not implicit-saved.
+            if let Err(e) = settings::save(path, &saved) {
+                self.settings_status = format!("Đã hiện nhật ký thay đổi; chưa lưu được version đã xem: {e}");
+            }
+        }
+    }
+
+    fn maybe_auto_show_changelog(&mut self, app: &mut AppControl<'_>) {
+        if self.changelog_auto_done { return; }
+        self.changelog_auto_done = true;
+        if changelog::should_auto_show(&self.changelog_seen, env!("CARGO_PKG_VERSION")) {
+            self.mark_changelog_seen();
+            self.changelog_scroll_pending = true;
+            app.open_window(changelog_window(), changelog_options());
+        }
+    }
+
+    fn open_changelog(&mut self, app: &mut AppControl<'_>) {
+        self.changelog_scroll_pending = true;
+        app.open_window(changelog_window(), changelog_options());
     }
 
     fn load_startup_settings(&mut self) {
@@ -1268,6 +1318,22 @@ impl NotifyApp {
     /// on the app thread, so page application never emits a toast.
     fn load_contacts_directory(&self) {
         let Some(session) = self.session.clone() else {
+            // Not connected: record a failed load so the panel shows the
+            // "Chưa kết nối node" error state (with retry) instead of
+            // spinning on "Đang tải danh bạ…" forever. App stays alive.
+            let generation = self.epoch;
+            self.contacts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .start_load(generation, &self.account);
+            self.contacts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fail_load(
+                    generation,
+                    &self.account,
+                    zrust_notify_cpui::contacts::LoadErrorKind::NotConnected,
+                );
             return;
         };
         let generation = self.epoch;
@@ -1465,6 +1531,7 @@ impl App for NotifyApp {
             app.open_window(Window::MAIN, main_options());
         }
         if first_update {
+            self.maybe_auto_show_changelog(app);
             start_update_check(self.bus.clone());
         }
         let mut summon_popup = false;
@@ -1565,6 +1632,7 @@ impl App for NotifyApp {
                     app.open_window(Window::MAIN, main_options());
                     start_update_check(self.bus.clone());
                 }
+                AppMsg::TrayChangelog => self.open_changelog(app),
                 AppMsg::InstallUpdate => {
                     if let Some(release) = self.pending_update.clone() {
                         start_update_install(self.bus.clone(), release);
@@ -1696,6 +1764,9 @@ impl App for NotifyApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == changelog_window() {
+            self.changelog_scroll_pending = false;
+        }
         if window == image_window() {
             TOAST_IMAGES.with(|images| images.borrow_mut().close_viewer());
         }
@@ -1720,6 +1791,8 @@ impl App for NotifyApp {
             self.popup_ui(ui);
         } else if ui.window() == image_window() {
             image_viewer_ui(ui);
+        } else if ui.window() == changelog_window() {
+            self.changelog_ui(ui);
         } else {
             self.main_ui(ui);
         }
@@ -1751,6 +1824,7 @@ impl NotifyApp {
         let mut next_monitor = false;
         let mut check_update = false;
         let mut install_update = false;
+        let mut open_changelog = false;
         let mut qr_login = false;
         let mut close_login = false;
         let login_view = self.login_panel.as_ref().map(|p| {
@@ -1950,6 +2024,9 @@ impl NotifyApp {
                         {
                             install_update = true;
                         }
+                        if ui.button("Nhật ký thay đổi").w_fill().disabled(updating).clicked() {
+                            open_changelog = true;
+                        }
                     });
                 });
                 ui.card().w_fill().p(12.0).gap(8.0).children(|ui| {
@@ -2000,6 +2077,11 @@ impl NotifyApp {
         if install_update {
             self.bus.push(AppMsg::InstallUpdate);
         }
+        if open_changelog {
+            // main_ui has no AppControl; open via ui directly.
+            self.changelog_scroll_pending = true;
+            ui.open_window(changelog_window(), changelog_options());
+        }
         if next_monitor {
             self.next_monitor();
         }
@@ -2025,6 +2107,67 @@ impl NotifyApp {
         if hide {
             ui.close_window();
         }
+    }
+
+    fn changelog_ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.input().keys.contains(&cpui::Key::Escape) {
+            ui.close_window();
+            return;
+        }
+        let current = env!("CARGO_PKG_VERSION");
+        let sections = changelog::embedded_sections();
+        let mut close = false;
+        let mut current_resp: Option<cpui::Response> = None;
+        ui.column().w_fill().h_fill().p(16.0).gap(10.0).children(|ui| {
+            ui.row().w_fill().gap(8.0).children(|ui| {
+                ui.heading(format!("Nhật ký thay đổi — phiên bản {current}")).w_fill();
+                if ui.button("×").tooltip("Đóng (Esc)").clicked() { close = true; }
+            });
+            let (_, scroll_area) = ui.scroll().w_fill().h_fill().children_with_response(|ui| {
+                for sec in &sections {
+                    let is_current = sec.version == current;
+                    let title = if sec.date.is_empty() {
+                        format!("[{}]", sec.version)
+                    } else {
+                        format!("[{}] — {}", sec.version, sec.date)
+                    };
+                    if is_current {
+                        let (_, card_resp) = ui.card().w_fill().p(10.0).gap(6.0).children_with_response(|ui| {
+                            ui.text("Phiên bản hiện tại").font_medium();
+                            let resp = ui.heading(title.clone()).response();
+                            let _ = &resp;
+                            for line in &sec.lines {
+                                if line.is_empty() { ui.text(" "); } else { ui.text(line.clone()).w_fill(); }
+                            }
+                        });
+                        if self.changelog_scroll_pending { ui.scroll_into_view(&card_resp); }
+                        if current_resp.is_none() { current_resp = Some(card_resp); }
+                    } else {
+                        ui.heading(title.clone());
+                        for line in &sec.lines {
+                            if line.is_empty() { ui.text(" "); } else { ui.text(line.clone()).w_fill(); }
+                        }
+                    }
+                }
+            });
+            if self.changelog_scroll_pending {
+                ui.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            if self.changelog_scroll_pending && self.changelog_scroll_frames < 8 {
+                if let Some(resp) = &current_resp {
+                    ui.scroll_into_view(resp);
+                    // Fallback via real API: offset = heading's laid-out y (previous layout).
+                    let y = resp.rect().y;
+                    if y > 0.0 { ui.set_scroll_offset(&scroll_area, y); }
+                }
+                self.changelog_scroll_frames += 1;
+                if self.changelog_scroll_frames >= 8 {
+                    self.changelog_scroll_pending = false;
+                    self.changelog_scroll_frames = 0;
+                }
+            }
+        });
+        if close { ui.close_window(); }
     }
 
     fn popup_ui(&mut self, ui: &mut Ui<'_>) {
@@ -4182,7 +4325,6 @@ pub fn run() {
         bus,
         desktop_tray: tray_result.ok(),
         contacts: Arc::default(),
-        #[cfg(windows)]
         contacts_panel: Default::default(),
         instance,
         shortcuts: None,
@@ -4247,6 +4389,10 @@ pub fn run() {
         tray_ready,
         demo_on_start: demo,
         tray_mode,
+        changelog_seen: String::new(),
+        changelog_auto_done: false,
+        changelog_scroll_pending: false,
+        changelog_scroll_frames: 0,
     };
     app.load_startup_settings();
     match cpui_desktop::GlobalShortcuts::new("com.deeix.zalo-toast") {

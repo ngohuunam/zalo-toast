@@ -96,7 +96,11 @@ impl Panel {
         on_filter: Select,
     ) -> Result<(), String> {
         // Legacy entry kept for callers not yet migrated: filter-callback
-        // doubles as toggle; full wiring uses open_full.
+        // doubles as toggle; full wiring uses AppMsg::Contacts → open_full.
+        // NOTE (traycrash-a): this stays #[cfg(windows)]-only via the module;
+        // the headless harness compiles a stub Panel, so regression tests
+        // drive AppMsg::LoadContacts/ContactsPage instead (see
+        // src/app/tests.rs traycrash tests).
         let on_toggle: Toggle = Arc::new(move |c, k| if k == ToggleKind::Filter { on_filter(c) });
         self.open_full(directory, on_select, on_toggle, Arc::new(|| {}))
     }
@@ -108,6 +112,9 @@ impl Panel {
         on_toggle: Toggle,
         on_retry: Retry,
     ) -> Result<(), String> {
+        // Never leak a second window/pump: opening while a worker pump is
+        // already alive reuses it. If that pump died, it is joined
+        // (bounded) and a fresh one is created below.
         let source = Source {
             directory,
             on_select,
@@ -124,10 +131,17 @@ impl Panel {
                 self.worker = Some(worker);
                 return Ok(());
             }
-            return worker.finish().and(Err("Cửa sổ danh bạ đã đóng".into()));
+            // Worker thread is gone (it exited early or panicked): join it
+            // bounded and report the failure instead of letting the error
+            // vanish or the app thread hang forever.
+            let joined = worker.finish();
+            match joined {
+                Ok(()) => return Err("Cửa sổ danh bạ đã đóng".into()),
+                Err(e) => return Err(format!("Luồng danh bạ trước đó đã chết: {e}")),
+            }
         }
         let (tx, rx) = mpsc::channel();
-        let (ready, _started) = mpsc::channel::<()>();
+        let (ready, started_rx) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("contacts-panel".into())
             .spawn(move || unsafe {
@@ -138,17 +152,51 @@ impl Panel {
             })
             .map_err(|e| e.to_string())?;
         let worker = Worker { reopen: tx, thread };
-        // NOTE: ready channel is signalled after show(); wait briefly via
-        // started pattern kept simple: recv with the worker still owned.
-        self.worker = Some(worker);
-        Ok(())
+        // Wait (bounded) until the window really exists and is shown. The
+        // receiver MUST stay alive until then: dropping it silently killed
+        // the worker right after show() (ready.send error → early return →
+        // window destroyed), so the panel could never stay open.
+        match started_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(()) => {
+                self.worker = Some(worker);
+                Ok(())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Thread died before/without showing: surface its error and
+                // keep the app alive (status line in NotifyApp, no panic).
+                let error = worker.finish().err().unwrap_or_else(|| "khởi tạo cửa sổ danh bạ thất bại".to_string());
+                Err(format!("Không mở được cửa sổ danh bạ: {error}"))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Slow first paint only; keep the worker and let it finish
+                // showing in the background instead of joining forever.
+                self.worker = Some(worker);
+                Ok(())
+            }
+        }
     }
 }
 
 impl Worker {
     fn finish(self) -> Result<(), String> {
         drop(self.reopen);
-        self.thread.join().map_err(|_| "Luồng danh bạ bị lỗi".to_string())?
+        // Bounded wait: a stalled worker (e.g. blocked on a slow card
+        // fetch) must never hang the app thread forever on close/reopen.
+        // The thread is detached on timeout; Drop for Window cleans up
+        // whenever it eventually unwinds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if self.thread.is_finished() { break; }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("Danh bạ: luồng panel chưa dừng sau 5 giây, tách khỏi luồng chính");
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match self.thread.join() {
+            Ok(result) => result,
+            Err(_) => Err("Luồng danh bạ bị lỗi".to_string()),
+        }
     }
 }
 
@@ -380,7 +428,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 impl Window {
-    unsafe fn create(source: Source) -> Result<Self, String> {
+    unsafe fn create(source: Source) -> Result<Box<Self>, String> {
         let class = wide("ZrustNotify.Contacts.v2");
         let instance = GetModuleHandleW(null_mut());
         if instance.is_null() { return Err(last_error("GetModuleHandleW")); }
@@ -403,8 +451,12 @@ impl Window {
             WS_POPUP | WS_CLIPCHILDREN, 0, 0, 0, 0, null_mut(), null_mut(), instance, null_mut(),
         );
         if hwnd.is_null() { return Err(last_error("CreateWindowExW (danh bạ)")); }
-        // self_ptr wired after construction via GWLP_USERDATA below.
-        let mut ui = Self {
+        // Wire GWLP_USERDATA before any child control or timer can fire a
+        // message at this window. The pointer must target the heap box,
+        // NOT `&mut ui` on this stack frame: `create` returns `ui` by value,
+        // so a stack address becomes dangling the moment the caller moves
+        // it (wndproc would then dereference freed stack memory).
+        let mut ui = Box::new(Self {
             hwnd, header: null_mut(), search: null_mut(), list: null_mut(), tooltip: null_mut(),
             source, rows: Vec::new(), row_contacts: Vec::new(), view_sig: String::new(),
             dock: Dock::default(), start: Instant::now(), anchor: POINT { x: 0, y: 0 },
@@ -414,8 +466,8 @@ impl Window {
             bg_brush: CreateSolidBrush(C_BG), card_brush: CreateSolidBrush(C_CARD),
             card2_brush: CreateSolidBrush(C_CARD2), border_brush: CreateSolidBrush(C_BORDER),
             teal_brush: CreateSolidBrush(C_TEAL), sel_brush: CreateSolidBrush(C_SEL),
-        };
-        ui.self_ptr = &mut ui as *mut Window;
+        });
+        ui.self_ptr = &mut *ui as *mut Window;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ui.self_ptr as isize);
         let child = |class: &str, title: &str, id: usize, style: u32| -> Result<HWND, String> {
             let control = CreateWindowExW(0, wide(class).as_ptr(), wide(title).as_ptr(),
@@ -448,6 +500,8 @@ impl Window {
             SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 320);
         }
         if SetTimer(hwnd, TIMER, 16, None) == 0 { return Err(last_error("SetTimer")); }
+        // Return the box itself (never move the Window out): GWLP_USERDATA
+        // points at this heap allocation for the window's whole lifetime.
         Ok(ui)
     }
 
@@ -704,7 +758,9 @@ impl Window {
         if GetCursorPos(&mut self.anchor) == 0 { return Err(last_error("GetCursorPos")); }
         self.dock.open(self.start.elapsed().as_millis() as u64);
         if let Some(on_open) = &self.source.on_open { on_open(); }
-        self.refresh()?;
+        // A failed first refresh (e.g. directory lock poisoned) must not
+        // abort showing the window: log it, show anyway, tick retries.
+        if let Err(e) = self.refresh() { eprintln!("Danh bạ: {e}"); }
         self.tick()?;
         ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         Ok(())
@@ -724,14 +780,29 @@ impl Window {
                         Ok(source) => { self.source = source; self.show()?; }
                         Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                         Err(mpsc::TryRecvError::Empty) => {
-                            self.tick()?;
+                            // Transient Win32 hiccups (monitor change,
+                            // redraw) must not kill the panel thread and
+                            // take the whole app with it: log + retry.
+                            if let Err(e) = self.tick() { eprintln!("Danh bạ: {e}"); }
                             self.update_tooltip();
                         }
                     }
                 }
+                // WM_PAINT / WM_ERASEBKGND for the listbox (and other
+                // messages that are not the panel's own) must reach
+                // DispatchMessageW below. The arms above matched only
+                // timer/key/private messages, so painting worked — BUT
+                // the guard-miss fallthrough is fragile: any future
+                // WM_TIMER-shaped message that fails the guard would
+                // silently skip dispatch and freeze painting. Keep an
+                // explicit arm for the painting messages that dispatches.
+                WM_PAINT | WM_ERASEBKGND => { TranslateMessage(&msg); DispatchMessageW(&msg); }
                 WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => self.escape()?,
                 HIDE => self.escape()?,
-                REFRESH => { self.refresh()?; SendMessageW(self.list, LB_SETTOPINDEX, 0, 0); }
+                REFRESH => {
+                    if let Err(e) = self.refresh() { eprintln!("Danh bạ: {e}"); }
+                    SendMessageW(self.list, LB_SETTOPINDEX, 0, 0);
+                }
                 NEXT_PAGE => { if let Some(f) = &self.source.on_next_page { f(); } }
                 SELECT => {
                     let x = if msg.wParam == usize::MAX { -1 } else { msg.wParam as i32 };
@@ -1033,20 +1104,47 @@ fn decode_avatar(url: &str) -> Option<AvatarImage> {
     use std::sync::Mutex as StdMutex;
     static CACHE: std::sync::OnceLock<StdMutex<HashMap<String, Option<AvatarImage>>>> =
         std::sync::OnceLock::new();
+    // URLs with a fetch already in flight: the paint thread must never
+    // block on the network (a slow/dead avatar host froze the panel's
+    // message loop for up to the 5s timeout per row, and a second
+    // paint raced the first). First paint falls back to initials and
+    // kicks ONE background fetch; later paints pick up the cache entry.
+    static INFLIGHT: std::sync::OnceLock<StdMutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
     if let Some(v) = cache.lock().ok().and_then(|m| m.get(url).cloned()) { return v; }
-    let decoded = (|| {
-        let mut resp = ureq::get(url).timeout(std::time::Duration::from_secs(5)).call().ok()?;
-        let mut bytes = Vec::new();
-        use std::io::Read as _;
-        resp.into_reader().read_to_end(&mut bytes).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        Some(AvatarImage { width: w, height: h, rgba: rgba.into_raw() })
-    })();
-    if let Ok(mut m) = cache.lock() {
-        m.insert(url.to_string(), decoded.as_ref().map(|d| AvatarImage { width: d.width, height: d.height, rgba: d.rgba.clone() }));
-    }
-    decoded
+    let inflight = INFLIGHT.get_or_init(|| StdMutex::new(std::collections::HashSet::new()));
+    let already = inflight.lock().map(|mut s| !s.insert(url.to_string())).unwrap_or(true);
+    if already { return None; }
+    let url_owned = url.to_string();
+    std::thread::Builder::new()
+        .name("contacts-avatar".into())
+        .spawn(move || {
+            let decoded = (|| {
+                // Bounded read: a hostile/huge body must not OOM the
+                // tray app (read_to_end was unbounded).
+                const MAX_BYTES: u64 = 8 * 1024 * 1024;
+                let resp = ureq::get(&url_owned)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .call()
+                    .ok()?;
+                let mut limited = resp.into_reader().take(MAX_BYTES + 1);
+                let mut bytes = Vec::new();
+                use std::io::Read as _;
+                limited.read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 > MAX_BYTES { return None; }
+                let img = image::load_from_memory(&bytes).ok()?;
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                // Bound decoded pixels too (decompression bombs).
+                if (w as u64) * (h as u64) > 4_000_000 { return None; }
+                Some(AvatarImage { width: w, height: h, rgba: rgba.into_raw() })
+            })();
+            if let Ok(mut m) = cache.lock() {
+                m.insert(url_owned.clone(), decoded.as_ref().map(|d| AvatarImage { width: d.width, height: d.height, rgba: d.rgba.clone() }));
+            }
+            if let Ok(mut s) = inflight.lock() { s.remove(&url_owned); }
+        })
+        .ok();
+    None
 }

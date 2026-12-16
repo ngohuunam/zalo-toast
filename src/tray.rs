@@ -21,6 +21,7 @@ const DEMO: &str = "demo";
 const UPDATE: &str = "update";
 const NEXT_MONITOR: &str = "next-monitor";
 const QUIT: &str = "quit";
+const CHANGELOG: &str = "changelog";
 
 // notify_connected is called by existing connection handling, not necessarily
 // while borrowing DesktopTray. A weak reference does not extend app lifetime.
@@ -104,6 +105,7 @@ fn menu(multiple_monitors: bool) -> TrayMenu {
         .item(TrayItem::new(OPEN, "Mở Zalo Toast"))
         .item(TrayItem::new(CONTACTS, "Danh bạ"))
         .item(TrayItem::new(UPDATE, "Kiểm tra cập nhật"))
+        .item(TrayItem::new(CHANGELOG, "Nhật ký thay đổi"))
         .separator()
         .item(TrayItem::new(QUIT, "Thoát"))
 }
@@ -116,6 +118,7 @@ fn app_message(event: TrayEvent) -> Option<AppMsg> {
             CONTACTS => Some(AppMsg::Contacts),
             DEMO => Some(AppMsg::TrayDemo),
             UPDATE => Some(AppMsg::TrayCheckUpdate),
+            CHANGELOG => Some(AppMsg::TrayChangelog),
             NEXT_MONITOR => Some(AppMsg::TrayNextMonitor),
             QUIT => Some(AppMsg::TrayQuit),
             _ => None,
@@ -141,6 +144,7 @@ mod tests {
             (NEXT_MONITOR, 3),
             (QUIT, 4),
             (CONTACTS, 5),
+            (CHANGELOG, 6),
         ] {
             let message = app_message(TrayEvent::Menu(id.into())).unwrap();
             let actual = match message {
@@ -150,6 +154,7 @@ mod tests {
                 AppMsg::TrayNextMonitor => 3,
                 AppMsg::TrayQuit => 4,
                 AppMsg::Contacts => 5,
+                AppMsg::TrayChangelog => 6,
                 _ => panic!("unexpected tray action"),
             };
             assert_eq!(actual, expected);

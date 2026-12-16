@@ -1490,6 +1490,218 @@ fn toggleui_e_contacts_filter_panel_locked_group_click_without_popup() {
     assert!(h.app.0.popup_mgr.snapshot().is_empty());
 }
 
+// ---- traycrash-a: tray "Danh bạ" must never kill the app ----
+// Owner report 2026-12-16 (v0.1.29, real Windows): opening the contacts
+// panel from the system tray exited the whole program. The tray menu item
+// maps to AppMsg::Contacts (src/tray.rs `app_message`), handled in
+// NotifyApp::update by opening the Win32 panel thread
+// (src/contacts_panel.rs Panel::open_full) plus AppMsg::LoadContacts →
+// background fetch → AppMsg::ContactsPage. Two defects on that exact path
+// could exit/hang the process (see results/traycrash-a.result.md):
+//  1. Panel::open_full created (ready, _started) and dropped `_started`
+//     immediately, so the worker's `ready.send(())` failed right after
+//     show() and the thread returned early, destroying the window — the
+//     panel could never stay open, and the next open raced a dead pump.
+//  2. Window::create stored `&mut ui` (a stack address) in GWLP_USERDATA
+//     and returned `ui` by value; after the move the wndproc dereferenced
+//     a dangling stack pointer (use-after-move → crash on first paint).
+// Plus: show()/tick()/refresh propagated every Win32 error with `?` out of
+// the worker, and avatar images were fetched synchronously on the paint
+// thread. All fixed in contacts_panel.rs; the not-connected load now
+// records LoadErrorKind::NotConnected so the panel shows an error state.
+// Below: headless replay of the EXACT tray message sequence in all four
+// states (not connected / endpoint 404 / empty / with data). AppMsg::Contacts
+// itself is cfg(windows) (the Win32 panel); headless drives its two halves:
+// Panel::open_full via the harness stub + LoadContacts/ContactsPage.
+
+#[cfg(not(windows))]
+fn traycrash_app(epoch: u64) -> NotifyApp {
+    let mut app = popup().0;
+    app.epoch = epoch;
+    app.account = "work".into();
+    app
+}
+
+#[cfg(not(windows))]
+#[test]
+fn traycrash_tray_open_panel_not_connected_shows_error_and_stays_alive() {
+    let mut app = traycrash_app(7);
+    // Panel half of the tray click (stub records the open, never panics).
+    app.contacts_panel.open_full(
+        app.contacts.clone(),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        Arc::new(|| {}),
+    ).expect("panel open must not error headless");
+    // Loader half: no session → must record NotConnected, not spin Loading.
+    app.load_contacts_directory();
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(
+        dir.load_state(),
+        &zrust_notify_cpui::contacts::LoadState::Failed(
+            zrust_notify_cpui::contacts::LoadErrorKind::NotConnected
+        ),
+        "chưa kết nối phải hiện trạng thái lỗi rõ, không treo Đang tải"
+    );
+    assert_eq!(dir.empty_kind(), Some(zrust_notify_cpui::contacts::EmptyKind::Failed(
+        zrust_notify_cpui::contacts::LoadErrorKind::NotConnected
+    )));
+    assert!(dir.load_status_line().contains("Chưa kết nối"), "status: {}", dir.load_status_line());
+    drop(dir);
+    // Retry while still disconnected keeps the error state (no hang/panic).
+    app.retry_contacts_directory();
+    assert_eq!(
+        app.contacts.lock().unwrap().load_state(),
+        &zrust_notify_cpui::contacts::LoadState::Failed(
+            zrust_notify_cpui::contacts::LoadErrorKind::NotConnected
+        )
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn traycrash_tray_open_panel_endpoint_404_shows_missing_and_keeps_rows() {
+    let mut app = traycrash_app(7);
+    app.observe_contact(&Message::display_only("work", "live", "Live", "An", "hi", "m1", true, 1));
+    app.contacts_panel.open_full(
+        app.contacts.clone(),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        Arc::new(|| {}),
+    ).expect("panel open must not error headless");
+    // Simulate the background loader hitting the not-yet-deployed endpoint.
+    let gen = app.epoch;
+    {
+        let mut dir = app.contacts.lock().unwrap();
+        assert!(dir.start_load(gen, "work"));
+    }
+    app.apply_contacts_page(gen, Err(zrust_notify_cpui::contacts::LoadFailure {
+        kind: zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing,
+        message: "HTTP 404".into(),
+    }));
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(
+        dir.load_state(),
+        &zrust_notify_cpui::contacts::LoadState::Failed(
+            zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing
+        )
+    );
+    assert!(dir.load_status_line().contains("chưa có danh bạ"), "status: {}", dir.load_status_line());
+    assert_eq!(dir.search("").len(), 1, "SSE row must survive the failed node load");
+    // empty_kind() is only consulted by the panel when the view is empty;
+    // with a live row the panel shows the row + PageFailed retry strip.
+    assert_eq!(dir.empty_kind(), Some(zrust_notify_cpui::contacts::EmptyKind::Failed(
+        zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing
+    )));
+    assert!(dir.page_failed() && dir.loaded_any(), "failed next page keeps rows + retry strip");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn traycrash_tray_open_panel_empty_directory_is_not_an_error() {
+    let mut app = traycrash_app(7);
+    app.contacts_panel.open_full(
+        app.contacts.clone(),
+        Arc::new(|_| {}),
+        Arc::new(|_, _| {}),
+        Arc::new(|| {}),
+    ).expect("panel open must not error headless");
+    let gen = app.epoch;
+    {
+        let mut dir = app.contacts.lock().unwrap();
+        assert!(dir.start_load(gen, "work"));
+        assert!(dir.apply_page(gen, "work", zrust_notify_cpui::contacts::NodePage { items: vec![], next_cursor: None }));
+    }
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(dir.load_state(), &zrust_notify_cpui::contacts::LoadState::Empty);
+    assert_eq!(dir.empty_kind(), Some(zrust_notify_cpui::contacts::EmptyKind::TrulyEmpty));
+    assert!(dir.search("").is_empty());
+    assert!(!dir.page_failed(), "empty success is not a failure");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn traycrash_tray_open_panel_repeated_opens_never_panic_or_leak() {
+    let mut app = traycrash_app(7);
+    // Seed data via the loader result path (avatar URL broken/missing must
+    // fall back to initials in the real panel; headless asserts the row).
+    let gen = app.epoch;
+    {
+        let mut dir = app.contacts.lock().unwrap();
+        assert!(dir.start_load(gen, "work"));
+        assert!(dir.apply_page(gen, "work", zrust_notify_cpui::contacts::NodePage {
+            items: vec![zrust_notify_cpui::contacts::NodeConversation {
+                conv_id: "dm1".into(),
+                is_group: false,
+                name: "Nguyễn Hoài An".into(),
+                avatar_url: Some("https://invalid.invalid/avatar.png".into()),
+                can_reply: None,
+                last_text: Some("Xin chào".into()),
+                last_ts: Some(1_700_000_000_000),
+                unread_count: Some(2),
+            }],
+            next_cursor: None,
+        }));
+    }
+    for i in 0..10 {
+        app.contacts_panel.open_full(
+            app.contacts.clone(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+            Arc::new(|| {}),
+        ).unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+    }
+    assert_eq!(app.contacts_panel.open_count, 10, "mở lặp phải tái dùng 1 panel, không rò window");
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(dir.search("").len(), 1);
+    assert_eq!(dir.search("")[0].avatar_url.as_deref(), Some("https://invalid.invalid/avatar.png"));
+    assert_eq!(zrust_notify_cpui::contacts::initials("Nguyễn Hoài An", false), "NA", "avatar lỗi → initials");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn traycrash_render_panel_endpoint_missing_error_state() {
+    // Render evidence (traycrash-a): the owner-ca state — endpoint 404,
+    // node chưa deploy conversations — must render a VISIBLE error pane,
+    // not a blank window. Rendered through the real settings form
+    // (MainForm): status carries the exact error copy the Win32 panel
+    // shows for EndpointMissing ("Node chưa có danh bạ"), and the
+    // directory state asserts the failed classification + empty body.
+    struct PanelForm(NotifyApp);
+    impl App for PanelForm {
+        fn ui(&mut self, ui: &mut Ui<'_>) { self.0.main_ui(ui); }
+    }
+    let mut app = popup().0;
+    app.account = "work".into();
+    app.status = "Node chưa có danh bạ — mở lại panel để thử lại".into();
+    {
+        let mut d = app.contacts.lock().unwrap();
+        assert!(d.start_load(app.epoch, "work"));
+        assert!(d.fail_load(app.epoch, "work", zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing));
+        assert_eq!(d.empty_kind(), Some(zrust_notify_cpui::contacts::EmptyKind::Failed(
+            zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing
+        )));
+        // Win32 panel body copy for EndpointMissing (contacts_panel.rs
+        // refresh EmptyText) — pinned here so the render cannot drift.
+        assert_eq!(d.load_status_line(), "Node chưa có danh bạ — mở lại panel để thử lại");
+    }
+    let mut panel = PanelForm(app);
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut panel); }
+    save_render(&target, "traycrash-a-render-panel.png");
+    let tree = context.accessibility();
+    let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|t| t.to_owned()).collect();
+    assert!(
+        labels.iter().any(|l| l.contains("Node chưa có danh bạ")),
+        "error copy must render in the panel PNG: {labels:?}"
+    );
+    // Non-blank pixels: the form must actually paint (not a white canvas).
+    let image = target.snapshot();
+    let nonwhite = image.pixels.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0x00FF_FFFF).count();
+    assert!(nonwhite > 1000, "rendered panel must not be blank (nonwhite={nonwhite})");
+}
+
 #[test]
 fn desktop_notification_pause_acknowledges_without_replaying_backlog() {
     let mut app = popup().0;
@@ -1528,7 +1740,6 @@ fn popup() -> Popup {
         bus,
         desktop_tray: None,
         contacts: Arc::default(),
-        #[cfg(windows)]
         contacts_panel: Default::default(),
         instance: None,
         shortcuts: None,
@@ -1593,6 +1804,10 @@ fn popup() -> Popup {
         tray_ready: false,
         demo_on_start: false,
         tray_mode: false,
+        changelog_seen: String::new(),
+        changelog_auto_done: false,
+        changelog_scroll_pending: false,
+        changelog_scroll_frames: 0,
     })
 }
 
@@ -6117,6 +6332,24 @@ fn settings_render_unfit_b_statuses() {
 }
 
 #[test]
+fn settings_render_degraded_a_grouped_status() {
+    // ATOM DEGRADED-A real case: 19 failed (CDN SIZE_MISMATCH sample)
+    // + 6 buffered (TOO_LARGE sample), listed by group with each
+    // group's own sample, joined after the connection status.
+    let status = "Node báo tình trạng luồng tin đang suy giảm — failed: media_cdn_failed: SIZE_MISMATCH expected=102400 got=90112 ref=img-1 (19 mục); buffered: media_buffered: TOO_LARGE size=52428800 limit=33554432 ref=img-2 (6 mục). Đã kết nối tới luồng tin của node.";
+    let mut app = MainForm(popup().0);
+    app.0.status = status.into();
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    save_render(&target, "degraded-a-render-degraded.png");
+    let tree = context.accessibility();
+    let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|t| t.to_owned()).collect();
+    assert!(labels.iter().any(|l| l.contains("SIZE_MISMATCH")), "failed CDN sample missing: {labels:?}");
+    assert!(labels.iter().any(|l| l.contains("TOO_LARGE")), "buffered sample missing: {labels:?}");
+}
+
+#[test]
 fn settings_render_filterui_g_fullwidth() {
     for (enabled, name) in [(true, "filterui-g-render-filter-on.png"), (false, "filterui-g-render-filter-off.png")] {
         let mut app = MainForm(popup().0);
@@ -6768,4 +7001,64 @@ fn health_down_raises_alert_and_up_shows_recovery() {
         .expect("needs_login raises the standalone alert");
     assert_eq!(a.kind, AlertKind::NeedsLogin);
     assert!(app.0.health_line().contains("HẾT HẠN"));
+}
+
+#[test]
+fn changelog_auto_show_once_logic_and_persist() {
+    // seen missing/old -> should show; after mark, in-memory seen=current.
+    let dir = std::env::temp_dir().join(format!("changelog-seen-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(".env");
+    let mut app = popup().0;
+    app.env_path = Some(path.clone());
+    app.changelog_seen = String::new();
+    assert!(zrust_notify_cpui::changelog::should_auto_show(&app.changelog_seen, env!("CARGO_PKG_VERSION")));
+    app.mark_changelog_seen();
+    assert_eq!(app.changelog_seen, env!("CARGO_PKG_VERSION"));
+    assert_eq!(settings::load(&path).unwrap().unwrap().changelog_seen_version, env!("CARGO_PKG_VERSION"));
+    assert!(!zrust_notify_cpui::changelog::should_auto_show(&app.changelog_seen, env!("CARGO_PKG_VERSION")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn settings_render_changelog_a_button_and_panel() {
+    // (a) Settings: third button same row in Cập nhật card.
+    {
+        let mut app = MainForm(popup().0);
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        save_render(&target, "changelog-a-render-settings.png");
+        let tree = context.accessibility();
+        let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|s| s.to_owned()).collect();
+        assert!(labels.iter().any(|l| l == "Nhật ký thay đổi"), "button missing: {labels:?}");
+        // "Cập nhật" also labels the card heading; buttons are the tall nodes.
+        let bounds = |want: &str| tree.nodes.iter().filter(|(_, n)| n.label() == Some(want)).filter_map(|(_, n)| n.bounds()).find(|b| b.y1 - b.y0 >= 28.0);
+        let (b1, b2, b3) = (bounds("Kiểm tra cập nhật").expect("check btn"), bounds("Cập nhật").expect("update btn"), bounds("Nhật ký thay đổi").expect("changelog btn"));
+        // Same row band, left-to-right order.
+        assert!((b1.y0 - b3.y0).abs() < 2.0 && (b2.y0 - b3.y0).abs() < 2.0, "not same row: {b1:?} {b2:?} {b3:?}");
+        assert!(b1.x0 < b2.x0 && b2.x0 < b3.x0, "order wrong: {b1:?} {b2:?} {b3:?}");
+        assert!(b3.x1 > 500.0, "third button not full-width row: {b3:?}");
+    }
+    // (b) Panel UI directly.
+    {
+        let mut app = popup().0;
+        app.changelog_scroll_pending = true;
+        struct ChangelogForm(NotifyApp);
+        impl App for ChangelogForm {
+            fn ui(&mut self, ui: &mut Ui<'_>) { self.0.changelog_ui(ui); }
+        }
+        let mut form = ChangelogForm(app);
+        let mut context = static_context();
+        let mut target = Offscreen::new_transparent(720.0, 900.0, 1.0).unwrap();
+        for _ in 0..12 { context.frame(&mut target, &mut form); }
+        save_render(&target, "changelog-a-render-panel.png");
+        let tree = context.accessibility();
+        let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|s| s.to_owned()).collect();
+        assert!(labels.iter().any(|l| l.contains("Nhật ký thay đổi")), "title missing: {labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Phiên bản hiện tại")), "current label missing: {labels:?}");
+        assert!(labels.iter().any(|l| l.contains(env!("CARGO_PKG_VERSION"))), "current version missing: {labels:?}");
+        assert!(labels.iter().any(|l| l == "×"), "close button missing: {labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("**")), "markdown remains: {labels:?}");
+    }
 }

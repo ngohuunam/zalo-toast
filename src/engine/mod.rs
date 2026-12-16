@@ -625,18 +625,120 @@ fn unfit_message(data: &serde_json::Value) -> String {
     format!("Node báo bus chưa đạt (unfit) — {listed}. Cần chủ node xử lý các mục fail trên rồi kết nối lại.")
 }
 
-/// Vietnamese degraded warning naming the first warn fitness
-/// entry (+ count of the rest); None when no warn entries.
-fn degraded_warning(data: &serde_json::Value) -> Option<String> {
-    let warns = fitness_entries(data, "warn");
-    let first = warns.first()?;
-    let mut out = format!("Node báo tình trạng luồng tin đang suy giảm — {first}");
-    if warns.len() > 1 {
-        out.push_str(&format!(" (và {} cảnh báo nữa).", warns.len() - 1));
-    } else {
-        out.push('.');
+/// Group key of one warn entry, from its OWN fields only: an
+/// explicit structured group/category/kind/bucket field first, then
+/// a lone `failed`/`buffered` token in its `detail`, then in its
+/// `check`. A text mentioning both groups (or neither) yields None
+/// so the caller keeps the original detail verbatim instead of
+/// guessing (or borrowing another entry's sample).
+fn fitness_group(item: &serde_json::Value) -> Option<String> {
+    for key in ["group", "category", "kind", "bucket"] {
+        if let Some(g) = item
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(g.to_lowercase());
+        }
     }
-    Some(out)
+    fn lone_group(text: &str) -> Option<Option<String>> {
+        let lower = text.to_lowercase();
+        let has = |word: &str| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|t| t == word)
+        };
+        match (has("failed"), has("buffered")) {
+            (true, false) => Some(Some("failed".to_string())),
+            (false, true) => Some(Some("buffered".to_string())),
+            (true, true) => Some(None),
+            (false, false) => None,
+        }
+    }
+    if let Some(detail) = item.get("detail").and_then(|v| v.as_str()) {
+        if let Some(group) = lone_group(detail) {
+            return group;
+        }
+    }
+    let check = item.get("check").and_then(|v| v.as_str()).unwrap_or("");
+    lone_group(check)?
+}
+
+/// Vietnamese degraded warning. Warn entries that all carry a group
+/// (see `fitness_group`) are listed BY GROUP — failed first, then
+/// buffered, then any other group in first-seen order — each with
+/// its own count and its own first detail-bearing sample; a group
+/// with no sample of its own shows only its count ("chưa có mẫu
+/// riêng"), never a borrowed or invented sample. When any warn
+/// entry cannot be grouped, keep the original wording verbatim
+/// (first warn entry + count of the rest). None when no warn
+/// entries; always ends with '.' so it can join the connection
+/// status without being overwritten away.
+fn degraded_warning(data: &serde_json::Value) -> Option<String> {
+    let items: Vec<&serde_json::Value> = data
+        .get("fitness")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("warn"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        return None;
+    }
+    // (group, count, own sample) in first-seen order.
+    let mut groups: Vec<(String, usize, Option<String>)> = Vec::new();
+    for item in &items {
+        let Some(group) = fitness_group(item) else {
+            let warns = fitness_entries(data, "warn");
+            let first = warns.first()?;
+            let mut out = format!("Node báo tình trạng luồng tin đang suy giảm — {first}");
+            if warns.len() > 1 {
+                out.push_str(&format!(" (và {} cảnh báo nữa).", warns.len() - 1));
+            } else {
+                out.push('.');
+            }
+            return Some(out);
+        };
+        let has_detail = item
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+        match groups.iter_mut().find(|(g, _, _)| *g == group) {
+            Some((_, count, sample)) => {
+                *count += 1;
+                if sample.is_none() && has_detail {
+                    *sample = Some(fitness_item_text(item));
+                }
+            }
+            None => groups.push((
+                group,
+                1,
+                has_detail.then(|| fitness_item_text(item)),
+            )),
+        }
+    }
+    let rank = |g: &str| match g {
+        "failed" => 0,
+        "buffered" => 1,
+        _ => 2,
+    };
+    groups.sort_by_key(|(g, _, _)| rank(g));
+    let parts: Vec<String> = groups
+        .iter()
+        .map(|(g, count, sample)| match sample {
+            Some(s) => format!("{g}: {s} ({count} mục)"),
+            None => format!("{g} ({count} mục, chưa có mẫu riêng)"),
+        })
+        .collect();
+    Some(format!(
+        "Node báo tình trạng luồng tin đang suy giảm — {}.",
+        parts.join("; ")
+    ))
 }
 
 fn default_wait(closed: &AtomicBool, d: Duration) -> Result<(), ()> {

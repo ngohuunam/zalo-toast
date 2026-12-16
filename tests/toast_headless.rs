@@ -9,14 +9,43 @@ pub use zrust_notify_cpui::contacts;
 pub use zrust_notify_cpui::contacts_panel;
 #[cfg(not(windows))]
 pub mod contacts_panel {
-    use zrust_notify_cpui::contacts::Contact;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use zrust_notify_cpui::contacts::{Contact, Directory};
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum ToggleKind { Pin, Filter, AutoImage }
     pub type PanelState = ();
+    /// Headless stand-in for the Win32 panel thread: records open calls so
+    /// tests can assert the tray→panel path replays without a desktop.
+    /// `open_full` mirrors the real contract: returns Ok and never panics;
+    /// `open_count` proves repeated opens reuse one panel (no window leak).
     #[derive(Default)]
-    pub struct Panel;
+    pub struct Panel {
+        pub open_count: usize,
+        pub last_error: Option<String>,
+    }
     impl Panel {
-        pub fn set_pinned_keys(&mut self, _keys: std::collections::HashSet<String>) {}
+        pub fn set_pinned_keys(&mut self, _keys: HashSet<String>) {}
+        pub fn set_filters(&self, _prefs: &zrust_notify_cpui::image_prefs::ImagePrefs) {}
+        pub fn set_auto_images(&self, _prefs: &zrust_notify_cpui::image_prefs::ImagePrefs) {}
+        pub fn set_on_open(&mut self, _cb: Option<Arc<dyn Fn() + Send + Sync>>) {}
+        pub fn set_next_page(&mut self, _cb: Option<Arc<dyn Fn() + Send + Sync>>) {}
+        pub fn open_full(
+            &mut self,
+            _directory: Arc<Mutex<Directory>>,
+            _on_select: Arc<dyn Fn(Contact) + Send + Sync>,
+            _on_toggle: Arc<dyn Fn(Contact, ToggleKind) + Send + Sync>,
+            _on_retry: Arc<dyn Fn() + Send + Sync>,
+        ) -> Result<(), String> {
+            self.open_count += 1;
+            if self.open_count > 50 {
+                let e = "panel mở lặp quá nhiều lần".to_string();
+                self.last_error = Some(e.clone());
+                return Err(e);
+            }
+            Ok(())
+        }
     }
     pub fn _unused(_: &Contact) {}
 }

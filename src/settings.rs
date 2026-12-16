@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cards::ToastFilter;
 
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
+    "ZRUST_NOTIFY_CHANGELOG_SEEN_VERSION",
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
     "ZRUST_NOTIFY_ACCOUNT_ID",
@@ -20,6 +21,7 @@ const KEYS: [&str; 8] = [
 // Deliberately no Debug: credentials must not end up in diagnostics.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
+    pub changelog_seen_version: String,
     pub node_url: String,
     pub token: String,
     pub account: String,
@@ -33,6 +35,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            changelog_seen_version: String::new(),
             node_url: "http://127.0.0.1:8790".to_string(),
             token: String::new(),
             account: String::new(),
@@ -120,6 +123,7 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
         }
         let decoded = value(raw)?;
         match key {
+            "ZRUST_NOTIFY_CHANGELOG_SEEN_VERSION" => settings.changelog_seen_version = decoded,
             "ZRUST_NOTIFY_NODE_URL" => settings.node_url = decoded,
             "ZRUST_NOTIFY_TOKEN" => settings.token = decoded,
             "ZRUST_NOTIFY_ACCOUNT_ID" => settings.account = decoded,
@@ -193,6 +197,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
     let pins = serde_json::to_string(&settings.pinned_conversations).map_err(|_| "Không mã hóa được cấu hình ghim.")?;
     let filter = serde_json::to_string(&settings.toast_filter).map_err(|_| "Không mã hóa được cấu hình lọc.")?;
     for (key, value) in KEYS.iter().zip([
+        settings.changelog_seen_version.as_str(),
         settings.node_url.as_str(),
         settings.token.as_str(),
         settings.account.as_str(),
