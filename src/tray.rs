@@ -31,6 +31,7 @@ pub struct DesktopTray {
     tray: Tray,
     bus: Arc<Bus>,
     multiple_monitors: Cell<bool>,
+    contacts_checked: Cell<bool>,
 }
 
 /// Construct on the app thread and retain the result in the application.
@@ -41,7 +42,7 @@ pub fn start(bus: Arc<Bus>) -> Result<DesktopTray, String> {
     let tray = Tray::new(APP_ID, &icon).map_err(|error| error.to_string())?;
     tray.set_tooltip(&format!("{} — nhấp để mở", crate::APP_TITLE));
     let multiple_monitors = crate::winutil::monitors().len() >= 2;
-    tray.set_menu(&menu(multiple_monitors));
+    tray.set_menu(&menu(multiple_monitors, false));
     *BALLOON_BUS
         .get_or_init(|| std::sync::Mutex::new(Weak::new()))
         .lock()
@@ -50,12 +51,21 @@ pub fn start(bus: Arc<Bus>) -> Result<DesktopTray, String> {
         tray,
         bus,
         multiple_monitors: Cell::new(multiple_monitors),
+        contacts_checked: Cell::new(false),
     })
 }
 
 impl DesktopTray {
     pub fn set_notifications_enabled(&self, enabled: bool) {
         self.tray.set_tooltip(&format!("{} — thông báo {} — Ctrl+Shift+M", crate::APP_TITLE, if enabled { "bật" } else { "tạm tắt" }));
+    }
+
+    /// Sync the tray "Danh bạ" ✓ with the panel lifecycle. Temporary hide
+    /// keeps the checkmark; × / tray toggle-close clears it.
+    pub fn set_contacts_checked(&self, checked: bool) {
+        if self.contacts_checked.replace(checked) != checked {
+            self.tray.set_menu(&menu(self.multiple_monitors.get(), checked));
+        }
     }
 
     /// Register the app waker before draining; queued pre-registration events
@@ -68,7 +78,10 @@ impl DesktopTray {
     pub fn poll(&self) {
         let multiple_monitors = crate::winutil::monitors().len() >= 2;
         if self.multiple_monitors.replace(multiple_monitors) != multiple_monitors {
-            self.tray.set_menu(&menu(multiple_monitors));
+            self.tray.set_menu(&menu(
+                multiple_monitors,
+                self.contacts_checked.get(),
+            ));
         }
         for event in self.tray.events() {
             if let Some(message) = app_message(event) {
@@ -96,14 +109,14 @@ fn tray_bitmap() -> Result<Bitmap, String> {
         .ok_or_else(|| "Biểu tượng khay không hợp lệ.".to_string())
 }
 
-fn menu(multiple_monitors: bool) -> TrayMenu {
+fn menu(multiple_monitors: bool, contacts_checked: bool) -> TrayMenu {
     TrayMenu::new()
         .item(TrayItem::new("version", crate::APP_TITLE).disabled(true))
         .separator()
         .item(TrayItem::new(DEMO, "Thử thông báo"))
         .item(TrayItem::new(NEXT_MONITOR, "Chuyển màn hình thông báo").disabled(!multiple_monitors))
         .item(TrayItem::new(OPEN, "Mở Zalo Toast"))
-        .item(TrayItem::new(CONTACTS, "Danh bạ"))
+        .item(TrayItem::new(CONTACTS, "Danh bạ").checked(contacts_checked))
         .item(TrayItem::new(UPDATE, "Kiểm tra cập nhật"))
         .item(TrayItem::new(CHANGELOG, "Nhật ký thay đổi"))
         .separator()
@@ -165,8 +178,19 @@ mod tests {
 
     #[test]
     fn monitor_availability_changes_only_menu_state() {
-        assert_ne!(menu(false), menu(true));
-        assert_eq!(menu(false), menu(false));
+        assert_ne!(menu(false, false), menu(true, false));
+        assert_eq!(menu(false, false), menu(false, false));
+    }
+
+    #[test]
+    fn contacts_item_is_checked_only_when_panel_is_logically_open() {
+        // The tray menu carries the ✓ marker through TrayItem::checked; the
+        // open/close state comes from contacts_panel_state::PanelState.
+        let unchecked = menu(false, false);
+        let checked = menu(false, true);
+        assert_ne!(unchecked, checked);
+        assert!(format!("{checked:?}").contains("Danh bạ"));
+        assert_ne!(format!("{unchecked:?}"), format!("{checked:?}"));
     }
 
     #[test]

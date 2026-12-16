@@ -1492,28 +1492,10 @@ fn toggleui_e_contacts_filter_panel_locked_group_click_without_popup() {
 }
 
 // ---- traycrash-a: tray "Danh bạ" must never kill the app ----
-// Owner report 2026-12-16 (v0.1.29, real Windows): opening the contacts
-// panel from the system tray exited the whole program. The tray menu item
-// maps to AppMsg::Contacts (src/tray.rs `app_message`), handled in
-// NotifyApp::update by opening the Win32 panel thread
-// (src/contacts_panel.rs Panel::open_full) plus AppMsg::LoadContacts →
-// background fetch → AppMsg::ContactsPage. Two defects on that exact path
-// could exit/hang the process (see results/traycrash-a.result.md):
-//  1. Panel::open_full created (ready, _started) and dropped `_started`
-//     immediately, so the worker's `ready.send(())` failed right after
-//     show() and the thread returned early, destroying the window — the
-//     panel could never stay open, and the next open raced a dead pump.
-//  2. Window::create stored `&mut ui` (a stack address) in GWLP_USERDATA
-//     and returned `ui` by value; after the move the wndproc dereferenced
-//     a dangling stack pointer (use-after-move → crash on first paint).
-// Plus: show()/tick()/refresh propagated every Win32 error with `?` out of
-// the worker, and avatar images were fetched synchronously on the paint
-// thread. All fixed in contacts_panel.rs; the not-connected load now
-// records LoadErrorKind::NotConnected so the panel shows an error state.
-// Below: headless replay of the EXACT tray message sequence in all four
-// states (not connected / endpoint 404 / empty / with data). AppMsg::Contacts
-// itself is cfg(windows) (the Win32 panel); headless drives its two halves:
-// Panel::open_full via the harness stub + LoadContacts/ContactsPage.
+// The old Win32 contacts panel thread was removed (atom impl-b2b); the live
+// panel is CPUI (`contacts_cpui.rs`) driven by `contacts_panel_state`.
+// The loader invariants below still guard the shared Directory state:
+// not connected / endpoint 404 / empty / with data never panic or hang.
 
 #[cfg(not(windows))]
 fn traycrash_app(epoch: u64) -> NotifyApp {
@@ -1527,13 +1509,6 @@ fn traycrash_app(epoch: u64) -> NotifyApp {
 #[test]
 fn traycrash_tray_open_panel_not_connected_shows_error_and_stays_alive() {
     let mut app = traycrash_app(7);
-    // Panel half of the tray click (stub records the open, never panics).
-    app.contacts_panel.open_full(
-        app.contacts.clone(),
-        Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
-        Arc::new(|| {}),
-    ).expect("panel open must not error headless");
     // Loader half: no session → must record NotConnected, not spin Loading.
     app.load_contacts_directory();
     let dir = app.contacts.lock().unwrap();
@@ -1564,12 +1539,6 @@ fn traycrash_tray_open_panel_not_connected_shows_error_and_stays_alive() {
 fn traycrash_tray_open_panel_endpoint_404_shows_missing_and_keeps_rows() {
     let mut app = traycrash_app(7);
     app.observe_contact(&Message::display_only("work", "live", "Live", "An", "hi", "m1", true, 1));
-    app.contacts_panel.open_full(
-        app.contacts.clone(),
-        Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
-        Arc::new(|| {}),
-    ).expect("panel open must not error headless");
     // Simulate the background loader hitting the not-yet-deployed endpoint.
     let gen = app.epoch;
     {
@@ -1601,12 +1570,6 @@ fn traycrash_tray_open_panel_endpoint_404_shows_missing_and_keeps_rows() {
 #[test]
 fn traycrash_tray_open_panel_empty_directory_is_not_an_error() {
     let mut app = traycrash_app(7);
-    app.contacts_panel.open_full(
-        app.contacts.clone(),
-        Arc::new(|_| {}),
-        Arc::new(|_, _| {}),
-        Arc::new(|| {}),
-    ).expect("panel open must not error headless");
     let gen = app.epoch;
     {
         let mut dir = app.contacts.lock().unwrap();
@@ -1644,15 +1607,10 @@ fn traycrash_tray_open_panel_repeated_opens_never_panic_or_leak() {
             next_cursor: None,
         }));
     }
-    for i in 0..10 {
-        app.contacts_panel.open_full(
-            app.contacts.clone(),
-            Arc::new(|_| {}),
-            Arc::new(|_, _| {}),
-            Arc::new(|| {}),
-        ).unwrap_or_else(|e| panic!("open #{i} failed: {e}"));
+    for _ in 0..10 {
+        app.load_contacts_directory();
     }
-    assert_eq!(app.contacts_panel.open_count, 10, "mở lặp phải tái dùng 1 panel, không rò window");
+    assert_eq!(app.contacts_panel_state.mode(), zrust_notify_cpui::contacts_panel_state::Mode::Closed);
     let dir = app.contacts.lock().unwrap();
     assert_eq!(dir.search("").len(), 1);
     assert_eq!(dir.search("")[0].avatar_url.as_deref(), Some("https://invalid.invalid/avatar.png"));
@@ -1682,8 +1640,7 @@ fn traycrash_render_panel_endpoint_missing_error_state() {
         assert_eq!(d.empty_kind(), Some(zrust_notify_cpui::contacts::EmptyKind::Failed(
             zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing
         )));
-        // Win32 panel body copy for EndpointMissing (contacts_panel.rs
-        // refresh EmptyText) — pinned here so the render cannot drift.
+        // Shared body copy for EndpointMissing — pinned here so the render cannot drift.
         assert_eq!(d.load_status_line(), "Node chưa có danh bạ — bấm Thử lại để tải lại");
     }
     let mut panel = PanelForm(app);
@@ -1741,7 +1698,12 @@ fn popup() -> Popup {
         bus,
         desktop_tray: None,
         contacts: Arc::default(),
-        contacts_panel: Default::default(),
+        contacts_view: Default::default(),
+        contacts_panel_state: Default::default(),
+        contacts_slide: Default::default(),
+        contacts_motion_enabled: true,
+        contacts_deferred_window: None,
+        contacts_pointer_seen: false,
         instance: None,
         shortcuts: None,
         notifications_enabled: true,
@@ -7161,6 +7123,16 @@ fn settings_render_changelog_a_button_and_panel() {
 #[path = "click_g3_render.rs"]
 mod click_g3_render;
 
+#[cfg(not(windows))]
+#[path = "contacts_b1_tests.rs"]
+mod contacts_b1_tests;
+#[cfg(not(windows))]
+#[path = "contacts_b2a_tests.rs"]
+mod contacts_b2a_tests;
+#[cfg(not(windows))]
+#[path = "contacts_b2b_tests.rs"]
+mod contacts_b2b_tests;
+
 // ---- click-b: dead panel buttons (LB_GETITEMRECT + retry + M1) ----
 // Pure zone/gate decisions are pinned in src/contacts_click.rs tests;
 // below drive the app half headlessly (stub panel, no Win32).
@@ -7327,7 +7299,7 @@ fn clickb_toggle_pin_filter_auto_both_ways() {
     let c = clickb_contact(&app);
     let key = c.popup_key();
     let ident = zrust_notify_cpui::contacts::pin_identity(&c);
-    use crate::contacts_panel::ToggleKind as TK;
+    use crate::contacts_panel_state::ToggleKind as TK;
     // Pin both ways.
     app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::Pin));
     cpui::doctest::update(|control| app.update(control));

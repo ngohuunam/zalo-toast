@@ -5,10 +5,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(windows)]
-pub use zrust_notify_cpui::{contacts, contacts_click, contacts_dock, image_prefs, media};
+pub use zrust_notify_cpui::{contacts, contacts_panel_state, contacts_slide, image_prefs, media};
 
 #[cfg(windows)]
-mod contacts_panel;
+mod contacts_cpui;
 
 #[cfg(windows)]
 mod app;

@@ -27,6 +27,18 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Lưu/nạp `.env` tùy chọn**: tự nạp file cạnh executable; đủ node/token thì tự kết nối ẩn và báo một lần qua khay khi SSE mở thành công. Lỗi cấu hình/kết nối ban đầu hoặc khay không sẵn sàng mở form. Token được che trên form nhưng file lưu là **plaintext**; chỉ bấm **Lưu .env** mới ghi token ra đĩa.
 - **Đo CPU/RAM ngoài app**: script PowerShell theo PID hoặc tên, không cần build/restart, không đọc credential; xem [resource monitor](docs/resource-monitor.md).
 
+### Panel Danh bạ CPUI — Unreleased (thay vỏ Win32)
+
+Panel Danh bạ nay là cửa sổ **CPUI thật** (360×720, nền tối, không viền) thay cho vỏ Win32 cũ; bố cục/hình ảnh theo mock-b. Hành vi người dùng thấy:
+
+- Mở từ menu khay **Danh bạ**: panel hiện, mục **Danh bạ** trên khay được đánh dấu ✓. Bấm lại mục này khi panel đang mở sẽ đóng hẳn và bỏ ✓ — toggle hai chiều.
+- Bấm **×** trên panel: đóng hẳn và app nhớ trạng thái này qua lần khởi động sau (không tự mở lại); dấu ✓ trên khay bị bỏ. Không còn dải 4 px hay chạm mép.
+- **Esc** hoặc rời chuột khỏi panel: chỉ ẩn tạm — ✓ trên khay vẫn giữ và app không ghi nhớ là đã đóng; mở lại bằng mục **Danh bạ** ở khay (sau hide tạm chưa có cơ chế hover-reopen).
+- Panel trượt mở/đóng 240 ms (ease-out-cubic, transform + opacity), tôn trọng cài đặt tắt animation. Thanh cuộn là overlay, không đẩy hàng.
+- Trong panel: ghim/bỏ ghim, lọc chưa đọc, tự tải ảnh, tìm kiếm, click dòng (chọn hội thoại), **Thử lại** khi lỗi hoạt động như mô tả ở mục Danh bạ bên dưới.
+
+Build/run không đổi: vẫn `./scripts/build.ps1 -Test` trên Windows; không thêm lệnh hay cấu hình mới. **GUI Windows thật NOT_VERIFIED**; chấm xanh presence trên avatar là **NOT_WIRED** (Directory không có presence) — điểm khác duy nhất còn lại so với mock-b. Chi tiết contract và giới hạn: [SPEC.md](SPEC.md) mục "Panel Danh bạ CPUI thay vỏ Win32".
+
 ### Danh bạ — Unreleased (contacts-g)
 
 Mục danh bạ dạng thẻ ghim/danh sách theo brief contacts-g (bảng đôi, icon trên hàng). Panel B: mục "Đã ghim" nổi trên cùng các thẻ ghim bên nhau (thẻ cao 120px; contacts-h: tên neo y+48, tin cuối neo y+68 và hàng icon neo đáy y+86 nên tin cuối đọc trọn, tách hẳn trên hàng icon ở mọi độ dài), mục "Gần đây" dạng danh sách dưới; ô tìm kiếm trên cùng lọc cả hai mục. Cuộn tới cuối "Gần đây" tự tải trang kế qua cursor (trang đầu nạp khi mở panel); có dòng "Đang tải thêm…". Lỗi tải trang kế chỉ hiện dải "Chưa tải hết danh bạ" + nút Thử lại, không xóa danh sách đã có. Hàng: avatar tròn (ảnh `avatar_url` khi tải được, thiếu/lỗi → chữ cái đầu trên nền màu xác định theo khóa), tên 1 dòng ellipsis, tin cuối 1 dòng ellipsis, giờ, badge chưa đọc, khóa vàng khi `can_reply=false`; ba icon ghim/lọc/tự tải ngay trên hàng (sáng = bật, mờ = tắt, hover hiện tooltip) bấm bật/tắt tại chỗ không mở thẻ; bấm thân hàng mới mở thẻ/lịch sử. Bỏ checkbox "Bấm dòng để bật/tắt lọc". Trạng thái rỗng: đang tải lần đầu, trống thật (hướng dẫn kiểm tra kết nối/tài khoản), lỗi tải phân biệt 404-chưa-deploy với lỗi khác kèm nút Thử lại. Nạp danh sách không phát toast.

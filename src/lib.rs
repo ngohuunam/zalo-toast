@@ -9,6 +9,8 @@ pub mod cards;
 pub mod changelog;
 pub mod contacts;
 pub mod contacts_click;
+pub mod contacts_panel_state;
+pub mod contacts_slide;
 pub mod contacts_dock;
 pub mod engine;
 pub mod media;

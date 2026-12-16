@@ -35,8 +35,11 @@ use crate::winutil;
 
 pub enum AppMsg {
     TrayOpen,
-    #[cfg(windows)]
     Contacts,
+    /// Header × clicked: close the panel fully and persist closed.
+    ContactsCloseExplicit,
+    /// Esc / pointer leave: temporarily hide, keep tray ✓, no persist write.
+    ContactsHideTemp,
     /// The contacts panel was (re)shown: load the full node directory.
     LoadContacts,
     ContactSelected(u64, Contact),
@@ -67,7 +70,7 @@ pub enum AppMsg {
     /// Untagged status line (send outcomes, demo, tray problems).
     StatusLine(String),
     /// Panel row icon toggled (pin / filter / auto-image) without opening.
-    ContactToggle(u64, Contact, crate::contacts_panel::ToggleKind),
+    ContactToggle(u64, Contact, crate::contacts_panel_state::ToggleKind),
     /// Panel asked for the next directory page (scroll-to-load-more).
     ContactsNextPage,
     /// Panel retry button after a failed page load.
@@ -751,10 +754,18 @@ pub struct NotifyApp {
     bus: Arc<Bus>,
     desktop_tray: Option<tray::DesktopTray>,
     contacts: Arc<Mutex<Directory>>,
-    // Unconditional (traycrash-a): the real Win32 panel thread on Windows,
-    // the headless stub Panel in tests/toast_headless.rs on Linux, so the
-    // tray-open path is replayable offscreen without a desktop.
-    contacts_panel: crate::contacts_panel::Panel,
+    contacts_view: crate::contacts_cpui::PanelView,
+    contacts_panel_state: crate::contacts_panel_state::PanelState,
+    /// 240ms ease-out-cubic slide (transform + opacity) of the CPUI panel.
+    contacts_slide: crate::contacts_slide::Slide,
+    /// Whether the last contacts frame had motion enabled; transitions defer
+    /// window close/hide until the slide-out finishes only in that case.
+    contacts_motion_enabled: bool,
+    /// Window operation waiting for the slide-out to reach opacity 0.
+    contacts_deferred_window: Option<crate::contacts_panel_state::Effect>,
+    /// The pointer has been inside the panel since it was last shown; only
+    /// then does leaving the window act as the temporary-hide gesture.
+    contacts_pointer_seen: bool,
     instance: Option<cpui_desktop::SingleInstance>,
     shortcuts: Option<cpui_desktop::GlobalShortcuts>,
     notifications_enabled: bool,
@@ -859,11 +870,8 @@ impl NotifyApp {
 
     fn advance_epoch(&mut self) {
         self.epoch += 1;
-        // Dropping the panel joins its worker. Hold no directory or bus lock here.
-        #[cfg(windows)]
-        {
-            self.contacts_panel = Default::default();
-        }
+        // Dropping the directory joins its worker. Hold no directory or bus lock here.
+        self.contacts_view = Default::default();
         self.contacts = Arc::default();
     }
 
@@ -962,6 +970,7 @@ impl NotifyApp {
 
     fn form_settings(&self) -> Settings {
         Settings {
+            contacts_closed: self.contacts_panel_state.persisted_closed(),
             node_url: self.node_url.clone(),
             token: self.token.clone(),
             account: self.account.clone(),
@@ -975,6 +984,10 @@ impl NotifyApp {
     }
 
     fn apply_settings(&mut self, settings: Settings) {
+        if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Closed {
+            self.contacts_panel_state =
+                crate::contacts_panel_state::PanelState::from_persisted(settings.contacts_closed);
+        }
         self.popup_mgr.set_pinned_conversations(settings.pinned_conversations);
         self.popup_mgr.set_filter(settings.toast_filter);
         self.node_url = settings.node_url;
@@ -1015,6 +1028,91 @@ impl NotifyApp {
         saved.pinned_conversations = self.popup_mgr.pinned_conversations();
         saved.toast_filter = self.popup_mgr.filter();
         settings::save(path, &saved)
+    }
+
+    fn persist_contacts_closed_inner(&self, closed: bool) -> Result<(), &'static str> {
+        let path = self.env_path.as_ref()
+            .ok_or("Không xác định được .env; trạng thái Danh bạ chưa lưu.")?;
+        let mut saved = settings::load(path)?.unwrap_or_default();
+        saved.contacts_closed = closed;
+        settings::save(path, &saved)
+    }
+
+    fn persist_contacts_closed(&mut self, closed: bool) {
+        if let Err(error) = self.persist_contacts_closed_inner(closed) {
+            let message = format!("Không lưu được trạng thái đóng Danh bạ: {error}");
+            self.settings_status = message.clone();
+            self.status = message;
+        }
+    }
+
+    fn apply_contacts_transition(
+        &mut self,
+        app: &mut AppControl<'_>,
+        transition: crate::contacts_panel_state::Transition,
+    ) {
+        use crate::contacts_panel_state::Effect;
+        let animate = self.contacts_motion_enabled;
+        match transition.effect {
+            Effect::Open => {
+                app.open_window(contacts_window(), contacts_options(&self.monitor));
+                if transition.focus {
+                    app.focus_window(contacts_window());
+                }
+                self.contacts_deferred_window = None;
+                if animate {
+                    self.contacts_slide.snap(0.0);
+                    self.contacts_slide.request(1.0);
+                } else {
+                    self.contacts_slide.snap(1.0);
+                }
+            }
+            Effect::Show => {
+                app.show_window(contacts_window());
+                if transition.focus {
+                    app.focus_window(contacts_window());
+                }
+                self.contacts_deferred_window = None;
+                if animate {
+                    self.contacts_slide.snap(0.0);
+                    self.contacts_slide.request(1.0);
+                } else {
+                    self.contacts_slide.snap(1.0);
+                }
+            }
+            Effect::Close => {
+                if animate {
+                    self.contacts_slide.request(0.0);
+                    self.contacts_deferred_window = Some(Effect::Close);
+                } else {
+                    self.contacts_deferred_window = None;
+                    self.contacts_slide.snap(0.0);
+                    app.close_window(contacts_window());
+                }
+            }
+            Effect::Hide => {
+                if animate {
+                    self.contacts_slide.request(0.0);
+                    self.contacts_deferred_window = Some(Effect::Hide);
+                } else {
+                    self.contacts_deferred_window = None;
+                    self.contacts_slide.snap(0.0);
+                    app.hide_window(contacts_window());
+                }
+            }
+        }
+        if let Some(closed) = transition.persist {
+            self.persist_contacts_closed(closed);
+        }
+        if transition.load {
+            self.bus.push(AppMsg::LoadContacts);
+        }
+        if matches!(transition.effect, Effect::Open | Effect::Show | Effect::Hide) {
+            self.contacts_pointer_seen = false;
+        }
+        if let Some(tray) = &self.desktop_tray {
+            tray.set_contacts_checked(self.contacts_panel_state.tray_checked());
+        }
     }
 
     fn load_settings(&mut self) -> bool {
@@ -1581,8 +1679,6 @@ impl NotifyApp {
         match self.filter_prefs.set(account, conversation, !active) {
             Ok(()) => {
                 if self.env_path.is_some() { self.filter_prefs_error = None; }
-                #[cfg(windows)]
-                self.contacts_panel.set_filters(&self.filter_prefs);
             }
             Err(error) => {
                 self.filter_prefs_error = Some(format!("Không lưu được toast-filters.json: {error}. Giữ nguyên tùy chọn."));
@@ -1654,6 +1750,7 @@ impl App for NotifyApp {
         if let Some(tray) = &self.desktop_tray {
             tray.wake_with(app.waker());
             tray.poll();
+            tray.set_contacts_checked(self.contacts_panel_state.tray_checked());
         }
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
@@ -1695,6 +1792,11 @@ impl App for NotifyApp {
             self.maybe_auto_show_changelog(app);
             start_update_check(self.bus.clone());
         }
+        if first_update && self.tray_ready && self.desktop_tray.is_some() {
+            if let Some(transition) = self.contacts_panel_state.startup() {
+                self.apply_contacts_transition(app, transition);
+            }
+        }
         let mut summon_popup = false;
         for msg in self.bus.drain() {
             match msg {
@@ -1703,41 +1805,17 @@ impl App for NotifyApp {
                     app.open_window(Window::MAIN, main_options());
                     app.focus_window(Window::MAIN);
                 }
-                #[cfg(windows)]
                 AppMsg::Contacts => {
-                    let bus = self.bus.clone();
-                    let epoch = self.epoch;
-                    let on_select = Arc::new(move |contact| {
-                        bus.push(AppMsg::ContactSelected(epoch, contact));
-                    });
-                    let bus = self.bus.clone();
-                    let on_toggle = Arc::new(move |contact, kind| {
-                        bus.push(AppMsg::ContactToggle(epoch, contact, kind));
-                    });
-                    let bus_retry = self.bus.clone();
-                    let on_retry = Arc::new(move || {
-                        bus_retry.push(AppMsg::ContactsRetry);
-                    });
-                    self.contacts_panel.set_filters(&self.filter_prefs);
-                    self.contacts_panel.set_auto_images(&self.image_prefs);
-                    self.contacts_panel.set_pinned_keys(
-                        self.popup_mgr.pinned_conversations().into_iter().collect(),
-                    );
-                    {
-                        let bus_open = self.bus.clone();
-                        self.contacts_panel.set_on_open(Some(Arc::new(move || {
-                            bus_open.push(AppMsg::LoadContacts);
-                        })));
-                    }
-                    {
-                        let bus_next = self.bus.clone();
-                        self.contacts_panel.set_next_page(Some(Arc::new(move || {
-                            bus_next.push(AppMsg::ContactsNextPage);
-                        })));
-                    }
-                    if let Err(error) = self.contacts_panel.open_full(self.contacts.clone(), on_select, on_toggle, on_retry) {
-                        self.status = format!("Không mở được danh bạ: {error}");
-                        app.open_window(Window::MAIN, main_options());
+                    let transition = self.contacts_panel_state.tray_toggle();
+                    self.apply_contacts_transition(app, transition);
+                }
+                AppMsg::ContactsCloseExplicit => {
+                    let transition = self.contacts_panel_state.close_clicked();
+                    self.apply_contacts_transition(app, transition);
+                }
+                AppMsg::ContactsHideTemp => {
+                    if let Some(transition) = self.contacts_panel_state.temporary_hide() {
+                        self.apply_contacts_transition(app, transition);
                     }
                 }
                 AppMsg::LoadContacts => self.load_contacts_directory(),
@@ -1753,7 +1831,7 @@ impl App for NotifyApp {
                     if epoch == self.epoch {
                         let key = contact.popup_key();
                         match kind {
-                            crate::contacts_panel::ToggleKind::Pin => {
+                            crate::contacts_panel_state::ToggleKind::Pin => {
                                 let ident = zrust_notify_cpui::contacts::pin_identity(&contact);
                                 let mut keys: std::collections::HashSet<String> =
                                     self.popup_mgr.pinned_conversations().into_iter().collect();
@@ -1761,19 +1839,15 @@ impl App for NotifyApp {
                                 if now { keys.insert(ident); } else { keys.remove(&ident); }
                                 self.popup_mgr.set_pinned_conversations(keys.iter().cloned().collect());
                                 self.save_toast_preferences();
-                                #[cfg(windows)]
-                                self.contacts_panel.set_pinned_keys(keys);
                             }
-                            crate::contacts_panel::ToggleKind::Filter => {
+                            crate::contacts_panel_state::ToggleKind::Filter => {
                                 self.toggle_filter(&contact.account, &key);
                             }
-                            crate::contacts_panel::ToggleKind::AutoImage => {
+                            crate::contacts_panel_state::ToggleKind::AutoImage => {
                                 let active = self.image_prefs.enabled(&contact.account, &key);
                                 match self.image_prefs.set(&contact.account, &key, !active) {
                                     Ok(()) => {
                                         if self.env_path.is_some() { self.image_prefs_error = None; }
-                                        #[cfg(windows)]
-                                        self.contacts_panel.set_auto_images(&self.image_prefs);
                                     }
                                     Err(e) => {
                                         self.image_prefs_error = Some(format!("Không lưu được image-prefs.json: {e}. Giữ nguyên tùy chọn."));
@@ -1941,6 +2015,14 @@ impl App for NotifyApp {
             self.popup_mgr.clear();
             self.toasts = ToastStack::default();
         }
+        if window == contacts_window() {
+            // External close request (Alt+F4 / OS): treat like × so the
+            // panel does not reappear on its own and the tray ✓ clears.
+            let transition = self.contacts_panel_state.close_clicked();
+            if transition.persist.is_some() {
+                self.persist_contacts_closed(true);
+            }
+        }
         if window == Window::MAIN && !self.tray_ready {
             // Without a tray icon a closed main window would strand
             // the process; quit instead (the Go build's fallback).
@@ -1951,6 +2033,10 @@ impl App for NotifyApp {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.bus.set_waker(ui.waker());
+        if ui.window() == contacts_window() {
+            self.contacts_ui(ui);
+            return;
+        }
         if ui.window() == popup_window() {
             self.popup_ui(ui);
         } else if ui.window() == image_window() {
@@ -1963,7 +2049,160 @@ impl App for NotifyApp {
     }
 }
 
+fn contacts_window() -> Window { Window::named("contacts-cpui") }
+
+fn contacts_options(monitor: &str) -> Options {
+    let area = winutil::work_area(monitor).unwrap_or((0, 0, 1920, 1080));
+    Options::new("Danh bạ").size(360, 720)
+        .position(area.0, area.1).resizable(false).decorations(false)
+        .always_on_top(true).appearance(Appearance::Dark)
+        .themes(dark_theme(), dark_theme())
+}
+
 impl NotifyApp {
+    fn contacts_ui(&mut self, ui: &mut Ui<'_>) {
+        self.contacts_ui_at(ui, wall_now_ms());
+    }
+
+    fn contacts_ui_at(&mut self, ui: &mut Ui<'_>, now: i64) {
+        use crate::contacts_cpui::{Action, Icon};
+        let motion_now = now.max(0) as u64;
+        let motion = ui.theme().motion > 0.0 && (winutil::animations_enabled() || cfg!(test));
+        self.contacts_motion_enabled = motion;
+        if !motion {
+            if let Some(effect) = self.contacts_deferred_window.take() {
+                match effect {
+                    crate::contacts_panel_state::Effect::Close => ui.close_window(),
+                    crate::contacts_panel_state::Effect::Hide => ui.hide_window(),
+                    _ => {}
+                }
+            }
+            self.contacts_slide.snap(1.0);
+        }
+        let pointer_inside = ui.pointer().is_some();
+        if pointer_inside {
+            self.contacts_pointer_seen = true;
+        } else if self.contacts_pointer_seen
+            && self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Open
+        {
+            // Rê chuột ra ngoài: ẩn tạm (giữ ✓ tray, không ghi persist).
+            self.contacts_pointer_seen = false;
+            if !motion {
+                ui.hide_window();
+            }
+            self.bus.push(AppMsg::ContactsHideTemp);
+        }
+        let pinned: HashSet<_> = self.popup_mgr.pinned_conversations().into_iter().collect();
+        let Ok(directory) = self.contacts.try_lock() else {
+            ui.request_repaint();
+            return;
+        };
+        let flags = |c: &Contact| (
+            self.filter_prefs.enabled(&c.account, &c.popup_key()),
+            self.image_prefs.enabled(&c.account, &c.popup_key()),
+        );
+        let status = directory.load_status_line();
+        self.contacts_view.sync_status = (!status.is_empty()).then_some(status);
+        let total = directory.search("").len();
+        let mut view = directory.view(&self.contacts_view.query, &pinned, &flags);
+        // Recent order remains the directory's merged order, including pinned rows;
+        // every pin therefore retains its row actions beyond the two-card preview.
+        view.recent = directory.view(&self.contacts_view.query, &HashSet::new(), &flags).recent;
+        for row in &mut view.recent {
+            row.pinned = pinned.contains(&crate::contacts::pin_identity(&row.contact));
+        }
+        let failed = directory.page_failed();
+        let loading = directory.is_loading();
+        let empty = matches!(
+            directory.empty_kind(),
+            Some(crate::contacts::EmptyKind::TrulyEmpty)
+        );
+        let has_next_page = directory.next_cursor().is_some();
+        self.contacts_view.loading = loading;
+        self.contacts_view.failed = failed;
+        self.contacts_view.empty = empty;
+        let epoch = self.epoch;
+        let contacts: HashMap<_, _> = view.pinned.iter().chain(&view.recent)
+            .map(|r| (crate::contacts::pin_identity(&r.contact), r.contact.clone())).collect();
+        drop(directory);
+        let slide_progress = if motion {
+            let p = self.contacts_slide.value(motion_now);
+            if self.contacts_slide.is_animating() {
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+            p
+        } else {
+            1.0
+        };
+        let slide_done = slide_progress <= 0.0 && !self.contacts_slide.is_animating();
+        let deferred_window = if slide_done {
+            self.contacts_deferred_window.take()
+        } else {
+            None
+        };
+        let (slide_x, _) = crate::contacts_slide::transform(slide_progress);
+        // Transform + opacity only: paint-time offset and opacity on the root
+        // wrapper, never a layout resize/reflow or window-size change.
+        ui.container(
+            cpui::Style::column()
+                .w(360)
+                .h(720)
+                .opacity(if motion { slide_progress } else { 1.0 })
+                .offset(slide_x, 0.0),
+        )
+        .children(|ui| {
+            self.contacts_view.ui(ui, &view, total, now);
+        });
+        for action in self.contacts_view.drain_actions().collect::<Vec<_>>() {
+            match action {
+                Action::Close => {
+                    // × tắt hẳn: đóng cửa sổ ngay (hoặc sau slide-out khi có motion),
+                    // host ghi persist đóng ở update kế.
+                    self.bus.push(AppMsg::ContactsCloseExplicit);
+                    if !motion {
+                        ui.close_window();
+                    }
+                }
+                Action::Select(key) => if let Some(c) = contacts.get(&key) {
+                    self.bus.push(AppMsg::ContactSelected(epoch, c.clone()));
+                },
+                Action::Toggle(key, icon) => if let Some(c) = contacts.get(&key) {
+                    let kind = match icon {
+                        Icon::Pin => crate::contacts_panel_state::ToggleKind::Pin,
+                        Icon::Filter => crate::contacts_panel_state::ToggleKind::Filter,
+                        Icon::AutoImage => crate::contacts_panel_state::ToggleKind::AutoImage,
+                        _ => continue,
+                    };
+                    self.bus.push(AppMsg::ContactToggle(epoch, c.clone(), kind));
+                },
+                Action::Retry => self.bus.push(AppMsg::ContactsRetry),
+                Action::Search(_) | Action::UnreadFilter(_) => self.contacts_view.scroll = 0.,
+            }
+        }
+        if ui.input().keys.contains(&cpui::Key::Escape) {
+            // Esc chỉ ẩn tạm: giữ ✓ tray, không ghi trạng thái đóng persist.
+            if !motion {
+                ui.hide_window();
+            }
+            self.bus.push(AppMsg::ContactsHideTemp);
+        }
+        if let Some(effect) = deferred_window {
+            match effect {
+                crate::contacts_panel_state::Effect::Close => ui.close_window(),
+                crate::contacts_panel_state::Effect::Hide => ui.hide_window(),
+                _ => {}
+            }
+        }
+        // Paging callbacks keep the existing loader's generation/in-flight guards.
+        let visible_count = view.recent.iter().filter(|r| !self.contacts_view.unread_only
+            || r.contact.unread_count.unwrap_or(0) > 0).count();
+        if has_next_page && !failed && !loading && self.contacts_view.query.is_empty()
+            && self.contacts_view.scroll + 386. >= visible_count as f32 * 76. {
+            self.bus.push(AppMsg::ContactsNextPage);
+        }
+        ui.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
         match ui.file_dialog_outcome("load-env") {
             Some(cpui::FileDialogOutcome::Chosen([path])) => {
@@ -4489,7 +4728,12 @@ pub fn run() {
         bus,
         desktop_tray: tray_result.ok(),
         contacts: Arc::default(),
-        contacts_panel: Default::default(),
+        contacts_view: Default::default(),
+        contacts_panel_state: Default::default(),
+        contacts_slide: Default::default(),
+        contacts_motion_enabled: true,
+        contacts_deferred_window: None,
+        contacts_pointer_seen: false,
         instance,
         shortcuts: None,
         notifications_enabled: true,

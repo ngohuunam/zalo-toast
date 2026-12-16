@@ -1,6 +1,6 @@
 //! Pure (cross-platform) hit-testing for the contacts panel listbox.
 //!
-//! The panel itself is a Win32/GDI thread (`contacts_panel.rs`, Windows
+//! The CPUI contacts panel lives in `contacts_cpui.rs` / `contacts_panel_state.rs`.
 //! only), which made its click routing untestable headlessly — that is
 //! how the two dead-button bugs survived: `LB_GETITEMRECT` success was
 //! checked as `== 0` (MSDN: success is anything but `LB_ERR`), and the
@@ -196,7 +196,7 @@ impl SelchangeGate {
 mod tests {
     use super::*;
 
-    // Panel content width = 360 - 2*8 padding = 344 (contacts_panel).
+    // Legacy listbox content width = 360 - 2*8 padding = 344 (library helper only).
     const W: i32 = 344;
     // Recent-row icon zones (ICON_SIZE=26, step 30, right inset 8):
     // Pin [246,276), Filter [276,306), Auto [306,336); centers below.

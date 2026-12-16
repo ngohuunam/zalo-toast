@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cards::ToastFilter;
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 10] = [
     "ZRUST_NOTIFY_CHANGELOG_SEEN_VERSION",
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
@@ -16,6 +16,7 @@ const KEYS: [&str; 9] = [
     "ZRUST_NOTIFY_MONITOR",
     "ZRUST_NOTIFY_PINNED_CONVERSATIONS",
     "ZRUST_NOTIFY_TOAST_FILTER",
+    "ZRUST_NOTIFY_CONTACTS_CLOSED",
 ];
 
 // Deliberately no Debug: credentials must not end up in diagnostics.
@@ -30,6 +31,10 @@ pub struct Settings {
     pub monitor: String,
     pub pinned_conversations: Vec<String>,
     pub toast_filter: ToastFilter,
+    /// True when the user closed the Danh bạ panel explicitly (`×` or tray
+    /// toggle). Kept across restarts so the panel does not reopen by itself;
+    /// temporary hide (Esc / pointer leave) never writes this.
+    pub contacts_closed: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +49,7 @@ impl Default for Settings {
             monitor: String::new(),
             pinned_conversations: Vec::new(),
             toast_filter: ToastFilter::default(),
+            contacts_closed: false,
         }
     }
 }
@@ -143,6 +149,13 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
             "ZRUST_NOTIFY_TOAST_FILTER" => settings.toast_filter = serde_json::from_str::<ToastFilter>(&decoded)
                 .map_err(|_| ".env có cấu hình lọc không hợp lệ; không nạp hoặc ghi đè.")?
                 .from_legacy(),
+            "ZRUST_NOTIFY_CONTACTS_CLOSED" => {
+                settings.contacts_closed = match decoded.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(".env yêu cầu trạng thái đóng Danh bạ là true hoặc false; không nạp hoặc ghi đè."),
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -194,6 +207,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         output.push('\n');
     }
     let http = settings.trust_http.to_string();
+    let contacts_closed = settings.contacts_closed.to_string();
     let pins = serde_json::to_string(&settings.pinned_conversations).map_err(|_| "Không mã hóa được cấu hình ghim.")?;
     let filter = serde_json::to_string(&settings.toast_filter).map_err(|_| "Không mã hóa được cấu hình lọc.")?;
     for (key, value) in KEYS.iter().zip([
@@ -206,6 +220,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         settings.monitor.as_str(),
         pins.as_str(),
         filter.as_str(),
+        contacts_closed.as_str(),
     ]) {
         output.push_str(&format!("{}={}\n", key, quoted(value)));
     }

@@ -4,6 +4,24 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added — Panel Danh bạ CPUI thay vỏ Win32
+
+- Panel **Danh bạ** là cửa sổ CPUI thật (named window `contacts-cpui`, 360×720, nền tối, không viền, topmost theo work-area) theo mock-b: header Danh bạ + badge + nút lọc + ×, tìm kiếm, mục Đã ghim dạng thẻ ghim, mục Gần đây dạng danh sách, footer trạng thái. Nút/bề mặt chạy qua đường dữ liệu và handler thật: ghim/bỏ ghim 2 chiều, lọc chưa đọc 2 chiều, tự tải ảnh 2 chiều, tìm kiếm lọc cả hai mục, click dòng chọn hội thoại, Thử lại khi lỗi (body rỗng lỗi và dải lỗi tải trang kế, giữ danh sách đã có).
+- **× tắt hẳn:** đóng ngay, ghi `ZRUST_NOTIFY_CONTACTS_CLOSED` vào `.env` để restart không tự mở lại, bỏ ✓ trên tray; không còn dải 4 px/chạm mép. **Tray "Danh bạ" toggle ✓ hai chiều** (đóng/mở phản ánh đúng trên menu khay và persist khi đóng hẳn). **Hide tạm** bằng Esc hoặc rời chuột: chỉ ẩn, giữ ✓, không ghi persist; mở lại qua tray.
+- Trượt mở/đóng **240 ms ease-out-cubic** trên `transform + opacity` (`src/contacts_slide.rs` + host), không reflow/không đổi cửa sổ; scrollbar overlay không đẩy hàng (`src/contacts_cpui.rs`).
+- Đã gỡ module Win32 `src/contacts_panel.rs`; `contacts_click`/`contacts_dock` giữ lại là pure library. Pin CPUI app giữ nguyên `596e6337e59a7ea6415586b788eb15c9e8e5bb05`.
+
+### Changed
+
+- Dữ liệu panel dùng `Directory` + node pages/SSE như cũ; không đổi endpoint, schema hay đường gửi. Presence chấm xanh trên avatar **NOT_WIRED** (Directory không có presence); hover-reopen sau hide tạm chưa có cơ chế CPUI; **GUI Windows thật NOT_VERIFIED**, chưa release.
+
+### Kiểm chứng (đợt impl-c1, trước khi chỉnh docs)
+
+- 31 test đích đạt EXIT0: b1 3 + b2a 3 + b2b 3 + lib `contacts_` 22 (`results/impl-c1-b1-tests.log`, `impl-c1-b2a-tests.log`, `impl-c1-b2b-tests.log`, `impl-c1-lib-tests.log`).
+- Render thật trùng byte bản đã duyệt so với mock-b: `impl-c1-panel-360.png` = `impl-b2a-panel-360.png`, `impl-c1-scroll-360.png` = `impl-b2a-scroll-360.png`, `impl-c1-hover-360.png` = `impl-a-fix2-hover-360.png` (0 pixel khác, trừ chấm presence NOT_WIRED).
+- `cargo check --target x86_64-pc-windows-gnu --all-targets` EXIT0 (`results/impl-c1-windows-check.log`).
+
+
 ## [0.1.32] — 2026-12-16
 
 ### Fixed — nút Danh bạ bấm được thật (ghim/lọc/tự tải/Thử lại/thân hàng)
