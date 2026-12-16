@@ -60,6 +60,12 @@ Hợp nhất với luồng SSE theo khóa `(account, conv_id, thread)`: tin SSE 
 
 - Panel B (contacts-g): mục "Đã ghim" nổi trên cùng dạng thẻ ghim cạnh nhau (thẻ cao 120px; contacts-h: tên neo y+48, tin cuối neo y+68 và hàng icon neo đáy y+86 nên tin cuối đọc trọn, tách hẳn trên hàng icon ở mọi độ dài), mục "Gần đây" dạng danh sách dưới; ô tìm kiếm trên cùng lọc cả hai mục. Cuộn tới cuối "Gần đây" tự tải trang kế qua cursor (trang đầu nạp khi mở panel); có dòng "Đang tải thêm…". Lỗi tải trang kế chỉ hiện dải "Chưa tải hết danh bạ" + nút Thử lại, không xóa danh sách đã có. Hàng: avatar tròn (ảnh `avatar_url` khi tải được, thiếu/lỗi → chữ cái đầu trên nền màu xác định theo khóa), tên 1 dòng ellipsis, tin cuối 1 dòng ellipsis, giờ, badge chưa đọc, khóa vàng khi `can_reply=false`; ba icon ghim/lọc/tự tải ngay trên hàng (sáng = bật, mờ = tắt, hover hiện tooltip) bấm bật/tắt tại chỗ không mở thẻ; bấm thân hàng mới mở thẻ/lịch sử. Bỏ checkbox "Bấm dòng để bật/tắt lọc". Trạng thái rỗng: đang tải lần đầu, trống thật (hướng dẫn kiểm tra kết nối/tài khoản), lỗi tải phân biệt 404-chưa-deploy với lỗi khác kèm nút Thử lại. Nạp danh sách không phát toast.
 
+### Contract bấm Danh bạ (click-b/click-c3)
+
+- Mỗi icon ghim / lọc / tự tải và thân hàng là một **vùng bấm riêng**: click vào icon đổi đúng tùy chọn tương ứng, click thân hàng mới chọn dòng (mở thẻ/lịch sử). Click icon **không** phát sự kiện chọn dòng phụ.
+- **Thử lại** khi đã có dòng SSE nhưng chưa có con trỏ (trang đầu chưa bao giờ nạp thành công): tải lại **trang đầu** và **giữ các dòng đang hiện** — không xóa danh sách, không phát lại chọn dòng, `is_loading` phải hiện (không im lặng). Khi chưa kết nối node, Thử lại trên danh bạ rỗng ghi trạng thái `Failed(NotConnected)` rõ ràng, không treo "Đang tải…".
+- Kiểm chứng: test `clickb_*` (6) chạy headless trên Linux qua `cargo test --test toast_headless` (không phải Windows CI); GUI Windows thật chưa kiểm chứng (NOT_VERIFIED).
+
 ## Ghim và lọc toast — Unreleased (pinfilter-a)
 
 Đây là **contract dự kiến** của đợt pinfilter-a, không phải tuyên bố đã nghiệm thu implementation. Các đoạn lịch sử bên dưới về cap 5, shrink 7 giây hoặc action trong flow không thay thế contract này và luật toast 18–22 hiện hành.

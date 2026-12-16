@@ -34,9 +34,20 @@ use crate::contacts::{
     ContactsView, Directory, EmptyKind, LoadErrorKind, AVATAR_COLORS, AVATAR_SIZE, ICON_SIZE,
     PIN_CARD_HEIGHT, PIN_LAST_Y, PIN_NAME_Y, ROW_HEIGHT,
 };
+use crate::contacts_click::{
+    decode_lparam_xy, lb_getitemrect_ok, page_failed_retry_hit, zone_at_rects, HitKind, ItemRect,
+    SelAction, SelchangeGate,
+};
 use crate::contacts_dock::{Dock, Placement, WorkArea};
 use crate::image_prefs::ImagePrefs;
 use crate::winutil::wide;
+
+/// Q1 (click-b2): windows-sys 0.59 DOES export `LB_ERR` in
+/// `Win32::UI::WindowsAndMessaging` (= -1). The pure module keeps its
+/// own platform-free constant; this assertion makes any drift (a
+/// future windows-sys renaming the value) a compile error here rather
+/// than a silently dead button.
+const _: () = assert!(LB_ERR == crate::contacts_click::LB_ERR);
 
 type Select = Arc<dyn Fn(Contact) + Send + Sync>;
 type Toggle = Arc<dyn Fn(Contact, ToggleKind) + Send + Sync>;
@@ -217,6 +228,9 @@ const SELECT: u32 = WM_APP + 2;
 const HIDE: u32 = WM_APP + 3;
 const RETRY_CLICK: u32 = WM_APP + 4;
 const NEXT_PAGE: u32 = WM_APP + 5;
+/// Keyboard-path marker: handle_select(x<0) opens the current
+/// selection. Mouse clicks arrive via SELECT with real coordinates.
+const SELECT_KB: u32 = WM_APP + 6;
 
 // ---- palette (mockup B dark theme) ----
 const fn rgb(r: u8, g: u8, b: u8) -> u32 { (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) }
@@ -242,8 +256,10 @@ enum RowKind {
     RetryButton,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Zone { Pin, Filter, Auto, Body, None }
+/// Icon/body hit zones — the pure decision lives in
+/// [`crate::contacts_click`] (Linux-testable); this alias keeps the
+/// panel's match arms unchanged.
+type Zone = crate::contacts_click::Zone;
 
 fn last_error(operation: &str) -> String { format!("{operation}: {}", std::io::Error::last_os_error()) }
 
@@ -254,30 +270,6 @@ fn local_now_ms() -> i64 {
     // fall back to UTC when unknown (label still well-formed).
     let utc = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     utc
-}
-
-fn zone_for(kind: &RowKind, x: i32, width: i32, second: bool) -> Zone {
-    match kind {
-        RowKind::PinPair(..) => {
-            let (w, _) = card_span(width, second);
-            let third = w / 3;
-            if x < w / 3 { Zone::Pin } else if x < 2 * third { Zone::Filter } else if x < w { Zone::Auto } else { Zone::Body }
-        }
-        RowKind::Recent(_) => {
-            let right = width - 8;
-            if x >= right - 3 * (ICON_SIZE + 4) && x < right - 2 * (ICON_SIZE + 4) { Zone::Pin }
-            else if x >= right - 2 * (ICON_SIZE + 4) && x < right - (ICON_SIZE + 4) { Zone::Filter }
-            else if x >= right - (ICON_SIZE + 4) && x < right { Zone::Auto }
-            else { Zone::Body }
-        }
-        _ => Zone::None,
-    }
-}
-
-fn card_span(width: i32, second: bool) -> (i32, i32) {
-    let gap = 8;
-    let w = (width - gap - 16) / 2;
-    if second { (w + 8 + gap, w) } else { (8, w) }
 }
 
 fn row_height(kind: &RowKind) -> i32 {
@@ -316,6 +308,7 @@ struct Window {
     bounds: Option<(i32, i32, i32, i32)>,
     next_refresh: u64,
     prev_list_proc: isize,
+    sel_gate: SelchangeGate,
     self_ptr: *mut Window,
     hover_zone: Option<(usize, Zone, bool)>,
     font_bold: HFONT,
@@ -362,11 +355,20 @@ fn make_font(height: i32, bold: bool) -> HFONT {
 
 unsafe extern "system" fn list_subclass(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let win = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *mut Window;
+    if msg == WM_LBUTTONDOWN && !win.is_null() {
+        // Mouse gesture opens: the default listbox proc changes the
+        // selection (and posts LBN_SELCHANGE) while handling this
+        // down. The gate makes wndproc drop that SELCHANGE; the
+        // LBUTTONUP hit-test below then decides exactly once (M1).
+        (*win).sel_gate.on_mouse_down();
+    }
     if msg == WM_LBUTTONUP && !win.is_null() {
-        let x = (l as i32) & 0xFFFF;
-        let y = ((l as i32) >> 16) & 0xFFFF;
+        // Signed words (negative coords on a left secondary monitor
+        // must not come back as 65535).
+        let (x, y) = decode_lparam_xy(l as i32);
         let parent = GetParent(hwnd);
         PostMessageW(parent, SELECT, x as usize, y as isize);
+        (*win).sel_gate.on_mouse_up();
         return 0;
     }
     if msg == WM_MOUSEMOVE && !win.is_null() {
@@ -416,7 +418,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_COMMAND => {
             match (w & 0xffff, (w >> 16) as u32) {
                 (SEARCH, EN_CHANGE) => { PostMessageW(hwnd, REFRESH, 0, 0); }
-                (LIST, LBN_SELCHANGE) => { PostMessageW(hwnd, SELECT, usize::MAX, 0); }
+                (LIST, LBN_SELCHANGE) => {
+                    // Keyboard selection (or a selection change with
+                    // no mouse gesture) opens the row. Inside a mouse
+                    // gesture the subclass gate drops it — the
+                    // LBUTTONUP hit-test owns the outcome (click-b M1).
+                    let gated = !win.is_null() && (*win).sel_gate.on_selchange() == SelAction::Ignore;
+                    if !gated { PostMessageW(hwnd, SELECT_KB, 0, 0); }
+                }
                 _ => return DefWindowProcW(hwnd, msg, w, l),
             }
             0
@@ -460,7 +469,7 @@ impl Window {
             hwnd, header: null_mut(), search: null_mut(), list: null_mut(), tooltip: null_mut(),
             source, rows: Vec::new(), row_contacts: Vec::new(), view_sig: String::new(),
             dock: Dock::default(), start: Instant::now(), anchor: POINT { x: 0, y: 0 },
-            bounds: None, next_refresh: 0, prev_list_proc: 0, self_ptr: null_mut(),
+            bounds: None, next_refresh: 0, prev_list_proc: 0, sel_gate: SelchangeGate::new(), self_ptr: null_mut(),
             hover_zone: None,
             font_bold: make_font(15, true), font_body: make_font(13, false), font_small: make_font(11, false),
             bg_brush: CreateSolidBrush(C_BG), card_brush: CreateSolidBrush(C_CARD),
@@ -805,10 +814,11 @@ impl Window {
                 }
                 NEXT_PAGE => { if let Some(f) = &self.source.on_next_page { f(); } }
                 SELECT => {
-                    let x = if msg.wParam == usize::MAX { -1 } else { msg.wParam as i32 };
-                    let y = if msg.lParam == 0 && x < 0 { 0 } else { msg.lParam as i32 };
-                    self.handle_select(x, y)?;
+                    // Coordinates were sign-decoded in the subclass
+                    // (decode_lparam_xy); negative stays negative.
+                    self.handle_select(msg.wParam as i32, msg.lParam as i32)?;
                 }
+                SELECT_KB => { self.handle_select(-1, 0)?; }
                 _ => { TranslateMessage(&msg); DispatchMessageW(&msg); }
             }
         }
@@ -839,7 +849,7 @@ impl Window {
                 hinst: GetModuleHandleW(null_mut()), lpszText: t.as_ptr() as _, lParam: 0, lpReserved: null_mut(),
             };
             SendMessageW(self.tooltip, TTM_UPDATETIPTEXTW, 0, &mut info as *mut _ as LPARAM);
-            SendMessageW(self.tooltip, TTM_TRACKPOSITION, 0, (((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF)) as WPARAM as isize);
+            SendMessageW(self.tooltip, TTM_TRACKPOSITION, 0, (((pt.y as i16 as i32) << 16) | ((pt.x as i16 as u16) as i32 & 0xFFFF)) as WPARAM as isize);
             SendMessageW(self.tooltip, 1041 /*TTM_TRACKACTIVATE*/, 1, &mut info as *mut _ as LPARAM);
         } else {
             let mut info = TTTOOLINFOW {
@@ -865,30 +875,27 @@ impl Window {
     }
 
     unsafe fn zone_at(&self, x: i32, y: i32) -> Option<(usize, Zone, bool)> {
-        let n = SendMessageW(self.list, LB_GETCOUNT, 0, 0);
-        for idx in 0..n.max(0) as usize {
+        let n = SendMessageW(self.list, LB_GETCOUNT, 0, 0).max(0) as usize;
+        let mut kinds: Vec<HitKind> = Vec::with_capacity(n);
+        let mut rects: Vec<ItemRect> = Vec::with_capacity(n);
+        for idx in 0..n {
             let mut rc: RECT = std::mem::zeroed();
-            if SendMessageW(self.list, LB_GETITEMRECT, idx, &mut rc as *mut _ as LPARAM) == 0 {
-                if y >= rc.top && y < rc.bottom && x >= rc.left && x < rc.right {
-                    let w = rc.right - rc.left;
-                    let kind = self.rows.get(idx)?;
-                    // Pin card: two-up; decide half by x.
-                    let (zone, second) = match kind {
-                        RowKind::PinPair(_, _) => {
-                            let (_, cw) = card_span(w, false);
-                            let mid = rc.left + 8 + cw + 8;
-                            let s = x >= mid;
-                            let (off, cw2) = card_span(w, s);
-                            let local = x - rc.left - off;
-                            (zone_for(kind, local, cw2, s), s)
-                        }
-                        _ => (zone_for(kind, x - rc.left, w, false), false),
-                    };
-                    return Some((idx, zone, second));
-                }
+            let ret = SendMessageW(self.list, LB_GETITEMRECT, idx, &mut rc as *mut _ as LPARAM) as i32;
+            // MSDN: LB_ERR (-1) on error, nonzero TRUE on success.
+            // (The old `== 0` check rejected every successful fetch,
+            // killing all icon/retry/body clicks — click-b point 1.)
+            if lb_getitemrect_ok(ret) {
+                rects.push(ItemRect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom });
+            } else {
+                rects.push(ItemRect { left: 0, top: 0, right: 0, bottom: 0 });
             }
+            kinds.push(match self.rows.get(idx) {
+                Some(RowKind::PinPair(..)) => HitKind::PinPair,
+                Some(RowKind::Recent(_)) => HitKind::Recent,
+                _ => HitKind::Other,
+            });
         }
-        None
+        zone_at_rects(&kinds, &rects, x, y)
     }
 
     unsafe fn handle_select(&mut self, x: i32, y: i32) -> Result<(), String> {
@@ -911,8 +918,8 @@ impl Window {
             RowKind::PageFailed => {
                 // Retry strip: button occupies the right ~120px.
                 let mut rc: RECT = std::mem::zeroed();
-                SendMessageW(self.list, LB_GETITEMRECT, idx, &mut rc as *mut _ as LPARAM);
-                if x >= rc.right - 132 { (self.source.on_retry)(); }
+                let ret = SendMessageW(self.list, LB_GETITEMRECT, idx, &mut rc as *mut _ as LPARAM) as i32;
+                if lb_getitemrect_ok(ret) && page_failed_retry_hit(rc.right, x) { (self.source.on_retry)(); }
             }
             RowKind::PinPair(a, b) => {
                 let v = if second { b } else { a };
@@ -924,6 +931,13 @@ impl Window {
             RowKind::Recent(v) => self.activate(v, zone),
             _ => {}
         }
+        // Visual feedback (click-b2 point 5): the toggle/retry callbacks
+        // push an AppMsg; the app thread updates prefs, and this thread's
+        // 16ms WM_TIMER tick calls refresh(), whose signature includes
+        // the pin/filter/auto flags and the loading flag — so the icon
+        // and the retry "Đang tải thêm…" row repaint on the next frame
+        // (no extra invalidate needed, and no scroll reset as a REFRESH
+        // post would cause).
         Ok(())
     }
 
@@ -1047,7 +1061,7 @@ impl Window {
                 Some(EmptyKind::Loading) => vec!["Đang tải danh bạ…".into()],
                 Some(EmptyKind::Failed(LoadErrorKind::EndpointMissing)) => vec![
                     "Node chưa có danh bạ".into(),
-                    "Endpoint chưa được deploy trên node. Mở lại panel để thử lại.".into(),
+                    "Endpoint chưa được deploy trên node. Bấm Thử lại để tải lại.".into(),
                 ],
                 Some(EmptyKind::Failed(_)) => vec![
                     "Không tải được danh bạ".into(),

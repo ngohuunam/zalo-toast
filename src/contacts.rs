@@ -517,14 +517,14 @@ impl Directory {
             LoadState::Loaded => String::new(),
             LoadState::Empty => "Danh bạ trống".into(),
             LoadState::Failed(LoadErrorKind::EndpointMissing) => {
-                "Node chưa có danh bạ — mở lại panel để thử lại".into()
+                "Node chưa có danh bạ — bấm Thử lại để tải lại".into()
             }
             LoadState::Failed(LoadErrorKind::NotConnected) => "Chưa kết nối node".into(),
             LoadState::Failed(LoadErrorKind::Network) => {
-                "Không tới được node — mở lại panel để thử lại".into()
+                "Không tới được node — bấm Thử lại để tải lại".into()
             }
             LoadState::Failed(LoadErrorKind::Other { .. }) => {
-                "Lỗi tải danh bạ — mở lại panel để thử lại".into()
+                "Lỗi tải danh bạ — bấm Thử lại để tải lại".into()
             }
         }
     }
@@ -548,6 +548,22 @@ impl Directory {
         true
     }
 
+    /// Start a first-page reload that KEEPS already-loaded rows
+    /// (SSE `recent` and node rows) on screen while the fetch runs.
+    /// Used by retry when rows exist but no page ever succeeded
+    /// (`next_cursor == None`, so next-page is impossible): the rows
+    /// stay visible, and `apply_page` dedupes re-fetched rows against
+    /// the retained node rows, so nothing multiplies. Returns false
+    /// when a load is already in flight.
+    pub fn start_reload_first_page(&mut self, generation: u64, account: &str) -> bool {
+        if self.loading {
+            return false;
+        }
+        self.next_cursor = None;
+        self.begin(generation, account);
+        true
+    }
+
     /// Start loading the next page (scroll-to-load-more for atom g).
     /// Returns false while loading or when there is no next page.
     pub fn start_next_page(&mut self, generation: u64, account: &str) -> bool {
@@ -560,6 +576,27 @@ impl Directory {
 
     fn fresh(&self, generation: u64, account: &str) -> bool {
         self.loading && generation == self.generation && account == self.load_account
+    }
+
+    /// Generation stamped by the last `begin()` (click-c3) — retained
+    /// after the load finishes, because the page for that load may still
+    /// travel through the bus when `apply_page` runs. The loader
+    /// thread must echo THIS value back in `AppMsg::ContactsPage`,
+    /// because the app's epoch may have advanced past the value the
+    /// caller passed in (e.g. a session bound after the load started).
+    pub fn load_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// No-session retry (click-c3): a fresh, empty directory has no
+    /// in-flight load to be fresh against, so stamp the failure on the
+    /// current directory state without a generation check. Keeps the
+    /// retry contract "chưa kết nối node" observable and never enters
+    /// a Loading state that has no loader thread to finish it.
+    pub fn mark_not_connected(&mut self, _generation: u64, account: &str) -> bool {
+        self.load_account = account.to_string();
+        self.load_state = LoadState::Failed(LoadErrorKind::NotConnected);
+        true
     }
 
     /// Apply a fetched page. Stale responses (older generation or a
@@ -1248,5 +1285,43 @@ mod tests {
         assert!(PIN_LAST_Y + 11 <= icon_y - 6, "preview bottom must clear icons by >=6px");
         assert!(PIN_NAME_Y + 15 <= PIN_LAST_Y, "name (15px) must clear preview top");
         assert_eq!(PIN_CARD_HEIGHT - (icon_y + ICON_SIZE), 8, "bottom inset stays 8px");
+    }
+
+    #[test]
+    fn reload_first_page_keeps_rows_and_arms_fresh_load() {
+        // click-b (Q2): retry with SSE rows but no cursor must reload
+        // page 1 WITHOUT dropping the rows already on screen.
+        let mut dir = Directory::default();
+        dir.observe(&message("work", "sse-1", "SSE One", false));
+        assert!(dir.loaded_any());
+        assert!(!dir.has_more(), "no page ever succeeded -> no cursor");
+        assert!(dir.start_reload_first_page(1, "work"));
+        assert!(dir.is_loading());
+        assert_eq!(dir.load_state(), &LoadState::Loading);
+        let rows = dir.search("");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].conversation_id, "sse-1", "SSE row survives the reload start");
+        // A second reload while loading is a no-op (no duplicate fetch).
+        assert!(!dir.start_reload_first_page(1, "work"));
+        // Success: page rows land and the cursor is set (Loaded).
+        assert!(dir.apply_page(1, "work", page(serde_json::json!({
+            "items": [{"conv_id": "n1", "name": "Node One", "thread": "user"}],
+            "next_cursor": "c2"
+        }))));
+        assert_eq!(dir.load_state(), &LoadState::Loaded);
+        assert_eq!(dir.next_cursor(), Some("c2"));
+        assert_eq!(dir.search("").len(), 2);
+    }
+
+    #[test]
+    fn reload_first_page_failure_keeps_rows_as_page_failed() {
+        let mut dir = Directory::default();
+        dir.observe(&message("work", "sse-1", "SSE One", false));
+        assert!(dir.start_reload_first_page(1, "work"));
+        assert!(dir.fail_load(1, "work", LoadErrorKind::Network));
+        assert!(!dir.is_loading());
+        assert_eq!(dir.load_state(), &LoadState::Failed(LoadErrorKind::Network));
+        assert!(dir.page_failed());
+        assert_eq!(dir.search("").len(), 1, "failed reload keeps the SSE row");
     }
 }

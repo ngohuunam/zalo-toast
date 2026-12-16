@@ -1674,7 +1674,7 @@ fn traycrash_render_panel_endpoint_missing_error_state() {
     }
     let mut app = popup().0;
     app.account = "work".into();
-    app.status = "Node chưa có danh bạ — mở lại panel để thử lại".into();
+    app.status = "Node chưa có danh bạ — bấm Thử lại để tải lại".into();
     {
         let mut d = app.contacts.lock().unwrap();
         assert!(d.start_load(app.epoch, "work"));
@@ -1684,7 +1684,7 @@ fn traycrash_render_panel_endpoint_missing_error_state() {
         )));
         // Win32 panel body copy for EndpointMissing (contacts_panel.rs
         // refresh EmptyText) — pinned here so the render cannot drift.
-        assert_eq!(d.load_status_line(), "Node chưa có danh bạ — mở lại panel để thử lại");
+        assert_eq!(d.load_status_line(), "Node chưa có danh bạ — bấm Thử lại để tải lại");
     }
     let mut panel = PanelForm(app);
     let mut context = static_context();
@@ -7155,4 +7155,218 @@ fn settings_render_changelog_a_button_and_panel() {
         assert!(labels.iter().any(|l| l == "×"), "close button missing: {labels:?}");
         assert!(!labels.iter().any(|l| l.contains("**")), "markdown remains: {labels:?}");
     }
+}
+
+#[cfg(not(windows))]
+#[path = "click_g3_render.rs"]
+mod click_g3_render;
+
+// ---- click-b: dead panel buttons (LB_GETITEMRECT + retry + M1) ----
+// Pure zone/gate decisions are pinned in src/contacts_click.rs tests;
+// below drive the app half headlessly (stub panel, no Win32).
+
+#[cfg(not(windows))]
+fn clickb_contact(app: &NotifyApp) -> zrust_notify_cpui::contacts::Contact {
+    app.contacts.lock().unwrap().search("")[0].clone()
+}
+
+#[cfg(not(windows))]
+fn clickb_app_with_sse(ep: u64) -> NotifyApp {
+    let mut app = traycrash_app(ep);
+    app.observe_contact(&zrust_notify_cpui::engine::Message::display_only(
+        "work", "live", "Live", "An", "hi", "m1", true, 1,
+    ));
+    app
+}
+
+/// Bound-session headless app (click-c3): retry/loading assertions are
+/// about the loader path, which only runs when a session exists — the
+/// real production app always has one here. `Session::new` does no
+/// network I/O; the background loader thread pushes into the bus and
+/// the extra retry message carries the same generation (stale-guarded).
+#[cfg(not(windows))]
+fn clickb_app_bound(ep: u64) -> NotifyApp {
+    let mut app = clickb_app_with_sse(ep);
+    let dir = std::env::temp_dir().join(format!("clickb-sess-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = zrust_notify_cpui::engine::Session::new(
+        zrust_notify_cpui::engine::Options {
+            node_url: "http://127.0.0.1:1".into(),
+            token: "synthetic".into(),
+            account: "work".into(),
+            thread: String::new(),
+            trust_private_http: false,
+        },
+        &dir,
+    )
+    .expect("session");
+    app.bind_test_session(std::sync::Arc::new(session));
+    app
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_retry_sse_rows_no_cursor_reloads_first_page_keeping_rows() {
+    let mut app = clickb_app_bound(7);
+    // First page failed before any cursor existed (ca owner).
+    assert!(app.contacts.lock().unwrap().start_load(7, "work"));
+    app.apply_contacts_page(7, Err(zrust_notify_cpui::contacts::LoadFailure {
+        kind: zrust_notify_cpui::contacts::LoadErrorKind::EndpointMissing,
+        message: "HTTP 404".into(),
+    }));
+    {
+        let dir = app.contacts.lock().unwrap();
+        assert!(dir.loaded_any() && !dir.has_more() && dir.page_failed(),
+            "precondition: SSE rows, no cursor, Failed");
+    }
+    app.retry_contacts_directory();
+    let dir = app.contacts.lock().unwrap();
+    assert!(dir.is_loading(), "retry must observably start loading (was silent no-op)");
+    assert_eq!(dir.load_state(), &zrust_notify_cpui::contacts::LoadState::Loading);
+    assert_eq!(dir.search("").len(), 1, "SSE row stays during reload");
+    drop(dir);
+    // Loading -> failure keeps the row as PageFailed.
+    app.apply_contacts_page(7, Err(zrust_notify_cpui::contacts::LoadFailure {
+        kind: zrust_notify_cpui::contacts::LoadErrorKind::Network,
+        message: "down".into(),
+    }));
+    let dir = app.contacts.lock().unwrap();
+    assert!(dir.page_failed());
+    assert_eq!(dir.search("").len(), 1);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_retry_sse_then_success_sets_cursor_loaded() {
+    let mut app = clickb_app_bound(7);
+    app.retry_contacts_directory();
+    assert!(app.contacts.lock().unwrap().is_loading());
+    let page = zrust_notify_cpui::contacts::NodePage::parse(&serde_json::json!({
+        "items": [{"conv_id": "n1", "name": "Node One", "thread": "user"}],
+        "next_cursor": "c2"
+    })).unwrap();
+    app.apply_contacts_page(7, Ok(page));
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(dir.load_state(), &zrust_notify_cpui::contacts::LoadState::Loaded);
+    assert_eq!(dir.next_cursor(), Some("c2"));
+    assert_eq!(dir.search("").len(), 2, "SSE row + node row, no duplicate");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_retry_empty_loads_first_page() {
+    let mut app = traycrash_app(7);
+    app.retry_contacts_directory();
+    let dir = app.contacts.lock().unwrap();
+    assert_eq!(dir.load_state(),
+        &zrust_notify_cpui::contacts::LoadState::Failed(
+            zrust_notify_cpui::contacts::LoadErrorKind::NotConnected));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_retry_with_cursor_goes_next_page_without_clearing() {
+    let mut app = clickb_app_bound(7);
+    assert!(app.contacts.lock().unwrap().start_load(7, "work"));
+    let page = zrust_notify_cpui::contacts::NodePage::parse(&serde_json::json!({
+        "items": [{"conv_id": "n1", "name": "Node One", "thread": "user"}],
+        "next_cursor": "c2"
+    })).unwrap();
+    app.apply_contacts_page(7, Ok(page));
+    // Bound session with a cursor: retry resumes with the NEXT page, which
+    // starts an observable load and keeps the cursor/rows. The synthetic
+    // node at 127.0.0.1:1 is unreachable, so the loader thread replies with
+    // a failed page: state must leave `Loaded`, never clear a row, and keep
+    // the cursor (a failed next page is retryable from where it stopped).
+    app.retry_contacts_directory();
+    {
+        let dir = app.contacts.lock().unwrap();
+        assert!(dir.is_loading(), "retry with cursor must start the next page load");
+        assert_eq!(dir.next_cursor(), Some("c2"), "retry with cursor keeps the cursor");
+        assert_eq!(dir.search("").len(), 2, "SSE row + node row survive the retry start");
+    }
+    // Drain the background loader's reply (it cannot reach the synthetic
+    // node, so it delivers a failed page). Pump the bus until the directory
+    // leaves `Loading` or the deadline passes; this mirrors the real
+    // `update()` loop consuming `ContactsPage` without blocking on a waker.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // Bus is a FIFO; read all pending messages synchronously without
+        // blocking on a waker (the background loader thread pushes its
+        // reply via `push`).
+        let msgs: Vec<AppMsg> = app.bus.drain();
+        for msg in msgs {
+            if let AppMsg::ContactsPage(gen, res) = msg {
+                app.apply_contacts_page(gen, res);
+            }
+        }
+        let failed = app.contacts.lock().unwrap().page_failed();
+        if failed {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let dir = app.contacts.lock().unwrap();
+    assert!(dir.page_failed(), "failed next page must land in a Failed state");
+    assert_eq!(dir.next_cursor(), Some("c2"), "a failed next page keeps the cursor");
+    assert_eq!(dir.search("").len(), 2, "no row cleared by the failed next page");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_toggle_pin_filter_auto_both_ways() {
+    let mut app = clickb_app_with_sse(7);
+    let path = std::env::temp_dir().join(format!("clickb-{}.env", std::process::id()));
+    let mut saved = Settings::default();
+    saved.token = "synthetic".into();
+    settings::save(&path, &saved).unwrap();
+    app.env_path = Some(path.clone());
+    let c = clickb_contact(&app);
+    let key = c.popup_key();
+    let ident = zrust_notify_cpui::contacts::pin_identity(&c);
+    use crate::contacts_panel::ToggleKind as TK;
+    // Pin both ways.
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::Pin));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.popup_mgr.pinned_conversations().contains(&ident), "pin on");
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::Pin));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(!app.popup_mgr.pinned_conversations().contains(&ident), "pin off");
+    // Filter both ways.
+    assert!(!app.filter_prefs.enabled("work", &key));
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::Filter));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.filter_prefs.enabled("work", &key), "filter on");
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::Filter));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(!app.filter_prefs.enabled("work", &key), "filter off");
+    // Auto-image both ways.
+    assert!(!app.image_prefs.enabled("work", &key));
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::AutoImage));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(app.image_prefs.enabled("work", &key), "auto on");
+    app.bus.push(AppMsg::ContactToggle(app.epoch, c.clone(), TK::AutoImage));
+    cpui::doctest::update(|control| app.update(control));
+    assert!(!app.image_prefs.enabled("work", &key), "auto off");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn clickb_selected_sets_filter() {
+    let mut app = clickb_app_with_sse(7);
+    let path = std::env::temp_dir().join(format!("clickbs-{}.env", std::process::id()));
+    let mut saved = Settings::default();
+    saved.token = "synthetic".into();
+    settings::save(&path, &saved).unwrap();
+    app.env_path = Some(path.clone());
+    let c = clickb_contact(&app);
+    let expected = c.filter();
+    app.bus.push(AppMsg::ContactSelected(app.epoch, c));
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.popup_mgr.filter(), expected);
+    std::fs::remove_file(path).unwrap();
 }

@@ -1332,21 +1332,49 @@ impl NotifyApp {
 }
 
 impl NotifyApp {
+    /// Echo the generation the directory recorded in `begin()` — NOT
+    /// `self.epoch`, because the app epoch may have advanced past the value
+    /// that started this load (e.g. a session bound after `start_load`).
+    /// `apply_contacts_page` accepts a page only when its generation
+    /// matches both the current epoch AND this recorded generation.
+    fn contacts_generation(&self) -> u64 {
+        self.contacts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .load_generation()
+    }
+
     /// Kick a background node-directory load (first page only; further
     /// pages load lazily on scroll via `load_next_contacts_page`).
     /// Called when the contacts panel opens. No-op without a session.
     /// Loader results return via AppMsg::ContactsPage and are applied
     /// on the app thread, so page application never emits a toast.
     fn load_contacts_directory(&self) {
+        self.load_contacts_directory_inner(false);
+    }
+
+    /// First-page load. `keep_rows` retries (click-b): rows already on
+    /// screen (SSE `recent` + node rows) survive the reload start
+    /// instead of being cleared by `start_load`; `apply_page` dedupes
+    /// the re-fetched first page against them.
+    fn load_contacts_directory_inner(&self, keep_rows: bool) {
         let Some(session) = self.session.clone() else {
             // Not connected: record a failed load so the panel shows the
             // "Chưa kết nối node" error state (with retry) instead of
             // spinning on "Đang tải danh bạ…" forever. App stays alive.
             let generation = self.epoch;
-            self.contacts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .start_load(generation, &self.account);
+            let started = {
+                let mut dir = self.contacts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if keep_rows {
+                    dir.start_reload_first_page(generation, &self.account)
+                } else {
+                    dir.start_load(generation, &self.account)
+                }
+            };
+            if !started {
+                // A load is already in flight: leave its state intact.
+                return;
+            }
             self.contacts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1359,14 +1387,22 @@ impl NotifyApp {
         };
         let generation = self.epoch;
         // Mark the in-flight load on the app thread so stale pages drop.
-        let started = self
-            .contacts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .start_load(generation, &self.account);
+        let started = {
+            let mut dir = self.contacts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if keep_rows {
+                dir.start_reload_first_page(generation, &self.account)
+            } else {
+                dir.start_load(generation, &self.account)
+            }
+        };
         if !started {
             return;
         }
+        // Echo the generation the directory recorded (see click-d
+        // `apply_contacts_page`), not `self.epoch`: a session bound AFTER
+        // `start_load` bumps the app epoch, so the old tag would make
+        // `apply_contacts_page` drop the fresh page.
+        let generation = self.contacts_generation();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             let result = session.fetch_conversations(None).map_err(|error| LoadFailure {
@@ -1383,13 +1419,28 @@ impl NotifyApp {
     /// A failed next page keeps the loaded rows (`fail_load` never
     /// clears them) and the panel shows a retry strip.
     fn load_next_contacts_page(&self) {
-        let Some(session) = self.session.clone() else { return };
+        let Some(session) = self.session.clone() else {
+            eprintln!("Danh bạ: bỏ qua tải trang kế — chưa kết nối node");
+            return;
+        };
         let generation = self.epoch;
         let cursor = {
             let mut dir = self.contacts.lock().unwrap_or_else(|p| p.into_inner());
-            if !dir.start_next_page(generation, &self.account) { return; }
+            if !dir.start_next_page(generation, &self.account) {
+                // No silent dead end (click-b): auto-pagination and
+                // retry-with-cursor both land here when a load is in
+                // flight or no page ever produced a cursor.
+                eprintln!("Danh bạ: bỏ qua tải trang kế — loading={} has_more={}",
+                    dir.is_loading(), dir.has_more());
+                return;
+            }
             dir.next_cursor().map(str::to_string)
         };
+        // Echo the directory generation (see `load_contacts_directory_inner`):
+        // the app epoch may have advanced past `self.epoch` since the load
+        // started, and `apply_contacts_page` only accepts the directory's
+        // own recorded generation.
+        let generation = self.contacts_generation();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             let result = session.fetch_conversations(cursor.as_deref()).map_err(|error| LoadFailure {
@@ -1402,20 +1453,101 @@ impl NotifyApp {
         });
     }
 
-    /// Retry after a failed load: a fresh first-page load when no rows
-    /// exist yet, otherwise resume from the retained cursor (loaded
-    /// rows are never cleared by a failed page).
+    /// Retry after a failed load (click-b dead-button fix):
+    /// - rows + cursor → resume with the next page;
+    /// - rows but NO cursor (first page never succeeded; the rows on
+    ///   screen are SSE-observed) → reload the FIRST page keeping the
+    ///   rows visible — the old code called `load_next_contacts_page`
+    ///   here, whose `start_next_page` guard returned silently;
+    /// - no rows → fresh first-page load (as before).
+    /// Decision on existing rows: `start_load` clears only `node_rows`;
+    /// SSE `recent` rows ALWAYS survive a reload. The keep-rows reload
+    /// additionally retains node rows while fetching; `apply_page`
+    /// dedupes by key, so the refreshed first page cannot duplicate.
     fn retry_contacts_directory(&self) {
-        let any = self.contacts.lock().unwrap_or_else(|p| p.into_inner()).loaded_any();
-        if any {
+        let (any, more) = {
+            let dir = self.contacts.lock().unwrap_or_else(|p| p.into_inner());
+            (dir.loaded_any(), dir.has_more())
+        };
+        // No session nothing can be fetched, so retry records the same
+        // observable `Failed(NotConnected)` the panel shows when it opens
+        // without a node (`load_contacts_directory`). Two shapes (click-d):
+        //  - empty directory → stamp the failure directly. `start_load` is
+        //    deliberately NOT used: it would begin a load that can never be
+        //    answered (no loader thread) and leave the panel spinning on
+        //    "Đang tải danh bạ…" forever.
+        //  - rows on screen (SSE `recent`) but no cursor → a first page was
+        //    never fetched; keep the rows and report the failure.
+        if self.session.is_none() {
+            if !any {
+                // Empty directory: stamp the observable `NotConnected`
+                // failure directly. `start_load` is deliberately NOT used —
+                // it would begin a load no loader thread can answer,
+                // leaving the panel spinning on "Đang tải danh bạ…".
+                                self.contacts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mark_not_connected(0, &self.account);
+            } else {
+                // Rows already visible (SSE): a retry needs a fetch to run,
+                // and none can start without a session. Leave the state
+                // intact instead of clobbering an in-flight load.
+                eprintln!("Danh bạ: thử lại khi chưa kết nối node — giữ nguyên trạng thái");
+            }
+            return;
+        }
+        // Session bound. Rows + cursor → resume with the next page; rows but
+        // no cursor (the first page never succeeded; the rows on screen are
+        // SSE-observed) → reload the FIRST page keeping the rows visible;
+        // no rows → fresh first-page load (`load_contacts_directory()`), so a
+        // bound-but-rowless directory retries exactly like a fresh open.
+        if any && more {
             self.load_next_contacts_page();
+        } else if any {
+            self.load_contacts_directory_inner(true);
         } else {
             self.load_contacts_directory();
         }
     }
 
+    /// Bind a session to an existing app (click-c3 headless tests): the
+    /// production path builds `NotifyApp` with `session: Some(..)` and the
+    /// same `epoch`; without an explicit bind the headless app has NO
+    /// session, so every retry/first-page path takes the
+    /// "chưa kết nối node" branch and can never reach a page apply.
+    /// Test-only seam; `#[cfg(test)]` keeps it out of the shipped binary.
+    #[cfg(test)]
+    pub(crate) fn bind_test_session(&mut self, session: Arc<Session>) {
+        self.session = Some(session);
+    }
+
     fn apply_contacts_page(&mut self, generation: u64, result: Result<crate::contacts::NodePage, LoadFailure>) {
-        if generation != self.epoch {
+        // Freshness gate (click-d): a page belongs to the load that is
+        // actually in flight. It is accepted only when the echoed generation
+        // matches BOTH the app epoch and the generation the directory
+        // recorded in `begin()`. Both matter:
+        //  - the app epoch advances on reconnect (`SessionEnded` bumps it;
+        //    `connect()` starts a new load with the NEW epoch), so a page
+        //    from an older session's load must still drop, and
+        //  - the directory generation is independent of the app epoch and
+        //    is what `load_contacts_directory_inner` / `load_next_contacts_page`
+        //    echo. Checking the epoch alone dropped every page whose load
+        //    started before the current epoch (always the case headless,
+        //    where `start_load`/`retry` run on a traycrash app whose epoch
+        //    is already past the directory's initial generation) — the load
+        //    then never left `Loading` and the panel spun forever.
+        // Checking the directory generation alone would let a page from a
+        // pre-reconnect load apply to the post-reconnect directory. The
+        // conjunction is the correct "belongs to the load that is in
+        // flight" check.
+        let belongs_to_current_load = {
+            let dir = self
+                .contacts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            generation == dir.load_generation()
+        };
+        if generation != self.epoch || !belongs_to_current_load {
             return;
         }
         let account = self.account.clone();
