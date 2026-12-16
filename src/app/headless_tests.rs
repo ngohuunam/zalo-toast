@@ -440,6 +440,95 @@ fn faded_a_faded_download_button_follows_card_dim() {
     }
 }
 
+/// Linkdown-A visual gate harness (manual render, not an assertion
+/// suite): writes BMP snapshots of the REAL popup renderer for the
+/// LinkDown alert state and the recovered state (same message card,
+/// banner cleared by an incoming message) when
+/// ZRUST_LINKDOWN_RENDER_DIR is set. Run with:
+///   ZRUST_LINKDOWN_RENDER_DIR=<dir> cargo test --test toast_headless \
+///     linkdown_a_render_harness -- --ignored --nocapture
+/// Convert BMP->PNG externally; alpha is composited on dark because
+/// the snapshot is a transparent window over the desktop.
+#[test]
+#[ignore]
+fn linkdown_a_render_harness() {
+    let dir = std::env::var_os("ZRUST_LINKDOWN_RENDER_DIR").expect("set ZRUST_LINKDOWN_RENDER_DIR");
+    let save = |target: &Offscreen, name: &str| {
+        let image = target.snapshot();
+        let (w, h) = (image.width as usize, image.height as usize);
+        let bytes = (w * h * 4) as u32;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + bytes).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&image.pixels.iter().map(|p| p.to_le_bytes()).collect::<Vec<_>>().concat());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(&dir).join(name), bmp).unwrap();
+        println!("wrote {name} {w}x{h}");
+    };
+    let fixture = || {
+        let mut app = popup();
+        app.0.popup_mgr.add(Message::display_only(
+            "huunam", "room", "Nhóm Triển Khai Công Nghệ", "Mỹ Hạnh",
+            "Nay đi có 1 ngày", "live-1406", true, 1,
+        ));
+        app
+    };
+    // LinkDown state: reconnecting raises the banner above the card.
+    let mut app = fixture();
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+    let mut context = static_context();
+    let target = settle(&mut app, &mut context);
+    save(&target, "linkdown-a-render-linkdown.bmp");
+    // Connected state: replay interrupt -> reconnect -> message in.
+    // The degraded-prefixed connected status (engine effective_status)
+    // must clear the banner; the incoming message proves it too.
+    let mut app = fixture();
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert!(app.0.popup_mgr.alert(wall_now_ms()).is_some());
+    app.0.session_status(
+        0,
+        format!(
+            "Node báo tình trạng luồng tin đang suy giảm — failed: SIZE_MISMATCH (19 mục). {}",
+            zrust_notify_cpui::engine::STATUS_CONNECTED
+        ),
+    );
+    let (ack, received) = mpsc::channel();
+    app.0.deliver_message(
+        0,
+        Message::display_only(
+            "huunam", "room", "Nhóm Triển Khai Công Nghệ", "Mỹ Hạnh",
+            "Ko đi kịp ngân", "live-1406b", true, 1,
+        ),
+        ack,
+    );
+    assert!(received.try_recv().unwrap().is_ok());
+    assert!(
+        app.0.popup_mgr.alert(wall_now_ms()).is_none(),
+        "connected render must have no link banner"
+    );
+    let mut context = static_context();
+    let target = settle(&mut app, &mut context);
+    save(&target, "linkdown-a-render-connected.bmp");
+}
+
 /// Faded-A visual gate harness (manual render, not an assertion suite):
 /// writes BMP snapshots of the REAL popup renderer for the faded/hover x
 /// normal/compact states when ZRUST_FADED_RENDER_DIR is set. Run with:

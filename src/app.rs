@@ -50,7 +50,10 @@ pub enum AppMsg {
     TrayQuit,
     /// A message arrived; the engine thread blocks on the ack so the
     /// cursor only commits after the card exists (Go semantics).
-    Arrived(Message, mpsc::Sender<Result<(), Error>>),
+    /// Tagged with the connection epoch like every other session
+    /// signal, so a queued delivery from a superseded session
+    /// cannot clear the new session's link alert.
+    Arrived(u64, Message, mpsc::Sender<Result<(), Error>>),
     /// Session status line, tagged with the connection epoch.
     Status(u64, String),
     /// A connection-health transition from the node itself
@@ -913,9 +916,10 @@ impl NotifyApp {
             // The engine owns preflight and transient retries. A separate
             // one-shot preflight here would strand an offline startup.
             let bus2 = bus.clone();
+            let msg_epoch = epoch;
             let mut on_msg = move |m: Message| -> Result<(), Error> {
                 let (tx, rx) = mpsc::channel::<Result<(), Error>>();
-                bus2.push(AppMsg::Arrived(m, tx));
+                bus2.push(AppMsg::Arrived(msg_epoch, m, tx));
                 match rx.recv() {
                     Ok(r) => r,
                     Err(_) => Err(failure("DELIVERY", "The application is closing.")),
@@ -1095,8 +1099,18 @@ impl NotifyApp {
         if epoch != self.epoch {
             return false;
         }
-        let connected = self.auto_connect_epoch == Some(epoch)
-            && status == zrust_notify_cpui::engine::STATUS_CONNECTED;
+        // The engine may prefix the connected status with its
+        // degraded-bus warning (a cached preflight verdict kept
+        // for the session), so match the STATUS_CONNECTED tail
+        // instead of the whole string: exact equality missed
+        // every reconnect on a degraded node and left the
+        // LinkDown banner stuck over live traffic. The
+        // constants are status tails, never substrings of a
+        // longer user-facing sentence from elsewhere.
+        let connected_status = status
+            == zrust_notify_cpui::engine::STATUS_CONNECTED
+            || status.ends_with(zrust_notify_cpui::engine::STATUS_CONNECTED);
+        let connected = self.auto_connect_epoch == Some(epoch) && connected_status;
         if connected {
             self.auto_connect_epoch = None;
             self.settings_status = "Đã tự kết nối từ .env.".to_string();
@@ -1105,7 +1119,7 @@ impl NotifyApp {
         // clears the link slot; the engine's reconnect loop
         // raises it. The health slot is untouched — the node's
         // health snapshot re-decides it on the new stream.
-        if status == zrust_notify_cpui::engine::STATUS_CONNECTED {
+        if connected_status {
             self.popup_mgr.clear_alerts(true);
         } else if status == zrust_notify_cpui::engine::STATUS_RECONNECTING {
             // The engine reports RECONNECTING once per retry
@@ -1139,10 +1153,17 @@ impl NotifyApp {
     /// `down`/`needs_login` raise the standalone alert (an error
     /// surface, not a message card), `up` swaps it for the brief
     /// recovery notice. The app<->node session status is a
-    /// separate signal and is not touched here.
+    /// separate signal and is not touched here. One link-family
+    /// exception: health `up` arrived over the live path, so it
+    /// also clears a stale LinkDown/AuthDenied slot — otherwise
+    /// the link banner outlives a proven-live path whenever the
+    /// connected-status match is missed.
     fn on_health(&mut self, epoch: u64, h: HealthUpdate) {
         if epoch != self.epoch {
             return;
+        }
+        if h.state == "up" {
+            self.popup_mgr.clear_alerts(true);
         }
         let was_down = self
             .health
@@ -1478,7 +1499,15 @@ impl NotifyApp {
 
     /// Pausing intentionally consumes incoming messages; never stall the engine
     /// or replay a muted backlog on resume. Existing cards/health alerts remain.
-    fn deliver_message(&self, message: Message, ack: mpsc::Sender<Result<(), Error>>) {
+    fn deliver_message(&self, epoch: u64, message: Message, ack: mpsc::Sender<Result<(), Error>>) {
+        // Traffic on the current session proves the app<->node
+        // path is alive: drop any stale link alert before the
+        // card lands, so the banner never outlives live messages
+        // (owner 2026-12-16 14:06). A stale-epoch delivery still
+        // acks (the cursor contract) but clears nothing.
+        if epoch == self.epoch {
+            self.popup_mgr.clear_alerts(true);
+        }
         self.observe_contact(&message);
         if self.notifications_enabled {
             self.route_popup(message);
@@ -1640,8 +1669,8 @@ impl App for NotifyApp {
                 }
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => app.quit(),
-                AppMsg::Arrived(m, ack) => {
-                    self.deliver_message(m, ack);
+                AppMsg::Arrived(epoch, m, ack) => {
+                    self.deliver_message(epoch, m, ack);
                 }
                 AppMsg::Status(epoch, s) => {
                     if self.session_status(epoch, s) && !tray::notify_connected() {
@@ -1681,6 +1710,9 @@ impl App for NotifyApp {
                     if epoch == self.epoch {
                         self.interaction_queries.insert(key, (Instant::now(), false));
                         if let Ok(message) = result {
+                            // A fetched message also proves the
+                            // path is alive on this session.
+                            self.popup_mgr.clear_alerts(true);
                             self.observe_contact(&message);
                             self.route_popup(message);
                         }

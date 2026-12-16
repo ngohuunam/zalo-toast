@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed — thẻ "Không kết nối được tới node" không còn kẹt khi đường nối đã hồi phục (LINKDOWN-A)
+
+- Ca thật 2026-12-16 14:06 (v0.1.30): thẻ hệ thống LinkDown vẫn hiện trên chồng toast trong khi tin vẫn vào bình thường lúc 14:05/14:06. Nguyên nhân gốc ở phía app: (1) engine ghép cảnh báo `degraded` (verdict preflight được cache suốt phiên) phía trước `STATUS_CONNECTED`, còn app so khớp chuỗi bằng nhau tuyệt đối nên mọi lần nối lại trên node degraded đều bị bỏ qua và ô link không bao giờ được xoá; (2) health `up` chỉ xử lý ô health, không đụng ô link; (3) tin vào (`deliver_message`) không xoá alert link và `AppMsg::Arrived` không mang epoch. Nay app khớp đuôi `STATUS_CONNECTED` (kể cả dạng đã ghép cảnh báo), health `up` xoá thêm ô link, tin vào trên epoch hiện hành xoá ô link trước khi hiện thẻ (tin của phiên cũ vẫn ack nhưng không xoá alert của phiên mới nhờ epoch gắn vào `Arrived`), và tin lấy qua InteractionState trên epoch hiện hành cũng xoá. Không dùng timeout mù. Không bump version.
+- Kiểm chứng: test hồi quy mới `linkdown_clears_on_degraded_connected_and_health_up` (fail trên code cũ đúng assert degraded → pass sau sửa; gồm cả nhánh tin vào + epoch cũ) cùng các test kề (`session_end_and_reconnect_drive_link_alerts`, `repeated_reconnecting_keeps_the_first_start_and_the_snooze`, health, 3 caller của `deliver_message`) xanh; render tươi 2 trạng thái qua renderer thật (`results/linkdown-a-render-linkdown.png` có thẻ lỗi, `results/linkdown-a-render-connected.png` không còn thẻ) đã tự nhìn; `cargo check --target x86_64-pc-windows-gnu --all-targets` exit 0. GUI Windows thật NOT_VERIFIED.
+
+
 ## [0.1.30] — 2026-12-16
 
 ### Fixed — test CI Windows đỏ vì hàng nút Cập nhật thành 3 nút (MERGE0130-B)

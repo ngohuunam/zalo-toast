@@ -1389,6 +1389,7 @@ fn contacts_selection_restores_filtered_delivery_and_persists_only_preferences()
     });
     let (ack, received) = mpsc::channel();
     app.deliver_message(
+        app.epoch,
         Message::display_only("work", "room-37", "Team", "A", "hello", "m1", true, 1),
         ack,
     );
@@ -1433,7 +1434,7 @@ fn toggleui_e_popup_gate_keeps_history_and_visible_pin_without_resurrection() {
     let mut app = popup().0;
     let deliver = |app: &NotifyApp, account: &str, id: &str| {
         let (ack, received) = mpsc::channel();
-        app.deliver_message(Message::display_only(account, "r", "Room", "An", id, id, true, 1), ack);
+        app.deliver_message(app.epoch, Message::display_only(account, "r", "Room", "An", id, id, true, 1), ack);
         assert!(received.try_recv().unwrap().is_ok());
     };
     app.toggle_filter("a", "group:r");
@@ -1707,12 +1708,12 @@ fn desktop_notification_pause_acknowledges_without_replaying_backlog() {
     let mut app = popup().0;
     app.notifications_enabled = false;
     let (ack, received) = mpsc::channel();
-    app.deliver_message(message("muted"), ack);
+    app.deliver_message(app.epoch, message("muted"), ack);
     assert!(received.try_recv().unwrap().is_ok());
     assert!(app.popup_mgr.snapshot().is_empty());
     app.notifications_enabled = true;
     let (ack, received) = mpsc::channel();
-    app.deliver_message(message("visible"), ack);
+    app.deliver_message(app.epoch, message("visible"), ack);
     assert!(received.try_recv().unwrap().is_ok());
     assert_eq!(app.popup_mgr.snapshot().len(), 1);
 }
@@ -6882,6 +6883,98 @@ fn repeated_reconnecting_keeps_the_first_start_and_the_snooze() {
         .alert(first.since + zrust_notify_cpui::cards::ALERT_SNOOZE_MS + 1)
         .expect("alert returns after the snooze");
     assert_eq!(after.since, first.since);
+}
+
+#[test]
+fn linkdown_clears_on_degraded_connected_and_health_up() {
+    // Owner 2026-12-16 14:06: the LinkDown banner stayed above live
+    // 14:05/14:06 message cards. Two recovery signals were missed:
+    // (a) the engine prefixes STATUS_CONNECTED with the degraded
+    // warning, so the string never equals the constant the app
+    // compares against; (b) health `up` only re-decides the health
+    // slot and leaves the link slot untouched.
+    let mut app = popup();
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+    // Exact engine output after a reconnect when the cached
+    // preflight verdict is `degraded`
+    // (src/engine/mod.rs effective_status in run_inner).
+    let degraded_connected = format!(
+        "Node báo tình trạng luồng tin đang suy giảm — failed: SIZE_MISMATCH (19 mục). {}",
+        zrust_notify_cpui::engine::STATUS_CONNECTED
+    );
+    app.0.session_status(0, degraded_connected);
+    assert!(
+        app.0.popup_mgr.alert(wall_now_ms()).is_none(),
+        "degraded-prefixed STATUS_CONNECTED must clear the link slot"
+    );
+    // Health `up` also proves the path is alive: raise LinkDown
+    // again, then an `up` snapshot must clear it even when no
+    // connected status was matched.
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+    app.0.on_health(
+        0,
+        HealthUpdate {
+            account: "huunam".to_string(),
+            state: "up".to_string(),
+            since: wall_now_ms(),
+            attempt: 0,
+            last_error: String::new(),
+            downtime_ms: None,
+        },
+    );
+    assert!(
+        app.0.popup_mgr.alert(wall_now_ms()).is_none(),
+        "health up must clear the link slot"
+    );
+
+    // An incoming message on the current epoch is the strongest
+    // proof of life: it must clear the banner too. A stale-epoch
+    // delivery acks but clears nothing.
+    app.0.session_status(
+        0,
+        zrust_notify_cpui::engine::STATUS_RECONNECTING.to_string(),
+    );
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown
+    );
+    let (ack, received) = mpsc::channel();
+    app.0.deliver_message(
+        99,
+        Message::display_only("huunam", "room", "Room", "An", "stale", "stale-1", true, 1),
+        ack,
+    );
+    assert!(received.try_recv().unwrap().is_ok());
+    assert_eq!(
+        app.0.popup_mgr.alert(wall_now_ms()).unwrap().kind,
+        AlertKind::LinkDown,
+        "stale-epoch traffic must not clear the new session alert"
+    );
+    let (ack, received) = mpsc::channel();
+    app.0.deliver_message(
+        0,
+        Message::display_only("huunam", "room", "Room", "An", "live", "live-1", true, 1),
+        ack,
+    );
+    assert!(received.try_recv().unwrap().is_ok());
+    assert!(
+        app.0.popup_mgr.alert(wall_now_ms()).is_none(),
+        "incoming message on the current epoch must clear the link slot"
+    );
 }
 
 #[test]
