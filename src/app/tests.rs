@@ -595,6 +595,17 @@ fn hc_a_scrolled_first_line_hides_overlays_and_visible_rows_stay_in_body_without
         assert_eq!(viewport, app.0.history_viewports[&id]);
         assert_eq!(popup_size, app.0.popup_size);
         save_render(&target, &format!("hc-a-body-overlay-row-{index}.bmp"));
+        // react-b: leaving the merged hover zone closes the picker only after
+        // PICKER_CLOSE_GRACE (300 ms) even when moving into another row, so
+        // expire that timer deterministically before the next row's checks.
+        context.input.pointer = None;
+        for _ in 0..2 { context.frame(&mut target, &mut app); }
+        for left in app.0.picker_left_at.values_mut() {
+            *left = Instant::now() - PICKER_CLOSE_GRACE - Duration::from_millis(1);
+        }
+        context.frame(&mut target, &mut app);
+        assert!(!app.0.reaction_pickers.contains_key(&id),
+            "picker must close after leaving the merged zone past grace");
     }
 }
 
@@ -1699,10 +1710,12 @@ fn popup() -> Popup {
         desktop_tray: None,
         contacts: Arc::default(),
         contacts_view: Default::default(),
+        contacts_bubble_view: Default::default(),
         contacts_panel_state: Default::default(),
         contacts_slide: Default::default(),
         contacts_motion_enabled: true,
         contacts_deferred_window: None,
+        contacts_open_check: false,
         contacts_pointer_seen: false,
         contacts_leave_since: None,
         instance: None,
@@ -1724,6 +1737,8 @@ fn popup() -> Popup {
         message_rows: HashMap::new(),
         action_overlay_rects: HashMap::new(),
         picker_overlay_rects: HashMap::new(),
+        react_button_rects: HashMap::new(),
+        picker_panel_rects: HashMap::new(),
         picker_card_rects: HashMap::new(),
         history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
@@ -1751,6 +1766,8 @@ fn popup() -> Popup {
         image_prefs_error: None,
         image_toggle_rects: HashMap::new(),
         earlier_image_rects: HashMap::new(),
+        file_toggle_rects: HashMap::new(),
+        file_downloads: FileDownloads::default(),
         settings_status: String::new(),
         status: String::new(),
         health: None,
@@ -7346,4 +7363,484 @@ fn clickb_selected_sets_filter() {
     cpui::doctest::update(|control| app.update(control));
     assert_eq!(app.popup_mgr.filter(), expected);
     std::fs::remove_file(path).unwrap();
+}
+
+
+// ---------------------------------------------------------------------------
+// react-b: merged hover zone (react button + full picker shell + corridor).
+
+fn react_b_messages(count: usize) -> (Popup, u64, Vec<Message>) {
+    let mut app = popup();
+    let messages: Vec<Message> = (0..count)
+        .map(|i| {
+            let mut m = Message::display_only(
+                "acct",
+                "room",
+                "Nhóm React B",
+                "Alice",
+                &format!("row body {i}"),
+                &format!("rb-{i}"),
+                true,
+                i as i64,
+            );
+            m.interaction = Some(advisory(Some(true)));
+            m
+        })
+        .collect();
+    let mut id = 0;
+    for m in &messages {
+        id = app.0.popup_mgr.add(m.clone());
+    }
+    (app, id, messages)
+}
+
+fn react_b_frame_at(
+    app: &mut Popup,
+    context: &mut Context,
+    target: &mut Offscreen,
+    point: (f32, f32),
+    frames: usize,
+) {
+    context.input.pointer = Some(point);
+    for _ in 0..frames {
+        context.frame(target, app);
+    }
+}
+
+fn react_b_label_bounds(context: &Context) -> Vec<(String, cpui::accesskit::Rect)> {
+    context
+        .accessibility()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| {
+            let value = n.value().or(n.label())?;
+            (n.role() == cpui::accesskit::Role::Label
+                && (value.contains("row body") || value == "Nhóm React B"))
+                .then(|| (value.to_owned(), n.bounds().unwrap()))
+        })
+        .collect()
+}
+
+fn react_b_snapshot_state(app: &Popup, id: u64) -> (Vec<(u64, usize, (f32, f32, f32, f32))>, (f32, f32, f32, f32), (f32, f32)) {
+    let mut rows: Vec<_> = app
+        .0
+        .message_rows
+        .iter()
+        .filter(|((rid, _), _)| *rid == id)
+        .map(|((rid, idx), rect)| (*rid, *idx, *rect))
+        .collect();
+    rows.sort_by_key(|(_, idx, _)| *idx);
+    (rows, app.0.history_viewports[&id], app.0.popup_size)
+}
+
+#[test]
+fn react_b_picker_zone_geometry_covers_button_shell_gaps_corridor_and_unit_edges() {
+    let react = (100.0_f32, 100.0_f32, 30.0_f32, 30.0_f32);
+    // (picker rect, gap midpoint y, shell top, shell bottom): below and above placements.
+    for (picker, gap_y, shell_top, shell_bottom) in [
+        ((60.0_f32, 134.0_f32, 200.0_f32, 30.0_f32), 132.0_f32, 134.0_f32, 164.0_f32),
+        ((60.0_f32, 66.0_f32, 200.0_f32, 30.0_f32), 98.0_f32, 66.0_f32, 96.0_f32),
+    ] {
+        // centre of the react button
+        assert!(picker_zone_contains(react, picker, (115.0, 115.0)));
+        // four corners of the 200x30 picker shell, including the outer cells
+        for (px, py) in [
+            (60.0, shell_top),
+            (259.5, shell_top),
+            (60.0, shell_bottom - 0.5),
+            (259.5, shell_bottom - 0.5),
+        ] {
+            assert!(picker_zone_contains(react, picker, (px, py)), "shell corner {px},{py}");
+        }
+        // midpoint of the 4px gap and both ends of the 8px corridor band
+        assert!(picker_zone_contains(react, picker, (115.0, gap_y)));
+        assert!(picker_zone_contains(react, picker, (60.0, gap_y)));
+        assert!(picker_zone_contains(react, picker, (129.5, gap_y)));
+        // 1px outside the corridor on the left = not contained
+        assert!(!picker_zone_contains(react, picker, (59.0, gap_y)));
+        // x never opens past [picker.x, react.right] onto the neighbouring row text
+        assert!(!picker_zone_contains(react, picker, (131.0, gap_y)));
+        assert!(!picker_zone_contains(react, picker, (10.0, gap_y)));
+        // the five 4px gaps between the six 30px cells belong to the zone
+        let cell = picker_cell_width(picker.2);
+        assert!((cell - 30.0).abs() < 0.001);
+        for i in 0..5 {
+            let gx = picker.0 + (i as f32 + 1.0) * cell + i as f32 * PICKER_GAP + PICKER_GAP / 2.0;
+            assert!(
+                picker_zone_contains(react, picker, (gx, shell_top + PICKER_HEIGHT / 2.0)),
+                "cell gap {i}"
+            );
+            // cell centres stay inside as well
+            let cx = picker.0 + i as f32 * (cell + PICKER_GAP) + cell / 2.0;
+            assert!(picker_zone_contains(react, picker, (cx, shell_top + PICKER_HEIGHT / 2.0)));
+        }
+        // 1px outside the shell left/right/bottom
+        assert!(!picker_zone_contains(react, picker, (59.0, shell_top + 15.0)));
+        assert!(!picker_zone_contains(react, picker, (260.0, shell_top + 15.0)));
+        assert!(!picker_zone_contains(react, picker, (150.0, shell_bottom)));
+        // 1px outside the shell top (outside react/corridor too)
+        assert!(!picker_zone_contains(react, picker, (150.0, shell_top - 0.5)));
+    }
+    // 1px above the corridor band (outside react + shell) when picker is below
+    assert!(!picker_zone_contains(react, (60.0, 134.0, 200.0, 30.0), (70.0, 127.0)));
+    // 1px below the corridor band (outside react + shell) when picker is above
+    assert!(!picker_zone_contains(react, (60.0, 66.0, 200.0, 30.0), (70.0, 102.0)));
+    // 1px above the react button (picker below) and 1px above the shell (picker above)
+    assert!(!picker_zone_contains(react, (60.0, 134.0, 200.0, 30.0), (115.0, 99.0)));
+    assert!(!picker_zone_contains(react, (60.0, 66.0, 200.0, 30.0), (115.0, 65.0)));
+    // the shipped constants are untouched
+    assert_eq!(
+        (PICKER_WIDTH, PICKER_HEIGHT, PICKER_GAP, PICKER_SAFE_INSET, PICKER_CELL_COUNT),
+        (200.0, 30.0, 4.0, 8.0, 6)
+    );
+    assert_eq!(PICKER_BRIDGE, 8.0);
+    assert_eq!((REACTION_HOVER_DWELL.as_millis(), PICKER_CLOSE_GRACE.as_millis()), (500, 300));
+}
+
+#[test]
+fn react_b_hover_zone_keeps_picker_from_button_through_covered_row_into_picker_cells() {
+    let (mut app, id, messages) = react_b_messages(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for i in 0..3 {
+        assert!(app.0.message_rows.contains_key(&(id, i)), "row {i} missing");
+    }
+    let normal_rows = react_b_snapshot_state(&app, id);
+    let normal_card = app.0.picker_card_rects[&id];
+    let normal_text = react_b_label_bounds(&context);
+    assert!(!normal_text.is_empty());
+
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    let react = app.0.react_button_rects[&(id, 0)];
+    let picker = app.0.picker_panel_rects[&(id, 0)];
+    let below = picker.1 >= react.1 + react.3;
+    if !below {
+        assert!(picker.1 + picker.3 <= react.1, "picker must sit below or above the button");
+    }
+    // the 4px gap (react button -> picker) lies in the next row's hover lane
+    let gap_y = if below {
+        (react.1 + react.3 + picker.1) / 2.0
+    } else {
+        (picker.1 + picker.3 + react.1) / 2.0
+    };
+    let corridor_span = react.0 + react.2 - picker.0;
+    assert!(corridor_span > 0.0);
+    let corridor_x = picker.0 + corridor_span / 2.0;
+    let gap_point = (corridor_x, gap_y);
+    assert!(picker_zone_contains(react, picker, gap_point));
+    // a different row of the same card owns the pointer at this gap through its
+    // own hover lane (the bug scenario): the merged zone overrides that.
+    let other_row_lane_owner = (0..3).find(|index| {
+        *index != 0
+            && app
+                .0
+                .message_rows
+                .get(&(id, *index))
+                .is_some_and(|rect| message_row_hovered(*rect, Some(gap_point), true))
+    });
+    assert!(other_row_lane_owner.is_some(), "gap must cross a neighbouring row lane");
+
+    let cell = picker_cell_width(picker.2);
+    let mut path: Vec<(f32, f32)> = vec![
+        (react.0 + react.2 / 2.0, react.1 + react.3 / 2.0),
+        (corridor_x, if below { react.1 + react.3 - 1.0 } else { react.1 + 1.0 }),
+        (corridor_x, if below { react.1 + react.3 + 0.5 } else { picker.1 + picker.3 - 0.5 }),
+        gap_point,
+        (corridor_x, if below { picker.1 - 0.5 } else { picker.1 + picker.3 + 0.5 }),
+        (corridor_x, picker.1 + PICKER_HEIGHT / 2.0),
+    ];
+    for i in 0..5 {
+        let gx = picker.0 + (i as f32 + 1.0) * cell + i as f32 * PICKER_GAP + PICKER_GAP / 2.0;
+        path.push((gx, picker.1 + PICKER_HEIGHT / 2.0));
+    }
+    for i in 0..6 {
+        let cx = picker.0 + i as f32 * (cell + PICKER_GAP) + cell / 2.0;
+        path.push((cx, picker.1 + PICKER_HEIGHT / 2.0));
+    }
+    for point in path {
+        react_b_frame_at(&mut app, &mut context, &mut target, point, 2);
+        assert_eq!(
+            app.0.reaction_pickers.get(&id),
+            Some(&messages[0]),
+            "picker must stay open at {point:?} (react={react:?} picker={picker:?})"
+        );
+        let cells = &app.0.picker_overlay_rects[&(id, 0)];
+        assert_eq!(cells.len(), REACTION_PICKER_ICONS.len());
+        assert_eq!(app.0.picker_panel_rects[&(id, 0)], picker);
+        // no reflow: message rows/history/popup/card/text bounds stay identical
+        assert_eq!(react_b_snapshot_state(&app, id), normal_rows, "geometry reflowed at {point:?}");
+        assert_eq!(app.0.picker_card_rects[&id], normal_card);
+        assert_eq!(react_b_label_bounds(&context), normal_text);
+        assert!(!app.0.toasts.items[0].expanded, "picker must not expand the toast");
+        assert!(!app.0.composer_open.contains(&id));
+        // overlay stays strictly in BODY below the header
+        let image = target.snapshot();
+        let body = overlay_body_bounds(
+            normal_card,
+            normal_rows.1,
+            (image.width as f32, image.height as f32),
+        )
+        .expect("body bounds");
+        assert!(body.1 > normal_card.1, "header sits above body");
+        for rect in [react, picker] {
+            assert!(rect.0 >= body.0 && rect.0 + rect.2 <= body.0 + body.2 + 0.01);
+            assert!(rect.1 >= body.1 && rect.1 + rect.3 <= body.1 + body.3 + 0.01);
+        }
+    }
+    // click the heart cell: reacts to row 0's message only, closes picker,
+    // never opens the composer or expands the toast.
+    click_label(&mut app, &mut context, &mut target, reaction_glyph("heart"));
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(app.0.picker_overlay_rects.get(&(id, 0)).is_none());
+    assert!(app.0.picker_panel_rects.get(&(id, 0)).is_none());
+    let card = app.0.popup_mgr.snapshot().remove(0);
+    assert_eq!(card.reaction_for(&messages[0]).expect("row 0 reaction").icon, "heart");
+    assert!(card.reaction_for(&messages[1]).is_none());
+    assert!(card.reaction_for(&messages[2]).is_none());
+    assert!(!app.0.composer_open.contains(&id));
+    assert!(!app.0.toasts.items[0].expanded);
+    assert_eq!(app.0.message_rows.get(&(id, 0)), normal_rows.0.iter().find(|(_, idx, _)| *idx == 0).map(|(_, _, r)| r));
+    assert_eq!(app.0.history_viewports[&id], normal_rows.1);
+    assert_eq!(app.0.popup_size, normal_rows.2);
+}
+
+#[test]
+fn react_b_leave_zone_grace_reentry_cancels_and_other_row_is_not_instant() {
+    let (mut app, id, messages) = react_b_messages(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    let react = app.0.react_button_rects[&(id, 0)];
+    let picker = app.0.picker_panel_rects[&(id, 0)];
+    let gap_y = if picker.1 >= react.1 + react.3 {
+        (react.1 + react.3 + picker.1) / 2.0
+    } else {
+        (picker.1 + picker.3 + react.1) / 2.0
+    };
+    let in_zone = ((picker.0 + react.0 + react.2) / 2.0, gap_y);
+    assert!(picker_zone_contains(react, picker, in_zone));
+    // Outside point: another row's text, far left (not in corridor/button/shell).
+    let other = app.0.message_rows[&(id, 1)];
+    let outside = (other.0 + 2.0, other.1 + other.3 / 2.0);
+    assert!(!picker_zone_contains(react, picker, outside));
+
+    // Entering another row outside the zone must NOT close the picker at once:
+    // the single 300ms grace starts instead.
+    react_b_frame_at(&mut app, &mut context, &mut target, outside, 1);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]), "other row closed picker instantly");
+    assert!(app.0.picker_left_at.contains_key(&(id, 0)), "grace timer did not start");
+    // Still open inside the grace window.
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+
+    // Re-entering the merged zone within 300ms cancels the pending close.
+    react_b_frame_at(&mut app, &mut context, &mut target, in_zone, 2);
+    assert!(!app.0.picker_left_at.contains_key(&(id, 0)), "re-entry did not cancel grace");
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+
+    // Leave again; before 300ms still open, after 300ms closes.
+    react_b_frame_at(&mut app, &mut context, &mut target, outside, 1);
+    assert!(app.0.picker_left_at.contains_key(&(id, 0)));
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    app.0.picker_left_at.insert(
+        (id, 0),
+        Instant::now() - PICKER_CLOSE_GRACE - Duration::from_millis(100),
+    );
+    context.frame(&mut target, &mut app);
+    assert!(!app.0.reaction_pickers.contains_key(&id), "picker must close after grace");
+    assert!(app.0.picker_overlay_rects.get(&(id, 0)).is_none());
+    assert!(app.0.picker_panel_rects.get(&(id, 0)).is_none());
+    // A closed picker cannot be clicked open by a stale pill.
+    assert!(!app.0.toasts.items[0].expanded);
+}
+
+#[test]
+fn react_b_all_six_reactions_clickable_on_grouped_card() {
+    let (mut app, id, messages) = react_b_messages(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for icon in REACTION_PICKER_ICONS {
+        // Wait for the previous reaction to leave Sending (popup has no session;
+        // the callback fails fast, which is enough to make the card not busy).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let card = &app.0.popup_mgr.snapshot()[0];
+            if card.status != CardStatus::Sending && card.react_status != CardStatus::Sending {
+                break;
+            }
+            context.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        target = settle(&mut app, &mut context);
+        hover_message_row(&mut app, &mut context, &mut target, id, 0);
+        dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+        assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+        assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), REACTION_PICKER_ICONS.len());
+        click_label(&mut app, &mut context, &mut target, reaction_glyph(icon));
+        let card = app.0.popup_mgr.snapshot().remove(0);
+        assert_eq!(
+            card.reaction_for(&messages[0]).expect("row 0 reaction missing").icon,
+            icon
+        );
+        assert!(card.reaction_for(&messages[1]).is_none());
+        assert!(card.reaction_for(&messages[2]).is_none());
+        assert!(!app.0.reaction_pickers.contains_key(&id), "picker must close after {icon}");
+        assert!(!app.0.composer_open.contains(&id), "react must not open composer ({icon})");
+        assert!(!app.0.toasts.items[0].expanded, "react must not expand ({icon})");
+    }
+}
+
+#[test]
+fn react_b_locked_group_hides_actions_and_manager_guard_rejects_react() {
+    let (mut app, id, messages) = react_b_messages(2);
+    let mut locked = messages[0].clone();
+    locked.conversation_id = "locked-room".into();
+    locked.conversation_name = "Nhóm Khóa".into();
+    locked.message_id = "locked-1".into();
+    locked.interaction = Some(advisory(Some(false)));
+    let locked_id = app.0.popup_mgr.add(locked.clone());
+    assert_ne!(locked_id, id);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, locked_id, 0);
+    let tree = context.accessibility();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")), "locked row shows react");
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")), "locked row shows reply");
+    // Even forcing a picker target/dwell on the locked row cannot open it.
+    app.0.reaction_pickers.insert(locked_id, locked.clone());
+    app.0.react_hover_since.insert(
+        (locked_id, 0),
+        Instant::now() - REACTION_HOVER_DWELL - Duration::from_millis(100),
+    );
+    context.frame(&mut target, &mut app);
+    context.frame(&mut target, &mut app);
+    assert!(!app.0.reaction_pickers.contains_key(&locked_id));
+    assert!(app.0.picker_overlay_rects.get(&(locked_id, 0)).is_none());
+    assert!(app.0.picker_panel_rects.get(&(locked_id, 0)).is_none());
+    assert!(app.0.toasts.items.iter().all(|t| !t.expanded));
+    // Direct manager call bypassing the UI is rejected by the can_reply guard.
+    let before = app.0.popup_mgr.snapshot();
+    assert!(before.iter().find(|c| c.id == locked_id).unwrap().reactions.is_empty());
+    app.0.popup_mgr.react_message(locked_id, &locked, "heart");
+    let after = app.0.popup_mgr.snapshot();
+    let card = after.iter().find(|c| c.id == locked_id).unwrap();
+    assert!(card.reactions.is_empty(), "guarded react_message must not react to locked message");
+    assert_ne!(card.react_status, CardStatus::Sending);
+    assert!(card.react_message.is_none());
+    // Allowed card still reacts through the same manager path.
+    app.0.popup_mgr.react_message(id, &messages[0], "heart");
+    let allowed = app.0.popup_mgr.snapshot();
+    let card = allowed.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(card.reaction_for(&messages[0]).unwrap().icon, "heart");
+}
+
+#[test]
+fn react_c_frame5_picker_grace_hides_other_row_hover_actions_then_restores() {
+    let (mut app, id, messages) = react_b_messages(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), 6);
+    let react = app.0.react_button_rects[&(id, 0)];
+    let picker = app.0.picker_panel_rects[&(id, 0)];
+    let other = app.0.message_rows[&(id, 2)];
+    let outside = (other.0 + 2.0, other.1 + other.3 / 2.0);
+    assert!(!picker_zone_contains(react, picker, outside), "row 2 text must be outside the merged zone");
+
+    // Frame 5: cursor left the zone onto row 2 text (<300ms grace).
+    react_b_frame_at(&mut app, &mut context, &mut target, outside, 1);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]), "grace must keep the picker open");
+    assert!(app.0.picker_left_at.contains_key(&(id, 0)), "grace timer must be running");
+    assert_eq!(app.0.picker_overlay_rects.get(&(id, 0)).map(Vec::len), Some(6), "all six picker cells stay rendered");
+    assert!(app.0.picker_panel_rects.contains_key(&(id, 0)), "picker shell stays retained");
+    // Render-model: row 2 is hovered but its hover action overlay is not drawn/retained.
+    assert!(
+        app.0.action_overlay_rects.get(&(id, 2)).is_none(),
+        "row 2 hover action rects leaked under an open picker: {:?}",
+        app.0.action_overlay_rects
+    );
+    assert!(
+        app.0.action_overlay_rects.get(&(id, 0)).is_none(),
+        "owner row 0 is not hovered, so its actions stay hidden"
+    );
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "frame 5 render model must not expose {label} while the picker is open in grace"
+        );
+    }
+    // Still inside the grace window on the next frame: unchanged.
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    assert!(app.0.action_overlay_rects.get(&(id, 2)).is_none());
+    let tree = context.accessibility();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+
+    // Frame 6: grace expires (>300ms) -> picker closes and row 2 hover actions return.
+    app.0.picker_left_at.insert(
+        (id, 0),
+        Instant::now() - PICKER_CLOSE_GRACE - Duration::from_millis(100),
+    );
+    for _ in 0..4 {
+        context.frame(&mut target, &mut app);
+    }
+    assert!(!app.0.reaction_pickers.contains_key(&id), "picker must close after grace");
+    assert!(app.0.picker_overlay_rects.get(&(id, 0)).is_none());
+    assert!(app.0.picker_panel_rects.get(&(id, 0)).is_none());
+    let rects = app.0.action_overlay_rects.get(&(id, 2)).expect("row 2 hover action rects must return after grace");
+    assert_eq!(rects.len(), 2, "row 2 must expose react + reply buttons again: {rects:?}");
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "frame 6 render model must expose {label} on hovered row 2"
+        );
+    }
+}
+
+#[test]
+fn react_b_picker_flips_above_near_bottom_and_stays_clickable() {
+    let (mut app, id, messages) = react_b_messages(5);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    for i in 0..5 {
+        assert!(app.0.message_rows.contains_key(&(id, i)), "row {i} missing");
+    }
+    let target_index = 4;
+    hover_message_row(&mut app, &mut context, &mut target, id, target_index);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, target_index);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[target_index]));
+    let react = app.0.react_button_rects[&(id, target_index)];
+    let picker = app.0.picker_panel_rects[&(id, target_index)];
+    assert!(
+        picker.1 + picker.3 <= react.1,
+        "near the bottom the picker must flip above: react={react:?} picker={picker:?}"
+    );
+    let gap_y = (picker.1 + picker.3 + react.1) / 2.0;
+    let corridor = ((picker.0 + react.0 + react.2) / 2.0, gap_y);
+    assert!(picker_zone_contains(react, picker, corridor));
+    react_b_frame_at(&mut app, &mut context, &mut target, corridor, 2);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[target_index]));
+    assert_eq!(app.0.picker_overlay_rects[&(id, target_index)].len(), 6);
+    // move into the first cell (heart) and click it
+    let first_cell = (picker.0 + 15.0, picker.1 + 15.0);
+    react_b_frame_at(&mut app, &mut context, &mut target, first_cell, 2);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[target_index]));
+    click_label(&mut app, &mut context, &mut target, reaction_glyph("heart"));
+    let card = app.0.popup_mgr.snapshot().remove(0);
+    assert_eq!(card.reaction_for(&messages[target_index]).expect("row 4 reaction").icon, "heart");
+    for (i, m) in messages.iter().enumerate() {
+        if i != target_index {
+            assert!(card.reaction_for(m).is_none(), "wrong message row {i} reacted");
+        }
+    }
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(!app.0.composer_open.contains(&id));
 }

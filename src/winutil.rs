@@ -66,6 +66,8 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
 
 pub struct Monitor {
     pub device: String,
+    /// Real monitor rectangle (rcMonitor) in physical px: (left, top, right, bottom).
+    pub bounds: (i32, i32, i32, i32),
     pub work_area: (i32, i32, i32, i32),
     pub primary: bool,
 }
@@ -99,6 +101,7 @@ pub fn monitors() -> Vec<Monitor> {
             {
                 (*(data as *mut Vec<Monitor>)).push(Monitor {
                     device: String::from_utf16_lossy(&info.szDevice[..end]),
+                    bounds: (rc.left, rc.top, rc.right, rc.bottom),
                     work_area: (work.left, work.top, work.right, work.bottom),
                     primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                 });
@@ -242,6 +245,51 @@ pub fn integrity_rid() -> Option<u32> {
     }
 }
 
+/// User Downloads folder: Known Folder FOLDERID_Downloads, falling back to
+/// `%USERPROFILE%\Downloads` when the shell lookup fails. Never the install
+/// directory or the app's state/config folder.
+pub fn downloads_dir() -> Result<std::path::PathBuf, String> {
+    unsafe {
+        let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let hr = windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(
+            &windows_sys::Win32::UI::Shell::FOLDERID_Downloads,
+            windows_sys::Win32::UI::Shell::KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        if hr >= 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+            windows_sys::Win32::System::Com::CoTaskMemFree(raw as *const c_void);
+            if !path.is_empty() {
+                return Ok(std::path::PathBuf::from(path));
+            }
+        } else if !raw.is_null() {
+            windows_sys::Win32::System::Com::CoTaskMemFree(raw as *const c_void);
+        }
+    }
+    match std::env::var_os("USERPROFILE") {
+        Some(profile) if !profile.is_empty() => {
+            Ok(std::path::PathBuf::from(profile).join("Downloads"))
+        }
+        _ => Err("Không xác định được thư mục Downloads của Windows.".into()),
+    }
+}
+
+/// Open Explorer with the downloaded file selected (never executes the file).
+pub fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let arg = format!("/select,\"{}\"", path.display());
+    std::process::Command::new("explorer.exe")
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Không mở được thư mục Downloads: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,11 +299,13 @@ mod tests {
         let mut displays = vec![
             Monitor {
                 device: "left".to_string(),
+                bounds: (-1920, -200, 0, 840),
                 work_area: (-1920, -200, 0, 840),
                 primary: false,
             },
             Monitor {
                 device: "primary".to_string(),
+                bounds: (0, 0, 2560, 1400),
                 work_area: (0, 0, 2560, 1400),
                 primary: true,
             },

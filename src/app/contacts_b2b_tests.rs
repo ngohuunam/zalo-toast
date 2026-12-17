@@ -134,13 +134,11 @@ fn persisted_closed(env: &Path) -> bool {
 fn contacts_b2b_slide_open_close_240ms_and_respects_b2a_state() {
     let (mut p, mut c, mut t, env) = setup(3, 1.0, false);
     let t0 = 122_400_000i64;
-    // Tray enables background (starts hidden); edge hover opens the panel:
-    // state opens immediately, slide runs 0 -> 1 over 240ms.
+    // Tray ON shows the bubble; bubble click opens the panel: slide 0 -> 1 over 240ms.
     p.0.bus.push(AppMsg::Contacts);
     run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Hidden);
-    assert!(p.0.contacts_panel_state.tray_checked());
-    p.0.bus.push(AppMsg::ContactsEdgeHover);
+    p.0.bus.push(AppMsg::ContactsBubbleClick);
     run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
     assert!(p.0.contacts_panel_state.tray_checked());
@@ -186,15 +184,15 @@ fn contacts_b2b_slide_open_close_240ms_and_respects_b2a_state() {
     assert_eq!(persisted_closed(&env), true);
     assert!(!p.0.contacts_panel_state.tray_checked());
 
-    // Re-enable via tray, then edge hover to reopen; then hide via Esc:
-    // slide-out keeps ✓ and never writes persisted closed (b2a hide semantics).
+    // Re-enable via tray (bubble) + bubble click (panel Open); then Esc:
+    // slide-out keeps ✓ and never writes persisted closed (collapse to bubble).
     p.0.bus.push(AppMsg::Contacts);
     run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Hidden);
-    assert_eq!(persisted_closed(&env), false, "tray enable persists false");
-    p.0.bus.push(AppMsg::ContactsEdgeHover);
+    p.0.bus.push(AppMsg::ContactsBubbleClick);
     run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
+    assert_eq!(persisted_closed(&env), false, "tray enable persists false");
     let t2 = 200_000_000i64;
     frame(&mut p, &mut c, &mut t, t2);
     frame(&mut p, &mut c, &mut t, t2 + 240);

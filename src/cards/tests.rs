@@ -729,11 +729,14 @@ fn forbidden_card_rejects_send_without_losing_state_or_caching_group_policy() {
     m.set_quote(id, false);
     m.set_quote(id, true);
     assert!(!m.snapshot()[0].quoted);
+    // Locked group (can_reply=false) hides react/reply; the react-b manager
+    // guard drops the call before any reaction state or callback is created.
     m.react(id, "heart");
-    wait_until(
-        || m.snapshot()[0].react_status == Status::Succeeded,
-        "allowed reaction",
+    assert!(
+        m.snapshot()[0].reactions.is_empty(),
+        "locked card must not start a reaction"
     );
+    assert_ne!(m.snapshot()[0].react_status, Status::Sending);
     // Same conversation, absent advisory: no cached ban.
     let allowed = m.add(test_message("allowed"));
     m.set_draft(allowed, "reply");
@@ -1302,7 +1305,7 @@ fn reply_completion_preserves_edited_back_and_whitespace_drafts() {
 }
 
 #[test]
-fn fields_restricted_reply_guards_keep_draft_and_allow_reaction_without_thread_cache() {
+fn fields_restricted_reply_guards_keep_draft_and_reject_reaction_without_thread_cache() {
     let replies = Arc::new(AtomicUsize::new(0));
     let captured = replies.clone();
     let reply: QuoteSendFunc = Arc::new(move |_, _, _, _| {
@@ -1333,11 +1336,11 @@ fn fields_restricted_reply_guards_keep_draft_and_allow_reaction_without_thread_c
     assert!(c.idem.is_empty());
     assert_eq!(replies.load(Ordering::SeqCst), 0);
     m.react(id, "heart");
-    wait_until(
-        || m.snapshot()[0].react_status == Status::Succeeded,
-        "restricted reaction",
-    );
-    assert_eq!(reactions.load(Ordering::SeqCst), 1);
+    // Locked group (can_reply=false): react-b guard drops the call — no
+    // callback, no reaction state, and no cached ban for the thread.
+    assert_eq!(reactions.load(Ordering::SeqCst), 0);
+    assert!(m.snapshot()[0].reactions.is_empty());
+    assert_ne!(m.snapshot()[0].react_status, Status::Sending);
     assert_eq!(m.snapshot()[0].draft, c.draft);
     let next = m.add(test_message("same-thread-no-extra"));
     m.set_draft(next, "legacy reply");

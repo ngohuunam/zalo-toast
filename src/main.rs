@@ -9,6 +9,8 @@ pub use zrust_notify_cpui::{contacts, contacts_panel_state, contacts_slide, imag
 
 #[cfg(windows)]
 mod contacts_cpui;
+#[cfg(windows)]
+mod contacts_bubble;
 
 #[cfg(windows)]
 mod app;

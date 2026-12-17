@@ -22,8 +22,9 @@ use zrust_notify_cpui::cards::{
 use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker};
 use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
-    failure, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
+    failure, Attachment, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
 };
+use zrust_notify_cpui::file_dl::{FileDownloadState, FileDownloads};
 use zrust_notify_cpui::settings::{self, Settings};
 use zrust_notify_cpui::winpos;
 use zrust_notify_cpui::update::{self, UpdateEvent};
@@ -43,7 +44,11 @@ pub enum AppMsg {
     /// Esc / 1-second pointer leave: hide panel, stay enabled (✓ kept), no persist.
     ContactsHideTemp,
     /// Mouse entered the left dock edge while enabled+hidden: show panel.
-    ContactsEdgeHover,
+    /// Bubble Danh bạ được bấm: mở panel (slide-in + load), bubble ẩn.
+    ContactsBubbleClick,
+    /// Deferred no-op wake: the Open/Show visibility check runs at the top of
+    /// the NEXT update (CPUI applies open/show requests after update returns).
+    ContactsOpenCheck,
     /// The contacts panel was (re)shown: load the full node directory.
     LoadContacts,
     ContactSelected(u64, Contact),
@@ -320,6 +325,85 @@ fn image_row_dimmed(
         ui.request_repaint();
     }
     if visible && loading { ui.request_repaint_after(Duration::from_millis(100)); }
+    Some(button)
+}
+
+fn file_key(message: &Message, attachment: &Attachment) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}|{}",
+        message.account.len(), message.account,
+        message.conversation_id.len(), message.conversation_id,
+        message.message_id.len(), message.message_id,
+        attachment.href
+    )
+}
+
+/// One in-row download button for every attachment with an href. The text
+/// column always reserves `22 + 4 + actions_w`, so hover/loading/saved/failed
+/// never change text wrap, row height or card height. Locked groups still get
+/// the button (it never depends on can_reply). Right click is a no-op.
+fn file_row(
+    ui: &mut Ui<'_>, attachment: &Attachment, body: &toast::MessageBody, read_open: bool,
+    preview_lines: usize, dimmed: bool, actions_w: f32, key: &str, downloads: &FileDownloads,
+) -> Option<cpui::Response> {
+    let width = ui.available_width().max(1.0);
+    let narrow = width < NARROW_IMAGE_WIDTH;
+    let reserve = MESSAGE_LINE_HEIGHT + 4.0 + actions_w;
+    let text_w = (width - reserve).max(1.0);
+    let state = downloads.state(key);
+    let loading = matches!(state, FileDownloadState::Loading { .. });
+    let glyph = state.glyph();
+    let tooltip = state.tooltip(&attachment.title);
+    let mut theme = ui.theme();
+    theme.control_height_sm = MESSAGE_LINE_HEIGHT;
+    let button = ui.row().w_fill().gap(4.0).items_start().children(|ui| {
+        ui.column().w(text_w).children(|ui| {
+            if read_open {
+                body.render(ui, true);
+            } else {
+                let preview = body.compact_lines(
+                    ui.available_width(), ui.font_system(),
+                    cpui::Font::ui(ui.theme().font_size * ui.theme().text_scale),
+                    preview_lines,
+                );
+                preview.render_lines(ui, Some(preview_lines));
+            }
+        });
+        ui.with_theme(theme, |ui| {
+            let button = if glyph == "↓" {
+                ui.button("↓").small().icon(cpui::IconName::Download).icon_only()
+            } else {
+                ui.button(glyph).small().w(MESSAGE_LINE_HEIGHT)
+            };
+            let button = if dimmed || narrow { button.ghost() } else { button.outline() };
+            button.tooltip(tooltip).response()
+        })
+    });
+    if button.clicked() && !loading {
+        match downloads.state(key) {
+            FileDownloadState::Idle | FileDownloadState::Failed { .. } => {
+                let dir = winutil::downloads_dir().and_then(|dir| {
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("Không ghi được file vào Downloads: {e}"))?;
+                    Ok(dir)
+                });
+                match dir {
+                    Ok(dir) => downloads.start(key.to_string(), attachment.href.clone(), attachment.title.clone(), dir),
+                    Err(reason) => downloads.fail(key, &reason),
+                }
+            }
+            FileDownloadState::Saved { path } => {
+                if path.exists() {
+                    let _ = winutil::reveal_in_explorer(&path);
+                } else {
+                    downloads.mark_missing(key);
+                }
+            }
+            FileDownloadState::Loading { .. } => {}
+        }
+        ui.request_repaint();
+    }
+    if loading { ui.request_repaint_after(Duration::from_millis(100)); }
     Some(button)
 }
 
@@ -754,6 +838,7 @@ pub struct NotifyApp {
     desktop_tray: Option<tray::DesktopTray>,
     contacts: Arc<Mutex<Directory>>,
     contacts_view: crate::contacts_cpui::PanelView,
+    contacts_bubble_view: crate::contacts_bubble::BubbleView,
     contacts_panel_state: crate::contacts_panel_state::PanelState,
     /// 240ms ease-out-cubic slide (transform + opacity) of the CPUI panel.
     contacts_slide: crate::contacts_slide::Slide,
@@ -768,6 +853,9 @@ pub struct NotifyApp {
     /// Wall-clock ms when the pointer left the visible panel; hide after 1000ms,
     /// cleared if the pointer returns before then.
     contacts_leave_since: Option<i64>,
+    /// Set when Open/Show was requested; next update verifies the panel window
+    /// is actually visible and reports loudly when it is not (rule 12).
+    contacts_open_check: bool,
     instance: Option<cpui_desktop::SingleInstance>,
     shortcuts: Option<cpui_desktop::GlobalShortcuts>,
     notifications_enabled: bool,
@@ -788,6 +876,11 @@ pub struct NotifyApp {
     message_rows: HashMap<(u64, usize), (f32, f32, f32, f32)>,
     action_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
     picker_overlay_rects: HashMap<(u64, usize), Vec<(f32, f32, f32, f32)>>,
+    // Retained hover-zone geometry: the real react button hit rect and the
+    // full picker panel shell (200x30 incl. the 4px gaps between cells).
+    // Independent of action_overlay_rects, which is removed when unhovered.
+    react_button_rects: HashMap<(u64, usize), (f32, f32, f32, f32)>,
+    picker_panel_rects: HashMap<(u64, usize), (f32, f32, f32, f32)>,
     // Exact retained card surface, used only to contain the floating picker.
     picker_card_rects: HashMap<u64, (f32, f32, f32, f32)>,
     history_viewports: HashMap<u64, (f32, f32, f32, f32)>,
@@ -835,6 +928,11 @@ pub struct NotifyApp {
     image_prefs_error: Option<String>,
     image_toggle_rects: HashMap<u64, (f32, f32, f32, f32)>,
     earlier_image_rects: HashMap<u64, Vec<(f32, f32, f32, f32)>>,
+    /// In-row file download buttons keyed by (card, message index); excluded
+    /// from body-click reading/composer/picker hit testing.
+    file_toggle_rects: HashMap<(u64, usize), (f32, f32, f32, f32)>,
+    /// Per-attachment download state (account|conv|msg|href), never serialized.
+    file_downloads: FileDownloads,
     settings_status: String,
     status: String,
     /// Latest connection-health state reported by the node for its
@@ -1021,6 +1119,8 @@ impl NotifyApp {
         self.window_monitor = settings.window_monitor;
     }
 
+    /// Publish the panel mode + selected monitor to the edge watcher thread.
+
     fn save_settings(&mut self) {
         let Some(path) = &self.env_path else {
             self.settings_status =
@@ -1144,29 +1244,19 @@ impl NotifyApp {
         use crate::contacts_panel_state::Effect;
         let animate = self.contacts_motion_enabled;
         match transition.effect {
-            Effect::Open => {
-                app.open_window(contacts_window(), contacts_options(&self.monitor));
-                if transition.focus {
-                    app.focus_window(contacts_window());
-                }
-                self.contacts_deferred_window = None;
-                if animate {
-                    self.contacts_slide.snap(0.0);
-                    self.contacts_slide.request(1.0);
-                } else {
-                    self.contacts_slide.snap(1.0);
-                }
-            }
-            Effect::EnableHidden => {
-                // Background enabled: create the panel window hidden so the
-                // edge-hover unhide can show it later.
-                app.open_window(contacts_window(), contacts_options(&self.monitor));
-                app.hide_window(contacts_window());
+            Effect::ShowBubble => {
+                // Bubble hiện ngay (startup persist bật / bật tray); panel không mở.
+                app.open_window(bubble_window(), bubble_options(&self.monitor));
+                self.contacts_open_check = false;
                 self.contacts_deferred_window = None;
                 self.contacts_slide.snap(0.0);
             }
-            Effect::Show => {
-                app.show_window(contacts_window());
+            Effect::Open => {
+                // Bấm bubble: bubble ẩn, panel slide-in + load.
+                app.close_window(bubble_window());
+                app.open_window(contacts_window(), contacts_options(&self.monitor));
+                self.contacts_open_check = true;
+                self.bus.push(AppMsg::ContactsOpenCheck);
                 if transition.focus {
                     app.focus_window(contacts_window());
                 }
@@ -1178,7 +1268,23 @@ impl NotifyApp {
                     self.contacts_slide.snap(1.0);
                 }
             }
+            Effect::Collapse => {
+                // Thu gọn / Esc / rời chuột 1s: panel ẩn dần, bubble hiện lại.
+                app.open_window(bubble_window(), bubble_options(&self.monitor));
+                self.contacts_open_check = false;
+                if animate {
+                    self.contacts_slide.request(0.0);
+                    self.contacts_deferred_window = Some(Effect::Collapse);
+                } else {
+                    self.contacts_deferred_window = None;
+                    self.contacts_slide.snap(0.0);
+                    app.hide_window(contacts_window());
+                }
+            }
             Effect::Close => {
+                // × / tắt tray: tắt hẳn panel + bubble, ✓ mất, persist closed.
+                app.close_window(bubble_window());
+                self.contacts_open_check = false;
                 if animate {
                     self.contacts_slide.request(0.0);
                     self.contacts_deferred_window = Some(Effect::Close);
@@ -1188,16 +1294,6 @@ impl NotifyApp {
                     app.close_window(contacts_window());
                 }
             }
-            Effect::Hide => {
-                if animate {
-                    self.contacts_slide.request(0.0);
-                    self.contacts_deferred_window = Some(Effect::Hide);
-                } else {
-                    self.contacts_deferred_window = None;
-                    self.contacts_slide.snap(0.0);
-                    app.hide_window(contacts_window());
-                }
-            }
         }
         if let Some(closed) = transition.persist {
             self.persist_contacts_closed(closed);
@@ -1205,7 +1301,7 @@ impl NotifyApp {
         if transition.load {
             self.bus.push(AppMsg::LoadContacts);
         }
-        if matches!(transition.effect, Effect::Open | Effect::Show | Effect::Hide | Effect::EnableHidden) {
+        if matches!(transition.effect, Effect::Open | Effect::ShowBubble) {
             self.contacts_pointer_seen = false;
             self.contacts_leave_since = None;
         }
@@ -1873,18 +1969,18 @@ impl App for NotifyApp {
             tray.poll();
             tray.set_contacts_enabled(self.contacts_panel_state.tray_checked());
         }
-        // Background-run panel: hovering the left dock edge unhides it.
-        if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Hidden {
-            let area = winutil::work_area(&self.monitor).or_else(|| {
-                winutil::monitors().first().map(|m| m.work_area)
-            });
-            if let (Some(area), Some(point)) = (area, winutil::cursor_pos()) {
-                let edge = 8;
-                if point.0 >= area.0 && point.0 <= area.0 + edge
-                    && point.1 >= area.1 && point.1 < area.3
-                {
-                    self.bus.push(AppMsg::ContactsEdgeHover);
-                }
+        // Edge hover is owned by the watcher thread (contacts_edge_watch):
+        // poll ~150ms only while Hidden, condvar sleep otherwise.
+        if self.contacts_open_check {
+            self.contacts_open_check = false;
+            if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Open
+                && !app.is_window_visible(contacts_window())
+            {
+                let message =
+                    "Không mở được cửa sổ Danh bạ: yêu cầu hiển thị nhưng cửa sổ chưa hiện."
+                        .to_string();
+                eprintln!("{message}");
+                self.status = message;
             }
         }
         if let Some(instance) = &self.instance {
@@ -1953,11 +2049,12 @@ impl App for NotifyApp {
                         self.apply_contacts_transition(app, transition);
                     }
                 }
-                AppMsg::ContactsEdgeHover => {
-                    if let Some(transition) = self.contacts_panel_state.edge_hover() {
+                AppMsg::ContactsBubbleClick => {
+                    if let Some(transition) = self.contacts_panel_state.bubble_clicked() {
                         self.apply_contacts_transition(app, transition);
                     }
                 }
+                AppMsg::ContactsOpenCheck => {}
                 AppMsg::LoadContacts => self.load_contacts_directory(),
                 AppMsg::ContactsNextPage => self.load_next_contacts_page(),
                 AppMsg::ContactsRetry => self.retry_contacts_directory(),
@@ -2158,13 +2255,14 @@ impl App for NotifyApp {
             self.popup_mgr.clear();
             self.toasts = ToastStack::default();
         }
-        if window == contacts_window() {
-            // External close request (Alt+F4 / OS): treat like × so the
-            // panel does not reappear on its own and the tray ✓ clears.
+        if window == contacts_window() || window == bubble_window() {
+            // External close request (Alt+F4 / OS) on panel or bubble: treat
+            // like × so nothing reappears on its own and the tray ✓ clears.
             let transition = self.contacts_panel_state.close_clicked();
             if transition.persist.is_some() {
                 self.persist_contacts_closed(true);
             }
+            self.contacts_open_check = false;
         }
         if window == Window::MAIN {
             // Owner 2026-12-17: remember the main-window placement before
@@ -2185,6 +2283,10 @@ impl App for NotifyApp {
             self.contacts_ui(ui);
             return;
         }
+        if ui.window() == bubble_window() {
+            self.bubble_ui_at(ui, wall_now_ms());
+            return;
+        }
         if ui.window() == popup_window() {
             self.popup_ui(ui);
         } else if ui.window() == image_window() {
@@ -2199,15 +2301,56 @@ impl App for NotifyApp {
 
 fn contacts_window() -> Window { Window::named("contacts-cpui") }
 
-fn contacts_options(monitor: &str) -> Options {
+fn bubble_window() -> Window { Window::named("contacts-bubble") }
+
+/// Danh bạ bubble: CPUI window 44x44 (phương án A, vuông r=8), mép trái giữa
+/// dọc work area của monitor đang chọn (logical px, clamp trong work area).
+fn bubble_options(monitor: &str) -> Options {
+    use crate::contacts_bubble::{BUBBLE_SIZE, bubble_position_for};
     let area = winutil::work_area(monitor).unwrap_or((0, 0, 1920, 1080));
+    let (x, y) = bubble_position_for(area, winutil::system_scale_factor());
+    Options::new("Danh bạ")
+        .size(BUBBLE_SIZE, BUBBLE_SIZE)
+        .position(x, y)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .appearance(Appearance::Dark)
+        .themes(dark_theme(), dark_theme())
+        .visible(true)
+}
+
+fn contacts_options(monitor: &str) -> Options {
+    contacts_options_with(monitor, true)
+}
+
+/// Startup hidden: create the window already hidden so the first frame never
+/// flashes on screen (options.visible(false)), no hide request needed.
+fn contacts_options_hidden(monitor: &str) -> Options {
+    contacts_options_with(monitor, false)
+}
+
+fn contacts_options_with(monitor: &str, visible: bool) -> Options {
+    let area = winutil::work_area(monitor).unwrap_or((0, 0, 1920, 1080));
+    // Win32 work areas are physical px; CPUI Options::position takes logical
+    // px. Bootstrap converts with the system DPI scale (approximation for
+    // mixed-DPI multi-monitor; the selected monitor's work area is used).
+    let work = winpos::logical_work_area(area, winutil::system_scale_factor());
     Options::new("Danh bạ").size(360, 720)
-        .position(area.0, area.1).resizable(false).decorations(false)
+        .position(work.0 as f32, work.1 as f32).resizable(false).decorations(false)
         .always_on_top(true).appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme())
+        .visible(visible)
 }
 
 impl NotifyApp {
+    fn bubble_ui_at(&mut self, ui: &mut Ui<'_>, now: i64) {
+        if self.contacts_bubble_view.ui(ui, now) {
+            self.bus.push(AppMsg::ContactsBubbleClick);
+        }
+        ui.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn contacts_ui(&mut self, ui: &mut Ui<'_>) {
         self.contacts_ui_at(ui, wall_now_ms());
     }
@@ -2221,7 +2364,7 @@ impl NotifyApp {
             if let Some(effect) = self.contacts_deferred_window.take() {
                 match effect {
                     crate::contacts_panel_state::Effect::Close => ui.close_window(),
-                    crate::contacts_panel_state::Effect::Hide => ui.hide_window(),
+                    crate::contacts_panel_state::Effect::Collapse => ui.hide_window(),
                     _ => {}
                 }
             }
@@ -2326,6 +2469,13 @@ impl NotifyApp {
                         ui.close_window();
                     }
                 }
+                Action::Collapse => {
+                    // Nút "Thu gọn": panel thu về bubble (giữ ✓, không persist).
+                    if !motion {
+                        ui.hide_window();
+                    }
+                    self.bus.push(AppMsg::ContactsHideTemp);
+                }
                 Action::Select(key) => if let Some(c) = contacts.get(&key) {
                     self.bus.push(AppMsg::ContactSelected(epoch, c.clone()));
                 },
@@ -2352,7 +2502,7 @@ impl NotifyApp {
         if let Some(effect) = deferred_window {
             match effect {
                 crate::contacts_panel_state::Effect::Close => ui.close_window(),
-                crate::contacts_panel_state::Effect::Hide => ui.hide_window(),
+                crate::contacts_panel_state::Effect::Collapse => ui.hide_window(),
                 _ => {}
             }
         }
@@ -2779,6 +2929,19 @@ impl NotifyApp {
 
     fn render_popup_at(&mut self, ui: &mut Ui<'_>, now: Instant, motion: bool) {
         let cards = self.popup_mgr.snapshot();
+        {
+            // Dismissed/closed cards (or a changed owner) lose their downloads:
+            // cancel in-flight workers and remove their states.
+            let mut keep = HashSet::new();
+            for card in &cards {
+                for message in card.messages.iter() {
+                    if let Some(attachment) = &message.attachment {
+                        keep.insert(file_key(message, attachment));
+                    }
+                }
+            }
+            self.file_downloads.cancel_except(&keep);
+        }
         let overflow = self.popup_mgr.overflow();
         let filtered = self.popup_mgr.filtered_count();
         let now_ms = wall_now_ms();
@@ -2793,9 +2956,12 @@ impl NotifyApp {
         self.message_rows.retain(|(id, _), _| ids.contains(id));
         self.history_viewports.retain(|id, _| ids.contains(id));
         self.image_toggle_rects.retain(|id, _| ids.contains(id));
+        self.file_toggle_rects.retain(|(id, _), _| ids.contains(id));
         self.earlier_image_rects.retain(|id, _| ids.contains(id));
         self.action_overlay_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_overlay_rects.retain(|(id, _), _| ids.contains(id));
+        self.react_button_rects.retain(|(id, _), _| ids.contains(id));
+        self.picker_panel_rects.retain(|(id, _), _| ids.contains(id));
         self.picker_card_rects.retain(|id, _| ids.contains(id));
         if toasts.is_empty() && alert.is_none() && filtered == 0 {
             TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
@@ -2927,7 +3093,7 @@ impl NotifyApp {
                     .chain(self.picker_overlay_rects.values())
                     .any(|rects| hit_rects_contains(rects, p))
                     || self.composer_overlay_rects.values().copied().any(|rect| rect_contains(rect, p));
-                let on_toggle = self.image_toggle_rects.values().chain(self.earlier_image_rects.values().flatten()).any(|rect| rect_contains(*rect, p));
+                let on_toggle = self.image_toggle_rects.values().chain(self.earlier_image_rects.values().flatten()).any(|rect| rect_contains(*rect, p)) || self.file_toggle_rects.values().any(|rect| rect_contains(*rect, p));
                 (!on_overlay && !on_toggle).then(|| row_at(p, 0.0)
                     .or_else(|| row_at(p, 12.0))
                     .map(|key| (key, p))).flatten()
@@ -2950,6 +3116,7 @@ impl NotifyApp {
                                     && p.1 >= y - 12.0 && p.1 < y + h + 12.0
                                     && !on_overlay
                                     && !self.image_toggle_rects.values().chain(self.earlier_image_rects.values().flatten()).any(|rect| rect_contains(*rect, p))
+                                    && !self.file_toggle_rects.values().any(|rect| rect_contains(*rect, p))
                                     && self.history_viewports.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                                     && self.picker_card_rects.get(&cid).is_some_and(|rect| rect_contains(*rect, p))
                             });
@@ -3426,14 +3593,26 @@ impl NotifyApp {
         }
         let composer_visible = self.composer_open.contains(&card.id);
         let mut picker_target = self.reaction_pickers.get(&card.id).cloned();
+        // Frame 5 fix: a picker open in another card also hides hover action
+        // buttons of rows that do not own it.
+        let other_card_picker_open = self.reaction_pickers.keys().any(|id| *id != card.id);
         // A floating picker owns the pointer above the history beneath it.
         // Otherwise a later row can reveal an action overlay on release and
         // steal the picker click after an arrival adds that row.
         let picker_pointer_owner = picker_target.as_ref().and_then(|target| {
             card.messages.iter().position(|message| message == target)
                 .filter(|index| ui.pointer().is_some_and(|pointer| {
-                    self.picker_overlay_rects.get(&(card.id, *index))
-                        .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                    match (
+                        self.react_button_rects.get(&(card.id, *index)).copied(),
+                        self.picker_panel_rects.get(&(card.id, *index)).copied(),
+                    ) {
+                        (Some(react), Some(picker)) => picker_zone_contains(react, picker, pointer),
+                        _ => self.picker_overlay_rects.get(&(card.id, *index))
+                            .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                            || self.action_overlay_rects.get(&(card.id, *index))
+                                .and_then(|rects| rects.first())
+                                .is_some_and(|rect| rect_contains(*rect, pointer)),
+                    }
                 }))
         });
         // Resolve once from the same retained snapshot for every row. At 26px
@@ -3467,34 +3646,19 @@ impl NotifyApp {
         let current_row = self.hover_row.filter(|(id, _)| *id == card.id).map(|(_, index)| index);
         let row_pointer_owner = picker_pointer_owner.or_else(||
             message_hover_owner(&hover_candidates, ui.pointer(), current_row));
-        // Explicitly entering another row's text supersedes the old picker.
-        // Otherwise its leave grace lets floating cells reclaim ownership when
-        // the pointer moves from that text to the new row's action buttons.
-        // Actual picker hits still win above; gaps/absence keep their grace.
-        if !self.press_active && picker_pointer_owner.is_none() {
-            let entered_other_row = row_pointer_owner.is_some_and(|index| {
-                picker_target.as_ref().is_some_and(|target| card.messages.get(index) != Some(target))
-                    && self.message_rows.get(&(card.id, index))
-                        .is_some_and(|rect| ui.pointer().is_some_and(|p| rect_contains(*rect, p)))
-            });
-            if entered_other_row {
-                if let Some(index) = picker_target.as_ref()
-                    .and_then(|target| card.messages.iter().position(|message| message == target)) {
-                    self.picker_overlay_rects.remove(&(card.id, index));
-                    self.picker_hover.remove(&(card.id, index));
-                    self.picker_left_at.remove(&(card.id, index));
-                    self.react_hover_since.remove(&(card.id, index));
-                    self.react_hover_lost.remove(&(card.id, index));
-                }
-                picker_target = None;
-            }
-        }
+        // Leaving the merged hover zone — even straight into another row's
+        // text — goes through the single PICKER_CLOSE_GRACE timer below; no
+        // row transition clears the picker immediately. Re-entering the zone
+        // cancels the pending close.
         let picker_card_rect = self.picker_card_rects.get(&card.id).copied();
         let mut next_picker_card_rect = None;
         let message_rows = &mut self.message_rows;
+        let file_downloads = &self.file_downloads;
         let composer_overlay_rects = &mut self.composer_overlay_rects;
         let action_overlay_rects = &mut self.action_overlay_rects;
         let picker_overlay_rects = &mut self.picker_overlay_rects;
+        let react_button_rects = &mut self.react_button_rects;
+        let picker_panel_rects = &mut self.picker_panel_rects;
         let react_hover_since = &mut self.react_hover_since;
         let react_hover_lost = &mut self.react_hover_lost;
         let picker_hover = &mut self.picker_hover;
@@ -3550,6 +3714,7 @@ impl NotifyApp {
         let mut measured_height = 0.0;
         let mut enabled = auto_images;
         let mut toggle_rects = Vec::new();
+        let mut file_rects: Vec<((u64, usize), (f32, f32, f32, f32))> = Vec::new();
         let has_images = card.messages.iter().any(|m| m.media.is_some());
         let prefs_error = self.image_prefs_error.as_deref();
         let mut header_bottom = 0.0;
@@ -3717,6 +3882,9 @@ impl NotifyApp {
                                                                     if !message.can_reply() && picker_target.as_ref() == Some(message) {
                                                                         picker_target = None;
                                                                         picker_left_at.remove(&(card.id, index));
+                                                                        picker_overlay_rects.remove(&(card.id, index));
+                                                                        picker_panel_rects.remove(&(card.id, index));
+                                                                        react_button_rects.remove(&(card.id, index));
                                                                     }
                                                                     if !row_hovered || !message.can_reply() {
                                                                         // The buttons live inside the row:
@@ -3781,11 +3949,17 @@ impl NotifyApp {
                                                                     // zone resets the grace timer.
                                                                     if picker_target.as_ref() == Some(message) {
                                                                         let zone_hovered = ui.pointer().is_some_and(|pointer| {
-                                                                            action_overlay_rects.get(&(card.id, index))
-                                                                                .and_then(|rects| rects.first())
-                                                                                .is_some_and(|rect| rect_contains(*rect, pointer))
-                                                                                || picker_overlay_rects.get(&(card.id, index))
-                                                                                    .is_some_and(|rects| hit_rects_contains(rects, pointer))
+                                                                            match (
+                                                                                react_button_rects.get(&(card.id, index)).copied(),
+                                                                                picker_panel_rects.get(&(card.id, index)).copied(),
+                                                                            ) {
+                                                                                (Some(react), Some(picker)) => picker_zone_contains(react, picker, pointer),
+                                                                                _ => action_overlay_rects.get(&(card.id, index))
+                                                                                    .and_then(|rects| rects.first())
+                                                                                    .is_some_and(|rect| rect_contains(*rect, pointer))
+                                                                                    || picker_overlay_rects.get(&(card.id, index))
+                                                                                        .is_some_and(|rects| hit_rects_contains(rects, pointer)),
+                                                                            }
                                                                         });
                                                                         if zone_hovered {
                                                                             picker_left_at.remove(&(card.id, index));
@@ -3802,14 +3976,24 @@ impl NotifyApp {
                                                                             }
                                                                         }
                                                                     }
+                                                                    // Frame 5 fix: while a reaction picker is open
+                                                                    // — including during PICKER_CLOSE_GRACE — only
+                                                                    // its owner row may paint hover action buttons.
+                                                                    // Hovering another row's text (row 2 in frame 5)
+                                                                    // must not draw its smiley/reply under the shell.
+                                                                    let hover_actions_suppressed =
+                                                                        picker_target.as_ref() != Some(message)
+                                                                        && (picker_target.is_some() || other_card_picker_open);
                                                                     let row_open = row_hovered
                                                                         || sending_reaction
                                                                         || picker_target.as_ref() == Some(message);
-                                                                    if !row_hovered || busy || !message.can_reply() || sending_reaction {
+                                                                    if !row_hovered || busy || !message.can_reply() || sending_reaction || hover_actions_suppressed {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                     }
                                                                     if picker_target.as_ref() != Some(message) || busy || !message.can_reply() {
                                                                         picker_overlay_rects.remove(&(card.id, index));
+                                                                        picker_panel_rects.remove(&(card.id, index));
+                                                                        react_button_rects.remove(&(card.id, index));
                                                                     }
                                                                     let actions_w = if message.can_reply() {
                                                                         CONTROL_HOVER_SIZE * 2.0 + 2.0
@@ -3824,7 +4008,8 @@ impl NotifyApp {
                                                                     let (_, row) = ui.column().w_fill().min_h(HISTORY_ROW_MIN_HEIGHT)
                                                                         .pt(text_top).line_height(line_height)
                                                                         .children_with_response(|ui| {
-                                                                            action_enabled = row_hovered && message.can_reply();
+                                                                            action_enabled = row_hovered && message.can_reply()
+                                                                                && !hover_actions_suppressed;
                                                                             actions_shown = ui.animate_with(
                                                                                 "message-actions", if action_enabled || sending_reaction { 1.0 } else { 0.0 },
                                                                                 cpui::Motion::new(0.18).ease_out(),
@@ -3846,6 +4031,18 @@ impl NotifyApp {
                                                                                     preview.render_lines(ui, Some(1));
                                                                                 }
                                                                                 if history_viewport_rect.is_none() { ui.request_repaint(); }
+                                                                            } else if let Some(attachment) = &message.attachment {
+                                                                                let key = file_key(message, attachment);
+                                                                                let read_open = read_messages.iter().any(|read| toast::same_read_message(read, message));
+                                                                                if let Some(button) = file_row(
+                                                                                    ui, attachment, &body, read_open, preview_lines, dimmed,
+                                                                                    actions_w, &key, file_downloads,
+                                                                                ) {
+                                                                                    let rect = button.rect();
+                                                                                    if !exiting && rect.w > 0.0 {
+                                                                                        file_rects.push(((card.id, index), (rect.x, rect.y, rect.w, rect.h)));
+                                                                                    }
+                                                                                }
                                                                             } else if read_messages.iter().any(|read| toast::same_read_message(read, message)) {
                                                                                 body.render(ui, true);
                                                                             } else {
@@ -3895,6 +4092,8 @@ impl NotifyApp {
                                                                     if !anchor_visible {
                                                                         action_overlay_rects.remove(&(card.id, index));
                                                                         picker_overlay_rects.remove(&(card.id, index));
+                                                                        picker_panel_rects.remove(&(card.id, index));
+                                                                        react_button_rects.remove(&(card.id, index));
                                                                     }
                                                                     if anchor_measured && !anchor_visible {
                                                                         control_hover.insert(react_key, false);
@@ -3905,7 +4104,8 @@ impl NotifyApp {
                                                                         picker_left_at.remove(&(card.id, index));
                                                                         if picker_target.as_ref() == Some(message) { picker_target = None; }
                                                                     }
-                                                                    if anchor_visible && actions_shown > 0.0 && message.can_reply() {
+                                                                    if anchor_visible && actions_shown > 0.0 && message.can_reply()
+                                                                        && !hover_actions_suppressed {
                                                                         let failed = card.reaction_for(message).and_then(|state| {
                                                                             (state.status == CardStatus::Failed)
                                                                                 .then(|| format!("Cảm xúc lỗi: {} — chọn lại để thử lại.", state.err))
@@ -3940,6 +4140,9 @@ impl NotifyApp {
                                                                                                 picker_left_at.remove(&(card.id, index));
                                                                                                 react_hover_since.remove(&(card.id, index));
                                                                                                 react_hover_lost.remove(&(card.id, index));
+                                                                                                picker_overlay_rects.remove(&(card.id, index));
+                                                                                                picker_panel_rects.remove(&(card.id, index));
+                                                                                                react_button_rects.remove(&(card.id, index));
                                                                                             }
                                                                                         });
                                                                                         ui.column().w(CONTROL_HOVER_SIZE).h(CONTROL_HOVER_SIZE).center().children(|ui| {
@@ -3961,7 +4164,14 @@ impl NotifyApp {
                                                                             });
                                                                         });
                                                                         if action_enabled && !busy && !action_button_rects.is_empty() {
-                                                                            action_overlay_rects.insert((card.id, index), action_button_rects);
+                                                                            action_overlay_rects.insert((card.id, index), action_button_rects.clone());
+                                                                        }
+                                                                        // Retain the real react hit rect independently of the
+                                                                        // action overlay lifetime so the merged hover zone keeps
+                                                                        // the button while grace runs (action_overlay_rects is
+                                                                        // removed as soon as the row is unhovered).
+                                                                        if let Some(&react_rect) = action_button_rects.first() {
+                                                                            react_button_rects.insert((card.id, index), react_rect);
                                                                         }
                                                                     }
 
@@ -3983,7 +4193,12 @@ impl NotifyApp {
                                                                         let picker_button_width = picker_cell_width(picker_width);
                                                                         let mut picker_button_rects = Vec::new();
                                                                         let picker_response = ui.key("row-picker-overlay", |ui| { ui.overlay(Place::At(picker_x, picker_y))
-                                                                            .w(picker_width).h(PICKER_HEIGHT).opacity(picker_alpha)
+                                                                            // Opaque shell (alpha=1): fills the whole
+                                                                            // 200x30 panel — outer edges and the 4px gaps
+                                                                            // between the six cells — so no icon/text
+                                                                            // beneath the picker shows through.
+                                                                            .w(picker_width).h(PICKER_HEIGHT)
+                                                                            .bg(theme.secondary.alpha(1.0)).opacity(picker_alpha)
                                                                             .disabled(busy || !picker_open)
                                                                             .children_with_response(|ui| {
                                                                                 ui.with_theme(picker_button_theme(ui.theme()), |ui| {
@@ -4001,6 +4216,8 @@ impl NotifyApp {
                                                                                                     picker_left_at.remove(&(card.id, index));
                                                                                                     picker_hover.remove(&(card.id, index));
                                                                                                     picker_overlay_rects.remove(&(card.id, index));
+                                                                                                    picker_panel_rects.remove(&(card.id, index));
+                                                                                                    react_button_rects.remove(&(card.id, index));
                                                                                                     react_hover_since.remove(&(card.id, index));
                                                                                                     react_hover_lost.remove(&(card.id, index));
                                                                                                 }
@@ -4011,6 +4228,7 @@ impl NotifyApp {
                                                                         });
                                                                         let picker_rect = (picker_x, picker_y, picker_width, PICKER_HEIGHT);
                                                                         if picker_open && !busy {
+                                                                            picker_panel_rects.insert((card.id, index), picker_rect);
                                                                             if picker_button_rects.len() == REACTION_PICKER_ICONS.len() {
                                                                                 picker_overlay_rects.insert((card.id, index), picker_button_rects);
                                                                             } else {
@@ -4024,6 +4242,7 @@ impl NotifyApp {
                                                                         let _ = picker_response;
                                                                         } else {
                                                                             picker_overlay_rects.remove(&(card.id, index));
+                                                                            picker_panel_rects.remove(&(card.id, index));
                                                                             picker_hover.insert((card.id, index), false);
                                                                         }
                                                                     }
@@ -4198,6 +4417,10 @@ impl NotifyApp {
             self.image_toggle_rects.insert(card.id, rect);
         }
         self.earlier_image_rects.insert(card.id, toggle_rects);
+        self.file_toggle_rects.retain(|(id, _), _| *id != card.id);
+        for (key, rect) in file_rects {
+            self.file_toggle_rects.insert(key, rect);
+        }
         if filter_clicked {
             self.toggle_filter(&card.message.account, &conversation);
             ui.request_repaint();
@@ -4470,6 +4693,40 @@ const PICKER_HEIGHT: f32 = 30.0;
 const PICKER_GAP: f32 = 4.0;
 const PICKER_SAFE_INSET: f32 = 8.0;
 const PICKER_CELL_COUNT: usize = 6;
+/// Merged hover-zone corridor: the 4px gap between the react button and the
+/// picker shell extended 2px into each side (8px total).
+const PICKER_BRIDGE: f32 = 8.0;
+
+/// The react button, the full picker panel shell (incl. the 4px gaps between
+/// its six cells) and the corridor connecting them form one hover zone.
+/// The corridor runs between the nearest horizontal edges of the two rects:
+/// y covers that gap plus 2px overlap into each side, x is [picker.x, react.right],
+/// and it covers both "picker below" and "picker flipped above" placements.
+fn picker_zone_contains(
+    react: (f32, f32, f32, f32),
+    picker: (f32, f32, f32, f32),
+    pointer: (f32, f32),
+) -> bool {
+    if rect_contains(react, pointer) || rect_contains(picker, pointer) {
+        return true;
+    }
+    let x0 = picker.0;
+    let x1 = react.0 + react.2;
+    if x1 <= x0 || pointer.0 < x0 || pointer.0 >= x1 {
+        return false;
+    }
+    let slop = (PICKER_BRIDGE - PICKER_GAP) / 2.0;
+    let react_bottom = react.1 + react.3;
+    let picker_bottom = picker.1 + picker.3;
+    let (y0, y1) = if picker.1 >= react_bottom {
+        (react_bottom - slop, picker.1 + slop)
+    } else if picker_bottom <= react.1 {
+        (picker_bottom - slop, react.1 + slop)
+    } else {
+        return false;
+    };
+    pointer.1 >= y0 && pointer.1 < y1
+}
 
 fn picker_button_theme(mut theme: cpui::Theme) -> cpui::Theme {
     theme.control_height = PICKER_HEIGHT;
@@ -4810,6 +5067,7 @@ mod tests {
     include!("app/img_c_tests.rs");
     include!("app/imgview_a_tests.rs");
     include!("app/tests.rs");
+    include!("app/file_b_tests.rs");
     include!("app/rd_a_tests.rs");
     include!("app/rd_b_tests.rs");
     #[cfg(not(windows))]
@@ -4923,12 +5181,14 @@ pub fn run() {
         desktop_tray: tray_result.ok(),
         contacts: Arc::default(),
         contacts_view: Default::default(),
+        contacts_bubble_view: Default::default(),
         contacts_panel_state: Default::default(),
         contacts_slide: Default::default(),
         contacts_motion_enabled: true,
         contacts_deferred_window: None,
         contacts_pointer_seen: false,
         contacts_leave_since: None,
+        contacts_open_check: false,
         instance,
         shortcuts: None,
         notifications_enabled: true,
@@ -4948,6 +5208,8 @@ pub fn run() {
         message_rows: HashMap::new(),
         action_overlay_rects: HashMap::new(),
         picker_overlay_rects: HashMap::new(),
+        react_button_rects: HashMap::new(),
+        picker_panel_rects: HashMap::new(),
         picker_card_rects: HashMap::new(),
         history_viewports: HashMap::new(),
         react_hover_since: HashMap::new(),
@@ -4975,6 +5237,8 @@ pub fn run() {
         image_prefs_error,
         image_toggle_rects: HashMap::new(),
         earlier_image_rects: HashMap::new(),
+        file_toggle_rects: HashMap::new(),
+        file_downloads: FileDownloads::default(),
         settings_status: String::new(),
         status,
         health: None,

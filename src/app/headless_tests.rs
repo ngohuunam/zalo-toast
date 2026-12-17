@@ -618,3 +618,172 @@ fn faded_a_render_harness() {
     save(&target, "faded-a-render-hover-compact.bmp");
     println!("hover-compact: popup={:?} card={:?} dl={:?} expanded={:?}", app.0.popup_size, app.0.picker_card_rects[&id], app.0.image_toggle_rects.get(&id), app.0.toasts.items.iter().map(|t| t.expanded).collect::<Vec<_>>());
 }
+
+
+/// react-c visual gate harness (manual render, not an assertion suite): writes
+/// PNG snapshots of the REAL popup renderer for the picker hover-zone states
+/// including frame 5 (leave-zone grace, hovered row 2 without action buttons).
+/// Run with:
+///   ZRUST_REACT_C_RENDER_DIR=<dir> cargo test --test toast_headless \
+///     react_c_render_harness -- --ignored --nocapture
+#[test]
+#[ignore]
+fn react_c_render_harness() {
+    let dir = PathBuf::from(std::env::var_os("ZRUST_REACT_C_RENDER_DIR").expect("set ZRUST_REACT_C_RENDER_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = |count: usize| -> (Popup, u64, Vec<Message>) {
+        TOAST_IMAGES.with(|images| *images.borrow_mut() = ToastImages::default());
+        react_b_messages(count)
+    };
+    let save = |target: &Offscreen, name: &str, caption: &str| {
+        let image = target.snapshot();
+        let (w, h) = (image.width as usize, image.height as usize);
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|&px| {
+            let a = ((px >> 24) & 0xFF) as u8;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            [b, g, r, a]
+        }).collect();
+        let img = image::RgbaImage::from_vec(image.width, image.height, rgba).unwrap();
+        img.save(dir.join(name)).unwrap();
+        println!("REACTC_PANEL {name} {w}x{h} caption={caption}");
+    };
+
+    // 1) hover: react (☺) and reply (↶) buttons visible on row 0.
+    let (mut app, id, messages) = fixture(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    println!("REACTC_POINTER 1-hover {:?}", context.input.pointer);
+    save(&target, "rc-1-hover.png", "1 hover row 0: react + reply buttons, no picker");
+
+    // 2) dwell opens picker; cursor parked in the 4px gap/corridor over row 1.
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    let react = app.0.react_button_rects[&(id, 0)];
+    let picker = app.0.picker_panel_rects[&(id, 0)];
+    assert!(picker.1 >= react.1 + react.3, "fixture expects picker below on row 0");
+    let gap_y = (react.1 + react.3 + picker.1) / 2.0;
+    let corridor = ((picker.0 + react.0 + react.2) / 2.0, gap_y);
+    react_b_frame_at(&mut app, &mut context, &mut target, corridor, 2);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]), "corridor must keep picker open");
+    assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), 6);
+    println!("REACTC_POINTER 2-gap-corridor {corridor:?}");
+    save(&target, "rc-2-gap-corridor.png", "2 dwell open: cursor in gap/corridor over next row, picker stays");
+
+    // 3) cursor on the 4px gap between picker cells 3 and 4 (still in zone).
+    let cell = picker_cell_width(picker.2);
+    let gx = picker.0 + 3.0 * cell + 2.0 * PICKER_GAP + PICKER_GAP / 2.0;
+    let cell_gap = (gx, picker.1 + PICKER_HEIGHT / 2.0);
+    react_b_frame_at(&mut app, &mut context, &mut target, cell_gap, 2);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]), "cell gap must keep picker open");
+    assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), 6);
+    println!("REACTC_POINTER 3-cell-gap {cell_gap:?}");
+    save(&target, "rc-3-cell-gap.png", "3 cursor on 4px gap between picker cells, picker stays");
+
+    // 4) click heart: picker closes, reaction goes to row 0 (in-flight spinner
+    // rendered on the row), no composer/reflow. Hold the connection slot lock so
+    // the real react callback thread stays in flight for the captured frame.
+    let normal_rows = react_b_snapshot_state(&app, id);
+    let normal_card = app.0.picker_card_rects[&id];
+    let normal_text = react_b_label_bounds(&context);
+    let conn = app.0.conn.clone();
+    let conn_guard = conn.lock().unwrap();
+    click_label(&mut app, &mut context, &mut target, reaction_glyph("heart"));
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(!app.0.composer_open.contains(&id));
+    context.frame(&mut target, &mut app);
+    let card = app.0.popup_mgr.snapshot().remove(0);
+    assert_eq!(card.reaction_for(&messages[0]).expect("heart on row 0").icon, "heart");
+    assert_eq!(card.reaction_for(&messages[0]).unwrap().status, CardStatus::Sending);
+    assert!(card.reaction_for(&messages[1]).is_none());
+    assert_eq!(react_b_snapshot_state(&app, id), normal_rows, "react click must not reflow");
+    assert_eq!(app.0.picker_card_rects[&id], normal_card);
+    assert_eq!(react_b_label_bounds(&context), normal_text);
+    println!("REACTC_POINTER 4-click-heart {:?}", context.input.pointer);
+    println!("REACTC_STATUS 4-click-heart Sending");
+    save(&target, "rc-4-click-heart.png", "4 clicked heart: picker closed, row 0 sending spinner, no composer/reflow");
+    drop(conn_guard);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.0.popup_mgr.snapshot()[0].reaction_for(&messages[0]).is_some_and(|r| r.status == CardStatus::Sending)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 5) leave zone: before 300ms the picker is still open.
+    let (mut app, id, messages) = fixture(3);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, id, 0);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, 0);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]));
+    let react = app.0.react_button_rects[&(id, 0)];
+    let picker = app.0.picker_panel_rects[&(id, 0)];
+    let other = app.0.message_rows[&(id, 2)];
+    let outside = (other.0 + 2.0, other.1 + other.3 / 2.0);
+    assert!(!picker_zone_contains(react, picker, outside));
+    react_b_frame_at(&mut app, &mut context, &mut target, outside, 1);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[0]), "grace must keep picker open");
+    assert!(app.0.picker_left_at.contains_key(&(id, 0)));
+    assert_eq!(app.0.picker_overlay_rects[&(id, 0)].len(), 6, "frame 5: all six picker cells stay");
+    assert!(app.0.action_overlay_rects.get(&(id, 2)).is_none(), "frame 5: row 2 hover actions must not paint under the picker");
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some(label)), "frame 5: no {label} action button while picker open");
+    }
+    println!("REACTC_POINTER 5-leave-before-300 {outside:?}");
+    save(&target, "rc-5-leave-before-300.png", "5 cursor left zone to row 2 text, <300ms: picker still open, no row 2 actions");
+
+    // 6) after 300ms grace the picker closes; row 2's own hover actions return.
+    app.0.picker_left_at.insert((id, 0), Instant::now() - PICKER_CLOSE_GRACE - Duration::from_millis(100));
+    for _ in 0..4 { context.frame(&mut target, &mut app); }
+    assert!(!app.0.reaction_pickers.contains_key(&id));
+    assert!(app.0.picker_overlay_rects.get(&(id, 0)).is_none());
+    assert_eq!(app.0.action_overlay_rects.get(&(id, 2)).map(Vec::len), Some(2), "frame 6: row 2 actions return after grace");
+    let tree = context.accessibility();
+    for label in ["☺", "↶"] {
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some(label)), "frame 6: {label} action button restored on row 2");
+    }
+    println!("REACTC_POINTER 6-leave-after-300 {outside:?}");
+    save(&target, "rc-6-leave-after-300.png", "6 same cursor outside zone, >300ms: picker closed, row 2 actions back");
+
+    // 7) flip above near the bottom: 5-row card, newest row (index 4).
+    let (mut app, id, messages) = fixture(5);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let target_index = 4;
+    hover_message_row(&mut app, &mut context, &mut target, id, target_index);
+    dwell_open_picker(&mut app, &mut context, &mut target, id, target_index);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[target_index]));
+    let react = app.0.react_button_rects[&(id, target_index)];
+    let picker = app.0.picker_panel_rects[&(id, target_index)];
+    assert!(picker.1 + picker.3 <= react.1, "picker must flip above: react={react:?} picker={picker:?}");
+    let gap_y = (picker.1 + picker.3 + react.1) / 2.0;
+    let corridor = ((picker.0 + react.0 + react.2) / 2.0, gap_y);
+    react_b_frame_at(&mut app, &mut context, &mut target, corridor, 2);
+    assert_eq!(app.0.reaction_pickers.get(&id), Some(&messages[target_index]));
+    assert_eq!(app.0.picker_overlay_rects[&(id, target_index)].len(), 6);
+    println!("REACTC_POINTER 7-flip-above {corridor:?}");
+    save(&target, "rc-7-flip-above.png", "7 near bottom: picker flips above, cursor in upper corridor");
+
+    // 8) locked group: hover shows no react/reply and no picker.
+    let (mut app, id, messages) = fixture(2);
+    let mut locked = messages[0].clone();
+    locked.conversation_id = "locked-room".into();
+    locked.conversation_name = "Nhóm Khóa".into();
+    locked.message_id = "locked-1".into();
+    locked.interaction = Some(advisory(Some(false)));
+    let locked_id = app.0.popup_mgr.add(locked.clone());
+    assert_ne!(locked_id, id);
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    hover_message_row(&mut app, &mut context, &mut target, locked_id, 0);
+    let tree = context.accessibility();
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("☺")));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.label() == Some("↶")));
+    assert!(!app.0.reaction_pickers.contains_key(&locked_id));
+    println!("REACTC_POINTER 8-locked {:?}", context.input.pointer);
+    save(&target, "rc-8-locked.png", "8 locked group hover: no react/reply/picker");
+}
