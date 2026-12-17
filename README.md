@@ -117,7 +117,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.34** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.35** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
 2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
 > Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
