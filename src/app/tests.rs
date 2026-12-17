@@ -933,6 +933,27 @@ fn row_actions_hover_permissions_and_quote_target_preserve_draft() {
         "like",
         "a plain click should send the default reaction"
     );
+    // The default like travels on a worker thread; while it is in flight the
+    // row shows its spinner instead of the hover action buttons. Let it land
+    // before asserting row hover actions again (same rule as the picked
+    // glyph above), otherwise a slow runner sees zero ☺ nodes on the row.
+    let like_deadline = Instant::now() + Duration::from_secs(2);
+    while app.0.popup_mgr.snapshot()[0]
+        .reaction_for(&first)
+        .is_some_and(|state| state.status == CardStatus::Sending)
+        && Instant::now() < like_deadline
+    {
+        context.frame(&mut target, &mut app);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_ne!(
+        app.0.popup_mgr.snapshot()[0]
+            .reaction_for(&first)
+            .unwrap()
+            .status,
+        CardStatus::Sending,
+        "the default reaction must land before row hover actions are checked"
+    );
     let reacted_tree = context.accessibility();
     let focused_role = reacted_tree
         .nodes
