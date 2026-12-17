@@ -27,8 +27,8 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 # CPUI: pin the verified coordinator-requested revision so the
 # tray-resident AppControl / run_in_background API stays reproducible.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
-cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "02e76a47dc20c327f6c2fdfb70190e42ff76db07" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "02e76a47dc20c327f6c2fdfb70190e42ff76db07" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -48,9 +48,9 @@ windows-sys = { version = "0.59", features = [
 # Linux-only integration tests reuse the production popup renderer offscreen;
 # this does not enable a supported Linux desktop application.
 [dev-dependencies]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
-cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
-cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "02e76a47dc20c327f6c2fdfb70190e42ff76db07" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "02e76a47dc20c327f6c2fdfb70190e42ff76db07" }
+cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "02e76a47dc20c327f6c2fdfb70190e42ff76db07" }
 
 [build-dependencies]
 # Embeds the tray .ico as the executable's RT_GROUP_ICON/RT_ICON resource
