@@ -21,6 +21,8 @@ pub enum Icon {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Close,
+    /// Nút "Thu gọn" trên header: panel thu về bubble (giữ ✓).
+    Collapse,
     UnreadFilter(bool),
     Select(String),
     Toggle(String, Icon),
@@ -384,6 +386,7 @@ impl PanelView {
                 Action::UnreadFilter(!self.unread_only),
             ),
             (Rect::new(307., 25., 32., 32.), Action::Close),
+            (Rect::new(186., 25., 76., 32.), Action::Collapse),
         ];
         if let Some(r) = retry_hit {
             hits.push((r, Action::Retry));
@@ -461,6 +464,27 @@ impl PanelView {
                     down && inside(r, pointer),
                 );
             }
+            // Nút "Thu gọn" (chữ đọc được + glyph ⌄) cạnh × theo mockup A.
+            let collapse = Rect::new(186., 25., 76., 32.);
+            let c_hover = inside(collapse, pointer);
+            let c_down = down && c_hover;
+            let c_fill = if c_down { 0x214b44 } else if c_hover { 0x28685d } else { 0x1d3631 };
+            bordered(
+                p,
+                collapse,
+                8.,
+                c_fill,
+                Color::hex(TEAL).alpha(0.4),
+            );
+            text(p, (193., 34.), 12., false, "Thu gọn", 0x79f1d9);
+            draw_icon(
+                p,
+                Icon::Chevron,
+                collapse.x + 55.,
+                collapse.y + 7.,
+                15.,
+                Color::hex(0x79f1d9),
+            );
             bordered(
                 p,
                 Rect::new(21., 81., 318., 40.),

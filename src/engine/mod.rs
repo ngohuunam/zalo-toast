@@ -284,6 +284,16 @@ impl Media {
     }
 }
 
+/// A downloadable attachment (any file/video/voice with an href).
+/// Kept separate from `Media`: an attachment never activates the image row,
+/// auto image preference or viewer. size/mime are NOT_WIRED (absent from the
+/// observed node payload) and are therefore not invented here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub href: String,
+    pub title: String,
+}
+
 /// A received incoming chat message. Preserve the value when replying.
 /// The provenance fields are private to this module: the UI layer
 /// cannot forge a reply destination, exactly as in the Go build.
@@ -295,6 +305,8 @@ pub struct Message {
     pub sender: String,
     pub text: String,
     pub media: Option<Media>,
+    /// File/video/voice attachment with an href; see [`Attachment`].
+    pub attachment: Option<Attachment>,
     /// Validated UTF-8 byte ranges in `text`; wire offsets are UTF-16 units.
     pub mentions: Vec<std::ops::Range<usize>>,
     pub message_id: String,
@@ -399,6 +411,7 @@ impl Message {
             sender,
             text,
             media: None,
+            attachment: None,
             msg_id: message_id.clone(),
             cli_msg_id: String::new(),
             owner_uid: String::new(),
@@ -453,6 +466,7 @@ impl Message {
             sender: sender.to_string(),
             text: text.to_string(),
             media: None,
+            attachment: None,
             mentions: Vec::new(),
             message_id: message_id.to_string(),
             msg_id: message_id.to_string(),

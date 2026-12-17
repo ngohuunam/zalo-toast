@@ -1201,6 +1201,11 @@ impl Manager {
             let Some(target) = c.messages.iter().find(|m| *m == message).cloned() else {
                 return;
             };
+            // Locked messages (can_reply=false) never expose react controls;
+            // enforce that even if a caller bypasses the UI gate.
+            if !target.can_reply() {
+                return;
+            }
             let retry_key = c
                 .reactions
                 .iter()

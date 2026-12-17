@@ -511,6 +511,7 @@ impl Session {
         }
         message.mentions = mentions;
         message.media = parse_media(&env, &payload, &msg);
+        message.attachment = parse_attachment(&env, &payload, &msg);
         message.advisory_update_only = exists;
         if on_message(message).is_err() {
             return Err(failure(
@@ -520,6 +521,52 @@ impl Session {
         }
         self.acknowledge(cursor, &key)
     }
+}
+
+// Any file/video/voice/ecard/unknown content object with a non-empty href is
+// downloadable. Images keep the Media path (and their own button) so a photo
+// never grows a second download button. Links, stickers, polls, locations and
+// plain text are excluded; missing href means NOT_WIRED (no button).
+fn parse_attachment(env: &Value, payload: &Value, msg: &Value) -> Option<super::Attachment> {
+    let media = env
+        .get("media")
+        .or_else(|| payload.get("media"))
+        .or_else(|| msg.get("media"));
+    let source = media.or_else(|| msg.get("content"))?;
+    if !source.is_object() {
+        return None;
+    }
+    let msg_type = string_field(msg, "msgType");
+    let kind = string_field(source, "kind");
+    let excluded = matches!(
+        msg_type.as_str(),
+        "chat.photo" | "chat.gif" | "share.link" | "chat.link" | "chat.sticker"
+            | "group.poll" | "chat.location" | "chat.text" | "webchat"
+    ) || matches!(
+        kind.as_str(),
+        "image" | "photo" | "gif" | "chat.photo" | "chat.gif"
+    );
+    if excluded {
+        return None;
+    }
+    let accepted = matches!(
+        msg_type.as_str(),
+        "share.file" | "chat.video" | "chat.voice" | "chat.ecard"
+    ) || matches!(
+        kind.as_str(),
+        "file" | "document" | "attachment" | "video" | "voice" | "audio"
+    ) || (source == msg.get("content").unwrap_or(&Value::Null)
+        && !msg_type.is_empty()
+        && msg_type != "chat.text");
+    if !accepted {
+        return None;
+    }
+    let href = string_field(source, "href");
+    if href.is_empty() {
+        return None;
+    }
+    let title = string_field(source, "title").trim().to_string();
+    Some(super::Attachment { href, title })
 }
 
 // The normalized record puts media on the envelope/payload; older live frames
@@ -600,6 +647,65 @@ mod media_pipeline_tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn attachment_accepts_every_file_kind_with_href() {
+        // Real share.file fixture shape: PDF, doc/xls, zip/rar, unknown extension.
+        for title in [
+            "Bang_ke_lam_san_tong_hop_khong_ky_moc.pdf",
+            "hop_dong.docx",
+            "bang_luong.xlsx",
+            "archive.zip",
+            "rar-file.rar",
+            "no_extension_file",
+            "",
+        ] {
+            let msg = json!({"msgType":"share.file","content":{"href":"https://cdn.test/f","title":title}});
+            let att = parse_attachment(&Value::Null, &Value::Null, &msg).unwrap();
+            assert_eq!(att.href, "https://cdn.test/f");
+            assert_eq!(att.title, title);
+            assert!(parse_media(&Value::Null, &Value::Null, &msg).is_none());
+        }
+        for msg_type in ["chat.video", "chat.voice", "chat.ecard", "chat.unknown", "chat.future"] {
+            let msg = json!({"msgType":msg_type,"content":{"href":"https://cdn.test/f","title":"clip"}});
+            let att = parse_attachment(&Value::Null, &Value::Null, &msg).unwrap();
+            assert_eq!((att.href.as_str(), att.title.as_str()), ("https://cdn.test/f", "clip"));
+        }
+        // Normalized media.kind paths (file/document/attachment/video/voice/audio).
+        for kind in ["file", "document", "attachment", "video", "voice", "audio"] {
+            let payload = json!({"media":{"kind":kind,"href":"https://cdn.test/f","title":"tien-trinh"}});
+            let att = parse_attachment(&Value::Null, &payload, &json!({"msgType":kind})).unwrap();
+            assert_eq!(att.title, "tien-trinh", "{kind}");
+        }
+        // Envelope media wins as the source, title trimmed.
+        let env = json!({"media":{"kind":"file","href":"https://cdn.test/f","title":"  a.pdf  "}});
+        let att = parse_attachment(&env, &Value::Null, &json!({"msgType":"share.file"})).unwrap();
+        assert_eq!(att.title, "a.pdf");
+    }
+
+    #[test]
+    fn attachment_excludes_images_links_stickers_polls_location_text_and_empty_href() {
+        for msg_type in [
+            "chat.photo", "chat.gif", "share.link", "chat.link", "chat.sticker",
+            "group.poll", "chat.location", "chat.text", "webchat",
+        ] {
+            let msg = json!({"msgType":msg_type,"content":{"href":"https://cdn.test/f","title":"x"}});
+            assert!(parse_attachment(&Value::Null, &Value::Null, &msg).is_none(), "{msg_type}");
+        }
+        for kind in ["image", "photo", "gif", "chat.photo", "chat.gif"] {
+            let payload = json!({"media":{"kind":kind,"href":"https://cdn.test/f"}});
+            assert!(parse_attachment(&Value::Null, &payload, &json!({"msgType":"share.other"})).is_none(), "{kind}");
+        }
+        for href in [json!(""), json!(null), json!(42), json!(["https://cdn.test/f"])] {
+            let msg = json!({"msgType":"share.file","content":{"href":href,"title":"a.pdf"}});
+            assert!(parse_attachment(&Value::Null, &Value::Null, &msg).is_none(), "{href}");
+        }
+        // String content (plain text) and non-object content: no attachment.
+        let text = json!({"msgType":"chat.text","content":"hello"});
+        assert!(parse_attachment(&Value::Null, &Value::Null, &text).is_none());
+        let missing = json!({"msgType":"share.file","content":{"title":"a.pdf"}});
+        assert!(parse_attachment(&Value::Null, &Value::Null, &missing).is_none());
     }
 
     #[test]

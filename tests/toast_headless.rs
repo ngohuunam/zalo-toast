@@ -9,6 +9,9 @@ pub use zrust_notify_cpui::contacts_panel_state;
 pub use zrust_notify_cpui::contacts_slide;
 #[path = "../src/contacts_cpui.rs"]
 mod contacts_cpui;
+#[path = "../src/contacts_bubble.rs"]
+mod contacts_bubble;
+pub use zrust_notify_cpui::winpos;
 
 const APP_TITLE: &str = "Zalo Toast headless regression";
 #[path = "../src/app.rs"]
@@ -18,7 +21,10 @@ mod app_icon;
 
 mod tray {
     pub struct DesktopTray;
-    pub fn start(_: std::sync::Arc<crate::app::Bus>) -> Result<DesktopTray, String> {
+    pub fn start(
+        _: std::sync::Arc<crate::app::Bus>,
+        _: zrust_notify_cpui::conn_status::ConnState,
+    ) -> Result<DesktopTray, String> {
         Err("headless tests have no tray".into())
     }
     pub fn notify_connected() -> bool {
@@ -26,6 +32,7 @@ mod tray {
     }
     impl DesktopTray {
         pub fn set_notifications_enabled(&self, _: bool) {}
+        pub fn set_connection_state(&self, _: zrust_notify_cpui::conn_status::ConnState) {}
         pub fn set_contacts_enabled(&self, _: bool) {}
         pub fn wake_with(&self, _: cpui::Waker) {}
         pub fn poll(&self) {}
@@ -35,6 +42,7 @@ mod tray {
 mod winutil {
     pub struct Monitor {
         pub device: String,
+        pub bounds: (i32, i32, i32, i32),
         pub work_area: (i32, i32, i32, i32),
         pub primary: bool,
     }
@@ -43,8 +51,18 @@ mod winutil {
         // selection/cycling semantics offscreen (empty list made
         // `next_monitor(...).unwrap()` panic before any app code ran).
         vec![
-            Monitor { device: "headless-main".into(), work_area: (0, 0, 1280, 960), primary: true },
-            Monitor { device: "headless-second".into(), work_area: (1280, 0, 2560, 960), primary: false },
+            Monitor {
+                device: "headless-main".into(),
+                bounds: (0, 0, 1280, 960),
+                work_area: (0, 0, 1280, 960),
+                primary: true,
+            },
+            Monitor {
+                device: "headless-second".into(),
+                bounds: (1280, 0, 2560, 960),
+                work_area: (1280, 0, 2560, 960),
+                primary: false,
+            },
         ]
     }
     pub fn selected_monitor<'a>(m: &'a [Monitor], device: &str) -> Option<&'a Monitor> {
@@ -74,5 +92,13 @@ mod winutil {
     }
     pub fn integrity_rid() -> Option<u32> {
         None
+    }
+    pub fn downloads_dir() -> Result<std::path::PathBuf, String> {
+        let dir = std::env::temp_dir().join("zalo-toast-headless-downloads");
+        let _ = std::fs::create_dir_all(&dir);
+        Ok(dir)
+    }
+    pub fn reveal_in_explorer(_: &std::path::Path) -> Result<(), String> {
+        Ok(())
     }
 }

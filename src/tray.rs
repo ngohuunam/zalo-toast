@@ -285,12 +285,21 @@ mod tests {
         assert_eq!(contacts_item(state.tray_checked()), ("Danh bạ", false));
         let turn_on = state.tray_toggle();
         assert_eq!(turn_on.persist, Some(false));
+        assert_eq!(turn_on.effect, crate::contacts_panel_state::Effect::ShowBubble);
+        assert_eq!(turn_on.load, false);
         assert_eq!(contacts_item(state.tray_checked()), ("Danh bạ", true));
         assert_eq!(
             state.mode(),
             crate::contacts_panel_state::Mode::Hidden,
-            "enabled starts hidden (background run)"
+            "tray ON shows the bubble immediately (background run + ✓)"
         );
+        let open = state.bubble_clicked().unwrap();
+        assert_eq!(open.effect, crate::contacts_panel_state::Effect::Open);
+        assert_eq!(state.mode(), crate::contacts_panel_state::Mode::Open);
+        let collapse = state.hide_panel().unwrap();
+        assert_eq!(collapse.effect, crate::contacts_panel_state::Effect::Collapse);
+        assert_eq!(state.mode(), crate::contacts_panel_state::Mode::Hidden);
+        assert_eq!(contacts_item(state.tray_checked()), ("Danh bạ", true));
         let turn_off = state.tray_toggle();
         assert_eq!(turn_off.persist, Some(true));
         assert_eq!(contacts_item(state.tray_checked()), ("Danh bạ", false));
@@ -348,7 +357,7 @@ mod tests {
             let text = merged_tooltip(state, None);
             assert!(text.contains(label), "{text}");
             assert!(text.contains("nhấp mở app"), "{text}");
-            assert!(text.contains("bật/tắt chạy nền") && text.contains("rê mép trái để hiện"), "{text}");
+            assert!(text.contains("bật/tắt chạy nền") && text.contains("rê mép trái khi ẩn để hiện"), "{text}");
             let off = merged_tooltip(state, Some(false));
             assert!(off.contains(label) && off.contains("tạm tắt") && off.contains("Ctrl+Shift+M"), "{off}");
             assert!(off.contains("bật/tắt chạy nền"), "{off}");
