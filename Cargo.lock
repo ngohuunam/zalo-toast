@@ -583,7 +583,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -613,7 +613,7 @@ dependencies = [
 [[package]]
 name = "cpui-desktop"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
 dependencies = [
  "async-channel",
  "cpui",
@@ -628,12 +628,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
 
 [[package]]
 name = "cpui-render"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -660,6 +660,7 @@ dependencies = [
  "web-time",
  "windows-sys 0.59.0",
  "winit",
+ "x11rb",
  "yeslogic-fontconfig-sys",
  "zeno",
 ]
@@ -667,7 +668,7 @@ dependencies = [
 [[package]]
 name = "cpui-test"
 version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=596e6337e59a7ea6415586b788eb15c9e8e5bb05#596e6337e59a7ea6415586b788eb15c9e8e5bb05"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
 dependencies = [
  "cpui",
  "cpui-render",
