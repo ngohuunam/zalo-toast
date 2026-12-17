@@ -134,8 +134,13 @@ fn persisted_closed(env: &Path) -> bool {
 fn contacts_b2b_slide_open_close_240ms_and_respects_b2a_state() {
     let (mut p, mut c, mut t, env) = setup(3, 1.0, false);
     let t0 = 122_400_000i64;
-    // Open via tray: state opens immediately, slide runs 0 -> 1 over 240ms.
+    // Tray enables background (starts hidden); edge hover opens the panel:
+    // state opens immediately, slide runs 0 -> 1 over 240ms.
     p.0.bus.push(AppMsg::Contacts);
+    run_update(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Hidden);
+    assert!(p.0.contacts_panel_state.tray_checked());
+    p.0.bus.push(AppMsg::ContactsEdgeHover);
     run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
     assert!(p.0.contacts_panel_state.tray_checked());
@@ -181,12 +186,15 @@ fn contacts_b2b_slide_open_close_240ms_and_respects_b2a_state() {
     assert_eq!(persisted_closed(&env), true);
     assert!(!p.0.contacts_panel_state.tray_checked());
 
-    // Reopen via tray, then hide temporarily (Esc): slide-out keeps ✓ and
-    // never writes persisted closed (b2a hide semantics).
+    // Re-enable via tray, then edge hover to reopen; then hide via Esc:
+    // slide-out keeps ✓ and never writes persisted closed (b2a hide semantics).
     p.0.bus.push(AppMsg::Contacts);
     run_update(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Hidden);
+    assert_eq!(persisted_closed(&env), false, "tray enable persists false");
+    p.0.bus.push(AppMsg::ContactsEdgeHover);
+    run_update(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
-    assert_eq!(persisted_closed(&env), false, "tray open persists false");
     let t2 = 200_000_000i64;
     frame(&mut p, &mut c, &mut t, t2);
     frame(&mut p, &mut c, &mut t, t2 + 240);
@@ -203,8 +211,8 @@ fn contacts_b2b_slide_open_close_240ms_and_respects_b2a_state() {
         p.0.bus.push(m);
     }
     run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::HiddenTemp);
-    assert!(p.0.contacts_panel_state.tray_checked(), "hide tạm keeps ✓");
+    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Hidden);
+    assert!(p.0.contacts_panel_state.tray_checked(), "hide keeps ✓ / background on");
     assert_eq!(persisted_closed(&env), false, "hide tạm must not write persist");
     let th = t2 + 240;
     let h0 = frame(&mut p, &mut c, &mut t, th);

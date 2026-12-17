@@ -51,5 +51,10 @@ cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586
 cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
 cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "596e6337e59a7ea6415586b788eb15c9e8e5bb05" }
 
+[build-dependencies]
+# Embeds the tray .ico as the executable's RT_GROUP_ICON/RT_ICON resource
+# via the MSVC resource compiler on Windows CI and windres on windows-gnu cross.
+embed-resource = "3"
+
 [profile.release]
 opt-level = 3

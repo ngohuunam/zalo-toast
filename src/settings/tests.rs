@@ -158,3 +158,78 @@ fn changelog_seen_roundtrip_and_old_file_without_key_loads() {
     save(&temp.path(), &s).unwrap();
     assert_eq!(load(&temp.path()).unwrap().unwrap().changelog_seen_version, "0.1.29");
 }
+
+#[test]
+fn window_positions_roundtrip_per_monitor_and_old_file_defaults_empty() {
+    let temp = Temp::new();
+    fs::write(temp.path(), "ZRUST_NOTIFY_NODE_URL=\"http://127.0.0.1:8790\"\n").unwrap();
+    let loaded = load(&temp.path()).unwrap().unwrap();
+    assert!(loaded.window_positions.is_empty());
+    assert_eq!(loaded.window_monitor, "");
+
+    let mut s = Settings::default();
+    s.node_url = "http://192.168.1.2:8790".into();
+    s.window_positions.insert(
+        r"\\.\DISPLAY1".into(),
+        crate::winpos::SavedWindow { x: 120, y: 24, w: 720, h: 900 },
+    );
+    s.window_positions.insert(
+        r"\\.\DISPLAY2".into(),
+        crate::winpos::SavedWindow { x: -1900, y: -180, w: 800, h: 700 },
+    );
+    s.window_monitor = r"\\.\DISPLAY2".into();
+    save(&temp.path(), &s).unwrap();
+    let back = load(&temp.path()).unwrap().unwrap();
+    assert_eq!(back.window_positions, s.window_positions);
+    assert_eq!(back.window_monitor, r"\\.\DISPLAY2");
+    assert_eq!(back.node_url, "http://192.168.1.2:8790");
+    let mut again = back.clone();
+    again.window_monitor = r"\\.\DISPLAY1".into();
+    save(&temp.path(), &again).unwrap();
+    let back2 = load(&temp.path()).unwrap().unwrap();
+    assert_eq!(back2.window_positions.len(), 2);
+    assert_eq!(back2.window_monitor, r"\\.\DISPLAY1");
+}
+
+#[test]
+fn corrupt_window_positions_json_does_not_load_or_overwrite_settings() {
+    let temp = Temp::new();
+    let valid_json = serde_json::to_string(&crate::winpos::WindowPositions::from([
+        (r"\\.\DISPLAY1".to_string(), crate::winpos::SavedWindow { x: 10, y: 20, w: 720, h: 900 }),
+    ])).unwrap();
+    let good = format!(
+        "KEEP_ME=1\nZRUST_NOTIFY_NODE_URL=\"http://127.0.0.1:8790\"\nZRUST_NOTIFY_WINDOW_POSITIONS={}\nZRUST_NOTIFY_WINDOW_MONITOR={}\n",
+        quoted(&valid_json), quoted(r"\\.\DISPLAY1")
+    );
+    fs::write(temp.path(), &good).unwrap();
+    let ok = load(&temp.path()).unwrap().unwrap();
+    assert_eq!(ok.window_positions.len(), 1);
+    assert_eq!(ok.window_positions[r"\\.\DISPLAY1"].y, 20);
+
+    // Malformed JSON (truncated / type mismatch / array / null) is rejected
+    // as a whole: load errors, other settings are not applied, save refuses
+    // to overwrite and the file stays byte-identical.
+    for bad in ["{not json", "[]", r#"{"\\.\DISPLAY1":{"x":"left"}}"#, "null"] {
+        let text = format!(
+            "KEEP_ME=1\nZRUST_NOTIFY_NODE_URL=\"http://127.0.0.1:8790\"\nZRUST_NOTIFY_WINDOW_POSITIONS={}\n",
+            quoted(bad)
+        );
+        fs::write(temp.path(), &text).unwrap();
+        assert!(load(&temp.path()).is_err(), "bad value must be rejected: {bad}");
+        assert!(save(&temp.path(), &Settings::default()).is_err());
+        assert_eq!(fs::read_to_string(temp.path()).unwrap(), text);
+    }
+}
+
+#[test]
+fn window_positions_without_w_h_still_parse_for_forward_compat() {
+    let temp = Temp::new();
+    let json = serde_json::json!({ r"\\.\DISPLAY1": { "x": 5, "y": 6 } }).to_string();
+    fs::write(
+        temp.path(),
+        format!("ZRUST_NOTIFY_WINDOW_POSITIONS={}\n", quoted(&json)),
+    ).unwrap();
+    let loaded = load(&temp.path()).unwrap().unwrap();
+    let entry = loaded.window_positions[r"\\.\DISPLAY1"];
+    assert_eq!((entry.x, entry.y, entry.w, entry.h), (5, 6, 0, 0));
+}

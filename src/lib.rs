@@ -7,6 +7,7 @@
 
 pub mod cards;
 pub mod changelog;
+pub mod conn_status;
 pub mod contacts;
 pub mod contacts_click;
 pub mod contacts_panel_state;
@@ -18,3 +19,5 @@ pub mod image_prefs;
 pub mod image_viewer;
 pub mod update;
 pub mod settings;
+pub mod tray_text;
+pub mod winpos;

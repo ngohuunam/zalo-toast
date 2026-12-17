@@ -1,23 +1,26 @@
-//! Pure lifecycle model for the CPUI contacts panel (atom impl-b2a).
+//! Pure lifecycle model for the CPUI contacts panel (addendum owner 2026-12-17 07:44).
 //!
-//! Three product behaviours live here so the host and Linux tests share one
-//! source of truth:
-//! 1. `×` closes the panel fully and persists "closed" across restarts; it
-//!    never becomes a 4px strip and touching the screen edge cannot reopen it.
-//! 2. Tray "Danh bạ" is a two-way toggle: `tray_checked()` is true while the
-//!    panel is open (including opened from the tray) and false after `×` or a
-//!    tray toggle-close. Clicking the tray opens when closed and closes when
-//!    open.
-//! 3. Temporary hide (Esc / pointer leaving) hides the window but keeps the
-//!    tray checkmark and does NOT write persisted-closed state; the tray can
-//!    show it again.
+//! Semantics (replaces the 3-state label design):
+//! 1. Tray menu item "Danh bạ" is the background-run toggle: ✓ = running in
+//!    the background (enabled), no ✓ = fully off; clicking flips it and
+//!    persists across restarts. Label stays "Danh bạ" in both states.
+//! 2. While enabled the panel starts HIDDEN; hovering the left screen edge
+//!    (the dock edge) unhides it with a slide-in.
+//! 3. Leaving the panel hides it after exactly 1 second; returning within
+//!    1 second cancels the pending hide. Hovering the edge again unhides.
+//! 4. Disabled (no ✓): panel fully closed, edge hover does nothing, no timer;
+//!    only the tray can re-enable it. × in the panel = disable background
+//!    (✓ clears, persist closed), same as clicking the tray toggle off.
+//! 5. Esc while visible hides immediately, stays enabled (✓ kept); edge
+//!    hover shows it again.
 
-/// Logical panel state. `HiddenTemp` is still "checked" in the tray.
+/// Panel lifecycle: `Closed` = background off; `Hidden` = enabled but not
+/// visible (default when enabled); `Open` = visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Closed,
+    Hidden,
     Open,
-    HiddenTemp,
 }
 
 /// Per-row action toggled from the CPUI contacts panel header/row buttons.
@@ -31,19 +34,24 @@ pub enum ToggleKind {
 /// Window operation the host must apply for a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    Open,
+    /// Create the panel window in the hidden state (background enabled).
+    EnableHidden,
+    /// Show the existing hidden window (edge hover unhide).
     Show,
-    Close,
+    /// Hide the visible window (Esc / 1s pointer leave); stays enabled.
     Hide,
+    /// Close the window (background disabled via tray or ×).
+    Close,
+    /// Legacy open (kept for slide-out/tests).
+    Open,
 }
 
 /// Result of an input/startup event on [`PanelState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub effect: Effect,
-    /// `Some(true)` writes persisted contacts_closed=true, `Some(false)`
-    /// writes false; `None` leaves the persisted value untouched (temporary
-    /// hide never writes it).
+    /// `Some(true)` writes persisted contacts_closed=true (background off),
+    /// `Some(false)` writes false (enabled); `None` leaves it untouched.
     pub persist: Option<bool>,
     /// Whether to request a directory load for the window that (re)opened.
     pub load: bool,
@@ -79,51 +87,43 @@ impl PanelState {
         self.persisted_closed
     }
 
-    /// Tray "Danh bạ" shows ✓ while the panel is logically open, including
-    /// while it is only temporarily hidden with Esc / pointer leave.
+    /// Tray "Danh bạ" ✓ = background running (enabled), including while the
+    /// panel is hidden.
     pub fn tray_checked(&self) -> bool {
         self.mode != Mode::Closed
     }
 
-    /// Startup: auto-open the panel only when the previous explicit close
-    /// (`×` or tray toggle-close) did not persist "closed".
+    /// Startup: enabled (not persisted closed) → create the panel hidden so
+    /// edge hover can unhide it. Disabled → nothing at startup.
     pub fn startup(&mut self) -> Option<Transition> {
         if self.persisted_closed || self.mode != Mode::Closed {
             return None;
         }
-        self.mode = Mode::Open;
+        self.mode = Mode::Hidden;
         Some(Transition {
-            effect: Effect::Open,
+            effect: Effect::EnableHidden,
             persist: None,
-            load: true,
+            load: false,
             focus: false,
         })
     }
 
-    /// Tray menu "Danh bạ": closed → open, temporarily hidden → show again
-    /// (✓ stays), open → close and clear ✓ (deliberate close persists).
+    /// Tray "Danh bạ": flips background-run on/off. Off → Hidden (enabled,
+    /// no ✓ flip until checked), persists enabled; Hidden/Open → Closed,
+    /// persists closed, ✓ clears.
     pub fn tray_toggle(&mut self) -> Transition {
         match self.mode {
             Mode::Closed => {
-                self.mode = Mode::Open;
+                self.mode = Mode::Hidden;
                 self.persisted_closed = false;
                 Transition {
-                    effect: Effect::Open,
+                    effect: Effect::EnableHidden,
                     persist: Some(false),
-                    load: true,
-                    focus: true,
+                    load: false,
+                    focus: false,
                 }
             }
-            Mode::HiddenTemp => {
-                self.mode = Mode::Open;
-                Transition {
-                    effect: Effect::Show,
-                    persist: None,
-                    load: true,
-                    focus: true,
-                }
-            }
-            Mode::Open => {
+            Mode::Hidden | Mode::Open => {
                 self.mode = Mode::Closed;
                 self.persisted_closed = true;
                 Transition {
@@ -136,7 +136,43 @@ impl PanelState {
         }
     }
 
-    /// `×` header button: full close, persists closed across restart.
+    /// Mouse reaches the dock edge: only when enabled+hidden → show panel.
+    /// Disabled does nothing (no edge activation).
+    pub fn edge_hover(&mut self) -> Option<Transition> {
+        if self.mode != Mode::Hidden {
+            return None;
+        }
+        self.mode = Mode::Open;
+        Some(Transition {
+            effect: Effect::Show,
+            persist: None,
+            load: true,
+            focus: false,
+        })
+    }
+
+    /// Esc or the 1-second pointer-leave timer: hide while staying enabled.
+    pub fn hide_panel(&mut self) -> Option<Transition> {
+        if self.mode != Mode::Open {
+            return None;
+        }
+        self.mode = Mode::Hidden;
+        Some(Transition {
+            effect: Effect::Hide,
+            persist: None,
+            load: false,
+            focus: false,
+        })
+    }
+
+    /// Compatibility alias: temporary hide (Esc / pointer leave) never
+    /// disables background or writes persist.
+    pub fn temporary_hide(&mut self) -> Option<Transition> {
+        self.hide_panel()
+    }
+
+    /// `×` header button: turns background run OFF, persists closed across
+    /// restart and clears ✓ (same end state as tray toggle-off).
     pub fn close_clicked(&mut self) -> Transition {
         self.mode = Mode::Closed;
         self.persisted_closed = true;
@@ -147,21 +183,6 @@ impl PanelState {
             focus: false,
         }
     }
-
-    /// Esc or pointer leaving the panel: hide temporarily, keep tray ✓ and
-    /// never touch persisted state.
-    pub fn temporary_hide(&mut self) -> Option<Transition> {
-        if self.mode != Mode::Open {
-            return None;
-        }
-        self.mode = Mode::HiddenTemp;
-        Some(Transition {
-            effect: Effect::Hide,
-            persist: None,
-            load: false,
-            focus: false,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -169,78 +190,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_button_persists_closed_and_survives_restart() {
+    fn startup_enabled_is_hidden_and_edge_hover_shows() {
         let mut state = PanelState::from_persisted(false);
-        assert_eq!(
-            state.startup().map(|t| t.effect),
-            Some(Effect::Open),
-            "fresh session opens the panel"
-        );
-        assert!(state.tray_checked());
-        let t = state.close_clicked();
-        assert_eq!(t.effect, Effect::Close);
-        assert_eq!(t.persist, Some(true));
-        assert!(!state.tray_checked());
-        // Restart: reload the persisted flag into a new state object.
-        let mut restarted = PanelState::from_persisted(true);
-        assert_eq!(restarted.startup(), None, "× close must not reopen at startup");
-        assert!(!restarted.tray_checked());
-        assert_eq!(restarted.mode(), Mode::Closed);
-    }
-
-    #[test]
-    fn tray_toggle_checks_and_unchecks_in_both_directions() {
-        let mut state = PanelState::from_persisted(true);
-        assert!(!state.tray_checked());
-        let open = state.tray_toggle();
-        assert_eq!(open.effect, Effect::Open);
-        assert_eq!(open.persist, Some(false));
-        assert!(open.load && open.focus);
-        assert!(state.tray_checked(), "opened via tray shows ✓");
-        let close = state.tray_toggle();
-        assert_eq!(close.effect, Effect::Close);
-        assert_eq!(close.persist, Some(true));
-        assert!(!state.tray_checked(), "tray toggle-close removes ✓");
-        assert_eq!(state.mode(), Mode::Closed);
-        let again = state.tray_toggle();
-        assert_eq!(again.effect, Effect::Open);
-        assert!(state.tray_checked());
-    }
-
-    #[test]
-    fn temporary_hide_keeps_tray_check_and_does_not_persist() {
-        let mut state = PanelState::from_persisted(false);
-        state.startup().unwrap();
-        assert!(state.tray_checked());
-        let hide = state.temporary_hide().unwrap();
-        assert_eq!(hide.effect, Effect::Hide);
-        assert_eq!(hide.persist, None, "temporary hide must not write persist");
-        assert_eq!(state.persisted_closed(), false);
-        assert_eq!(state.mode(), Mode::HiddenTemp);
-        assert!(state.tray_checked(), "temporarily hidden panel keeps ✓");
-        assert_eq!(state.temporary_hide(), None, "already hidden is idempotent");
-        // Tray click re-shows the temporarily hidden panel and keeps ✓.
-        let show = state.tray_toggle();
+        let start = state.startup().unwrap();
+        assert_eq!(start.effect, Effect::EnableHidden);
+        assert_eq!(state.mode(), Mode::Hidden);
+        assert!(state.tray_checked(), "enabled shows ✓ while hidden");
+        let show = state.edge_hover().unwrap();
         assert_eq!(show.effect, Effect::Show);
         assert_eq!(show.persist, None);
         assert_eq!(state.mode(), Mode::Open);
         assert!(state.tray_checked());
-        // A restart after only temporary hide still opens (persist unchanged).
-        let mut restarted = PanelState::from_persisted(state.persisted_closed());
-        assert!(restarted.startup().is_some());
     }
 
     #[test]
-    fn temporary_hide_then_explicit_close_persists_closed() {
+    fn disabled_edge_hover_does_nothing_and_hidden_has_no_timer() {
+        let mut state = PanelState::from_persisted(true);
+        assert_eq!(state.startup(), None);
+        assert_eq!(state.mode(), Mode::Closed);
+        assert!(!state.tray_checked());
+        assert_eq!(state.edge_hover(), None);
+        assert_eq!(state.hide_panel(), None);
+    }
+
+    #[test]
+    fn tray_toggle_flips_background_run_and_persists() {
+        let mut state = PanelState::from_persisted(true);
+        assert!(!state.tray_checked());
+        let on = state.tray_toggle();
+        assert_eq!(on.effect, Effect::EnableHidden);
+        assert_eq!(on.persist, Some(false));
+        assert!(state.tray_checked());
+        assert_eq!(state.mode(), Mode::Hidden);
+        let show = state.edge_hover().unwrap();
+        assert_eq!(show.effect, Effect::Show);
+        let off = state.tray_toggle();
+        assert_eq!(off.effect, Effect::Close);
+        assert_eq!(off.persist, Some(true));
+        assert!(!state.tray_checked());
+        assert_eq!(state.mode(), Mode::Closed);
+        assert_eq!(state.edge_hover(), None);
+    }
+
+    #[test]
+    fn hide_keeps_enabled_and_edge_shows_again() {
         let mut state = PanelState::from_persisted(false);
         state.startup().unwrap();
-        state.temporary_hide().unwrap();
-        assert!(state.tray_checked());
-        let t = state.tray_toggle(); // show
-        assert_eq!(t.effect, Effect::Show);
+        state.edge_hover().unwrap();
+        let hide = state.hide_panel().unwrap();
+        assert_eq!(hide.effect, Effect::Hide);
+        assert_eq!(hide.persist, None);
+        assert_eq!(state.mode(), Mode::Hidden);
+        assert!(state.tray_checked(), "hide keeps ✓ / background running");
+        assert_eq!(state.hide_panel(), None, "already hidden is idempotent");
+        let show = state.edge_hover().unwrap();
+        assert_eq!(show.effect, Effect::Show);
+        assert_eq!(state.mode(), Mode::Open);
+    }
+
+    #[test]
+    fn close_button_disables_background_persists_closed_and_survives_restart() {
+        let mut state = PanelState::from_persisted(false);
+        state.startup().unwrap();
+        state.edge_hover().unwrap();
         let t = state.close_clicked();
+        assert_eq!(t.effect, Effect::Close);
         assert_eq!(t.persist, Some(true));
-        assert!(!state.tray_checked());
-        assert_eq!(PanelState::from_persisted(state.persisted_closed()).startup(), None);
+        assert!(!state.tray_checked(), "× clears ✓ / background off");
+        assert_eq!(state.edge_hover(), None, "edge cannot reopen after ×");
+        let mut restarted = PanelState::from_persisted(true);
+        assert_eq!(restarted.startup(), None);
+        assert!(!restarted.tray_checked());
+        assert_eq!(restarted.edge_hover(), None);
     }
 }

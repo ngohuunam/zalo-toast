@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, PostMessageW, SystemParametersInfoW, HWND_MESSAGE,
+    FindWindowExW, FindWindowW, GetCursorPos, PostMessageW, SystemParametersInfoW, HWND_MESSAGE,
     MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
 };
 
@@ -48,6 +48,18 @@ pub fn post_to_window(class: &str, msg: u32) -> bool {
             false
         } else {
             PostMessageW(h, msg, 0, 0) != 0
+        }
+    }
+}
+
+/// Current screen cursor position (physical px) for edge-hover detection.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut point: windows_sys::Win32::Foundation::POINT = std::mem::zeroed();
+        if GetCursorPos(&mut point) != 0 {
+            Some((point.x, point.y))
+        } else {
+            None
         }
     }
 }

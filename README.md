@@ -23,6 +23,7 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 - **Tên người gửi & @mention nổi bật**: tên in đậm, mention màu nhấn trong cả hai chế độ. Metadata mention được chuyển UTF-16 sang UTF-8 an toàn; thiếu metadata dùng fallback `@tên` liền nhau, tránh email. Chưa xác minh metadata qua node live.
 - **Animation & tự mờ**: fade/slide, nội suy chiều cao đo thật; tôn trọng reduced motion. Tin mới rõ 7 giây rồi nền còn 10%, nội dung 50%; hover khôi phục, rời thẻ thu gọn chờ 2 giây, thẻ mở rộng luôn rõ. Không auto-dismiss. Hover **Tắt hết** giữ rõ và pause animation/countdown toàn stack; rời nút có grace 2 giây. Nút chỉ hiện khi có hơn một thẻ live; slot footer trong suốt vẫn được giữ để toast đơn không đổi vị trí.
 - **Chọn màn hình thông báo**: chuyển từ form hoặc menu khay, giữ nguyên thẻ/nháp; màn hình đã lưu biến mất thì dùng màn hình chính.
+- **Icon khay động theo kết nối (icon-b):** chấm màu trên biểu tượng khay phản ánh trạng thái thật: XANH = đã nối (up/live), VÀNG = đang nối/reconnecting/degraded, ĐỎ = mất nối (linkdown/auth denied/lỗi kết nối/needs_login), XÁM = tắt/chưa cấu hình/đã ngắt. Icon đổi mỗi lần trạng thái đổi (không chỉ lúc khởi động); tooltip thêm nhãn ngắn (Đã nối/Đang nối/Mất nối/Tắt). Resource exe/shortcut tĩnh dùng biến thể XÁM (chưa chạy = tắt).
 - **Khay hệ thống & form cấu hình**: cửa sổ chính giữ kết nối/settings/status và trả lời inline/trích dẫn của main (Issue #1), không còn danh sách 12 tin gần nhất. Popup vẫn hỗ trợ trả lời/react/trích dẫn. `--demo` tạo thẻ thử không chạm mạng; `--tray` khởi động ẩn.
 - **Lưu/nạp `.env` tùy chọn**: tự nạp file cạnh executable; đủ node/token thì tự kết nối ẩn và báo một lần qua khay khi SSE mở thành công. Lỗi cấu hình/kết nối ban đầu hoặc khay không sẵn sàng mở form. Token được che trên form nhưng file lưu là **plaintext**; chỉ bấm **Lưu .env** mới ghi token ra đĩa.
 - **Đo CPU/RAM ngoài app**: script PowerShell theo PID hoặc tên, không cần build/restart, không đọc credential; xem [resource monitor](docs/resource-monitor.md).
@@ -31,9 +32,9 @@ Zalo Toast viết bằng **Rust** trên framework UI native [CPUI](https://githu
 
 Panel Danh bạ nay là cửa sổ **CPUI thật** (360×720, nền tối, không viền) thay cho vỏ Win32 cũ; bố cục/hình ảnh theo mock-b. Hành vi người dùng thấy:
 
-- Mở từ menu khay **Danh bạ**: panel hiện, mục **Danh bạ** trên khay được đánh dấu ✓. Bấm lại mục này khi panel đang mở sẽ đóng hẳn và bỏ ✓ — toggle hai chiều.
-- Bấm **×** trên panel: đóng hẳn và app nhớ trạng thái này qua lần khởi động sau (không tự mở lại); dấu ✓ trên khay bị bỏ. Không còn dải 4 px hay chạm mép.
-- **Esc** hoặc rời chuột khỏi panel: chỉ ẩn tạm — ✓ trên khay vẫn giữ và app không ghi nhớ là đã đóng; mở lại bằng mục **Danh bạ** ở khay (sau hide tạm chưa có cơ chế hover-reopen).
+- Menu chuột phải mục **Danh bạ** là công tắc bật/tắt **chạy nền** panel: ✓ = đang chạy nền (kể cả khi panel ẩn), không ✓ = tắt hẳn; nhãn luôn là **Danh bạ**, trạng thái lưu qua lần khởi động sau. Mục nằm ngay dưới **Mở Zalo Toast**.
+- Khi đang chạy nền, panel mặc định **ẩn**: rê chuột vào mép trái màn hình → panel trượt hiện (unhide). Rời chuột khỏi panel đúng **1 giây** → panel trượt ẩn; rê lại vào panel trong 1 giây → hủy hẹn ẩn. **Esc** khi đang hiện → ẩn ngay, vẫn chạy nền. Bấm **×** trên panel → tắt chạy nền (bỏ ✓, app nhớ qua khởi động sau); khi tắt chạy nền rê mép không hiện.
+- Tooltip khay ghi rõ đường mở: `Zalo Toast — nhấp mở app · chuột phải: Danh bạ (bật/tắt chạy nền · rê mép trái để hiện)`; khi thông báo bật/tắt có thêm trạng thái đó + `Ctrl+Shift+M`. Left-click vào icon khay vẫn mở app chính; chỉ chuột phải mới mở menu.
 - Panel trượt mở/đóng 240 ms (ease-out-cubic, transform + opacity), tôn trọng cài đặt tắt animation. Thanh cuộn là overlay, không đẩy hàng.
 - Trong panel: ghim/bỏ ghim, lọc chưa đọc, tự tải ảnh, tìm kiếm, click dòng (chọn hội thoại), **Thử lại** khi lỗi hoạt động như mô tả ở mục Danh bạ bên dưới.
 
@@ -146,6 +147,7 @@ Bấm biểu tượng hình ảnh trên tiêu đề hoặc bấm chuột phải 
 - Startup nạp `.env` **cạnh executable thực đang chạy**, không theo working directory. File thiếu hoặc lỗi mở form; `--demo` không tự kết nối, `--tray` vẫn cho khởi động ẩn khi thiếu credentials.
 - **Nạp .env** dùng file picker native chọn file bất kỳ; hủy hoặc lỗi không nạp một phần, không thay session đang chạy. **Lưu .env** luôn ghi cạnh executable, không ghi đè file vừa chọn để nạp. Bấm **Kết nối** để áp dụng cấu hình mới.
 - Sáu key: `ZRUST_NOTIFY_NODE_URL`, `ZRUST_NOTIFY_TOKEN`, `ZRUST_NOTIFY_ACCOUNT_ID`, `ZRUST_NOTIFY_CONVERSATION_ID`, `ZRUST_NOTIFY_TRUST_PRIVATE_HTTP`, `ZRUST_NOTIFY_MONITOR` (rỗng = màn hình chính). Dùng UTF-8/quoted strings, không nội suy `$VAR` hoặc đọc process environment; có thể bắt đầu từ [.env.example](.env.example).
+- **Vị trí cửa sổ chính (WINPOS-A, Unreleased):** cửa sổ chính mặc định mở cao (cách đỉnh work area 24 px, giữa ngang, đáy không bị taskbar che) và nhớ vị trí theo từng monitor qua hai key phụ `ZRUST_NOTIFY_WINDOW_POSITIONS` (JSON map `\\.\DISPLAYn` → `{x,y,w,h}` logical) và `ZRUST_NOTIFY_WINDOW_MONITOR`. App tự ghi khi đóng cửa sổ chính hoặc Thoát từ tray, khôi phục khi mở lại, kẹp trong work area monitor đó (kể cả monitor tọa độ âm/work area đổi); monitor đã rời thì về mặc định. Không cần nhập tay; JSON hỏng làm `.env` bị từ chối chứ không ghi đè. Chi tiết: [SPEC.md](SPEC.md) mục WINPOS-A.
 - Lưu giữ dòng/biến ngoài sáu key, gom key app trùng; file hỏng bị từ chối trước khi ghi. Không sửa file đồng thời từ app khác. Token plaintext: không chia sẻ file; Unix tạo mode `0600`, Windows dùng ACL kế thừa. Git ignore không bảo vệ khỏi backup/app khác.
 - Cursor/hash chống trùng ở `%LOCALAPPDATA%\ZrustNotifyCpui\state`, tách khỏi `.env`. Không lưu nội dung chat hoặc bản nháp ra đĩa.
 
@@ -155,6 +157,7 @@ Bấm biểu tượng hình ảnh trên tiêu đề hoặc bấm chuột phải 
 - `src/cards.rs` — state machine của thẻ, grouping/history và actions tách khỏi UI.
 - `src/app.rs`, `src/app/toast.rs` — CPUI popup không viền/topmost, layout đo thật; khay Windows bằng `windows-sys`.
 - `src/settings.rs` — parser/load/save cấu hình `.env`; `src/winutil.rs` — màn hình/work-area/DPI và helpers native.
+- `src/assets/zalo-toast.ico` + `build.rs` — resource exe tĩnh dùng biến thể XÁM (7 cỡ 16/24/32/48/64/128/256, sinh từ `src/assets/generate_icon.py`); bốn biến thể `zalo-toast-{green,yellow,red,gray}.ico` được `src/app_icon.rs` nhúng lúc compile cho tray động qua `src/conn_status.rs` (`Tray::set_icon`), còn `zalo-toast.ico` nhúng làm resource PE `RT_GROUP_ICON`/`RT_ICON` qua `embed-resource` (chỉ target Windows) để Explorer/shortcut/taskbar hiển thị icon XÁM khi app chưa chạy; không có version-info.
 - `scripts/monitor-resources.ps1` — monitor CPU/RAM độc lập, hướng dẫn tại [docs/resource-monitor.md](docs/resource-monitor.md).
 
 ## Build từ mã nguồn

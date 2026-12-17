@@ -26,7 +26,7 @@ mod tray {
     }
     impl DesktopTray {
         pub fn set_notifications_enabled(&self, _: bool) {}
-        pub fn set_contacts_checked(&self, _: bool) {}
+        pub fn set_contacts_enabled(&self, _: bool) {}
         pub fn wake_with(&self, _: cpui::Waker) {}
         pub fn poll(&self) {}
     }
@@ -59,6 +59,9 @@ mod winutil {
     pub const OFFSCREEN_MONITOR: &str = "offscreen";
     pub fn work_area(device: &str) -> Option<(i32, i32, i32, i32)> {
         (device == OFFSCREEN_MONITOR).then_some((0, 0, 1280, 960))
+    }
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        None
     }
     pub fn animations_enabled() -> bool {
         false

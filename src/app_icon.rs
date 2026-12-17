@@ -3,7 +3,59 @@
 //! Native handles are cached for process lifetime: callers must NOT destroy them.
 //! A failed parse/native load falls back to Windows' shared application icon.
 
+/// Static exe/window artwork: the GRAY variant (app off before it runs).
 pub const ICO_BYTES: &[u8] = include_bytes!("assets/zalo-toast.ico");
+
+/// Four connection-state variants of the same icon-a artwork; only the
+/// notification dot colour differs (see src/assets/generate_icon.py).
+pub const ICO_GREEN: &[u8] = include_bytes!("assets/zalo-toast-green.ico");
+pub const ICO_YELLOW: &[u8] = include_bytes!("assets/zalo-toast-yellow.ico");
+pub const ICO_RED: &[u8] = include_bytes!("assets/zalo-toast-red.ico");
+pub const ICO_GRAY: &[u8] = include_bytes!("assets/zalo-toast-gray.ico");
+
+/// Icon variant selector kept crate-free so the standalone rustc tests in
+/// src/assets/test_icon.py can compile this file alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionIcon {
+    Green,
+    Yellow,
+    Red,
+    Gray,
+}
+
+impl ConnectionIcon {
+    pub const ALL: [ConnectionIcon; 4] = [
+        ConnectionIcon::Green,
+        ConnectionIcon::Yellow,
+        ConnectionIcon::Red,
+        ConnectionIcon::Gray,
+    ];
+
+    /// Embedded .ico bytes for this variant (all 7 sizes DIB 32-bit).
+    pub fn ico(self) -> &'static [u8] {
+        match self {
+            ConnectionIcon::Green => ICO_GREEN,
+            ConnectionIcon::Yellow => ICO_YELLOW,
+            ConnectionIcon::Red => ICO_RED,
+            ConnectionIcon::Gray => ICO_GRAY,
+        }
+    }
+
+    /// Dot colours (ring, fill) in RGB for this variant.
+    pub fn dot_rgb(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            ConnectionIcon::Green => ([18, 84, 45], [52, 199, 89]),
+            ConnectionIcon::Yellow => ([52, 28, 100], [255, 194, 73]),
+            ConnectionIcon::Red => ([127, 29, 29], [255, 82, 82]),
+            ConnectionIcon::Gray => ([55, 65, 81], [160, 170, 185]),
+        }
+    }
+}
+
+/// Decode the closest image of the selected variant at `size`.
+pub fn connection_icon_rgba(icon: ConnectionIcon, size: u32) -> Option<IconRgba> {
+    decode_rgba(icon.ico(), size)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IconImage<'a> {
@@ -118,7 +170,12 @@ pub struct IconRgba {
 /// Decode the closest embedded image for window frameworks accepting RGBA pixels.
 /// None means the framework should keep its default icon.
 pub fn window_icon_rgba(size: u32) -> Option<IconRgba> {
-    let images = parse_ico(ICO_BYTES)?;
+    decode_rgba(ICO_BYTES, size)
+}
+
+/// Decode `bytes` (this module's ICO format) to top-down straight-alpha RGBA.
+fn decode_rgba(bytes: &[u8], size: u32) -> Option<IconRgba> {
+    let images = parse_ico(bytes)?;
     let image = select_image(&images, size)?;
     let stride = image.width as usize * 4;
     let mask_stride = (image.width as usize + 31) / 32 * 4;
@@ -203,8 +260,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (16, 16, 1128),
+                (24, 24, 2440),
                 (32, 32, 4264),
                 (48, 48, 9640),
+                (64, 64, 16936),
+                (128, 128, 67624),
                 (256, 256, 270376)
             ]
         );
@@ -213,7 +273,7 @@ mod tests {
     #[test]
     fn selects_exact_larger_and_largest_images() {
         let images = parse_ico(ICO_BYTES).unwrap();
-        for (request, expected) in [(0, 16), (16, 16), (24, 32), (33, 48), (64, 256), (512, 256)] {
+        for (request, expected) in [(0, 16), (16, 16), (20, 24), (24, 24), (25, 32), (33, 48), (50, 64), (64, 64), (65, 128), (128, 128), (129, 256), (512, 256)] {
             assert_eq!(select_image(&images, request).unwrap().width, expected);
         }
         assert!(select_image(&[], 16).is_none());
@@ -303,6 +363,7 @@ mod tests {
     fn rgba_is_top_down_with_transparency_and_original_colors() {
         for size in [16, 32, 48, 256] {
             let image = window_icon_rgba(size).unwrap();
+            // Static ICO is the GRAY variant; compare via the yellow variant too.
             assert_eq!((image.width, image.height), (size, size));
             assert_eq!(image.rgba.len(), (size * size * 4) as usize);
             assert_eq!(image.rgba[3], 0);
@@ -310,12 +371,70 @@ mod tests {
                 .rgba
                 .chunks_exact(4)
                 .any(|p| p == [255, 255, 255, 255]));
-            assert!(image.rgba.chunks_exact(4).any(|p| p == [255, 194, 73, 255]));
+            assert!(image.rgba.chunks_exact(4).any(|p| p == [160, 170, 185, 255]));
+            let yellow = connection_icon_rgba(ConnectionIcon::Yellow, size).unwrap();
+            assert!(yellow.rgba.chunks_exact(4).any(|p| p == [255, 194, 73, 255]));
             let at = ((size / 5 * size + size * 4 / 5) * 4) as usize;
             assert!(
                 image.rgba[at] > 150,
                 "notification dot should be near the top right"
             );
         }
+    }
+
+    #[test]
+    fn each_connection_variant_parses_all_sizes_and_has_its_dot_color() {
+        for icon in ConnectionIcon::ALL {
+            let images = parse_ico(icon.ico()).unwrap();
+            assert_eq!(
+                images.iter().map(|i| i.width).collect::<Vec<_>>(),
+                vec![16, 24, 32, 48, 64, 128, 256],
+                "{icon:?}"
+            );
+            let (ring, fill) = icon.dot_rgb();
+            for size in [16, 24, 32, 48, 64, 128, 256] {
+                let image = connection_icon_rgba(icon, size).unwrap();
+                assert_eq!((image.width, image.height), (size, size));
+                let pixels = || image.rgba.chunks_exact(4);
+                // Fill and ring are present (antialiased dot may blend, but
+                // the pure fill colour appears at 16px and up).
+                if size >= 24 {
+                    assert!(
+                        pixels().any(|p| p[..3] == fill[..]),
+                        "{icon:?} {size}px fill {fill:?}"
+                    );
+                }
+                assert!(
+                    pixels().any(|p| {
+                        (p[0] as i32 - ring[0] as i32).abs() <= 20
+                            && (p[1] as i32 - ring[1] as i32).abs() <= 20
+                            && (p[2] as i32 - ring[2] as i32).abs() <= 20
+                    }),
+                    "{icon:?} {size}px ring {ring:?}"
+                );
+                // The white Z stays identical across variants at every size.
+                assert!(pixels().any(|p| p == [255, 255, 255, 255]));
+            }
+        }
+        // Variants differ from each other (icon changes with state).
+        for pair in ConnectionIcon::ALL.windows(2) {
+            assert_ne!(
+                connection_icon_rgba(pair[0], 16).unwrap().rgba,
+                connection_icon_rgba(pair[1], 16).unwrap().rgba,
+                "{:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert_ne!(
+                connection_icon_rgba(pair[0], 32).unwrap().rgba,
+                connection_icon_rgba(pair[1], 32).unwrap().rgba
+            );
+        }
+    }
+
+    #[test]
+    fn static_ico_is_the_gray_variant() {
+        assert_eq!(ICO_BYTES, ICO_GRAY);
+        assert_eq!(parse_ico(ICO_BYTES).unwrap().len(), 7);
     }
 }

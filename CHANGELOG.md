@@ -4,6 +4,32 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Sắp tới v0.1.34 (chưa phát hành — chưa ghi số version chính thức; gộp icon-a + icon-b + tray-a/b + WINPOS-A)
+
+#### Added — chấm icon thể hiện trạng thái kết nối (icon-b)
+
+- Bốn biến thể icon cùng artwork icon-a, chỉ đổi màu chấm: `zalo-toast-green.ico` (XANH = đã nối/up/live), `zalo-toast-yellow.ico` (VÀNG = đang nối/reconnecting/degraded), `zalo-toast-red.ico` (ĐỎ = mất nối/linkdown/auth denied/lỗi kết nối), `zalo-toast-gray.ico` (XÁM = tắt/chưa chạy/chưa cấu hình); mỗi file đủ 7 cỡ 16/24/32/48/64/128/256. `zalo-toast.ico` làm resource exe tĩnh = bản XÁM (chưa chạy = tắt).
+- `src/conn_status.rs` (thư viện, test Linux): map mọi trạng thái thật (`engine::STATUS_CONNECTED/CONNECTING/RECONNECTING/STREAM_SILENT` + tiền tố degraded, `HealthUpdate.state` up/down/needs_login, `LoginUpdate.phase`, phiên dừng có lỗi/ngắt sạch, khởi động chưa có trạng thái) → 4 màu, tooltip giữ thông tin cũ + nhãn ngắn Đã nối/Đang nối/Mất nối/Tắt. `src/tray.rs` đổi icon + tooltip mỗi lần trạng thái đổi qua `Tray::set_icon`; `src/app.rs` cập nhật tracker ở connect/disconnect/status/health/login/session end. Không bump version.
+
+#### Added — gắn biểu tượng khay hiện có vào file exe (icon-a)
+
+- `src/assets/zalo-toast.ico` sinh lại từ `src/assets/generate_icon.py` với 7 cỡ 16/24/32/48/64/128/256 (giữ nguyên byte các cỡ cũ 16/32/48/256, không đổi artwork); runtime `src/app_icon.rs` (`ICO_BYTES`/`parse_ico`) vẫn đọc bình thường, test `app_icon` xanh.
+- `build.rs` + `embed-resource` (chỉ khi target Windows) nhúng chính file `.ico` đó thành resource PE `RT_GROUP_ICON`/`RT_ICON` cho cả CI Windows MSVC lẫn cross `x86_64-pc-windows-gnu`; gỡ `src/pe_icon.rs` + `src/assets/pe_icon.s` (cơ chế global_asm chỉ chạy windows-gnu). Không thêm version-info/tính năng khác, không bump version.
+
+#### Changed — Tray "Danh bạ" = công tắc chạy nền panel + rê mép unhide, rời chuột 1s hide (tray-a, addendum owner 07:44)
+
+- Menu chuột phải mục **Danh bạ** là công tắc BẬT/TẮT chạy nền panel: ✓ = đang chạy nền (kể cả khi panel đang ẩn), không ✓ = tắt hẳn; nhãn giữ **Danh bạ** (không đổi theo ẩn/hiện), bấm đảo bật/tắt và lưu bền qua restart (`ZRUST_NOTIFY_CONTACTS_CLOSED`). Mục nằm ngay dưới **Mở Zalo Toast**, thứ tự còn lại giữ nguyên.
+- Khi chạy nền (✓): panel mặc định **ẩn**; rê chuột vào mép trái màn hình (vùng dock cạnh panel) → unhide, panel trượt hiện (`Effect::Show`, `winutil::cursor_pos` + `AppMsg::ContactsEdgeHover`). Rời chuột khỏi panel đúng **1 giây** → hide (vẫn chạy nền, giữ ✓, không ghi persist); rê lại vào panel trong <1s → hủy hẹn ẩn. Rê mép lại → unhide lại.
+- Khi tắt chạy nền (không ✓): panel ẩn hẳn, rê mép không hiện, không hẹn giờ; chỉ bật lại từ tray. Nút **×** trong panel = tắt chạy nền (bỏ ✓, persist closed), nhất quán với tắt từ tray. **Esc** khi đang hiện = ẩn ngay nhưng vẫn chạy nền (✓ giữ, rê mép hiện lại).
+- Tooltip khay ghi rõ: `Zalo Toast — nhấp mở app · chuột phải: Danh bạ (bật/tắt chạy nền · rê mép trái để hiện)`; biến thể thông báo bật/tắt giữ trạng thái bật/tắt + `Ctrl+Shift+M` và vẫn giữ đường chuột phải/chạy nền. Left-click vẫn mở app chính (`TrayOpen`).
+- Kiểm chứng: test menu Debug 2 trạng thái ✓/không ✓ (`src/tray.rs`), tooltip (`src/tray_text.rs`), `PanelState` đủ bật→ẩn→mép unhide, tắt→mép không hiện, ×→tắt persist, hide giữ ✓ (`src/contacts_panel_state.rs`), adapter b2a: tray bật→✓+chạy nền, tắt→mất ✓, mép hover→unhide, rời panel 1s→hide, rê lại <1s hủy ẩn, ×→tắt nền, Esc ẩn giữ ✓, restart khớp ✓ (`src/app/contacts_b2a_tests.rs`); b2b slide xanh. Render trình duyệt `results/tray-a-render-2400.png` (menu 2 trạng thái + sơ đồ mép hover unhide + timeline 1s hide; render từ dữ liệu thật, không phải screenshot Windows). GUI Windows thật NOT_VERIFIED.
+
+#### Fixed — cửa sổ chính cao hơn + nhớ vị trí theo monitor (WINPOS-A, chưa bump)
+
+- Lệnh owner 2026-12-17 07:28: cửa sổ chính 720×920 trước đây không đặt vị trí nên hệ thống đặt thấp, đáy bị taskbar che. Nay `winpos::default_geometry` đặt mặc định cao: đỉnh cách work-area top 24 logical px, ngang căn giữa work area monitor đang chọn, đáy (kể cả title bar ước 32 px) ≤ work-area bottom − 16; work area thấp/hẹp thì thu chiều cao/rộng vừa trong sàn `min_size` 430×500, work area nhỏ hơn sàn thì ưu tiên nằm trọn trong work area.
+- Nhớ vị trí trước khi đóng: ghi `.env` theo monitor (`ZRUST_NOTIFY_WINDOW_POSITIONS` = JSON map device → x/y/w/h logical, `ZRUST_NOTIFY_WINDOW_MONITOR` = monitor cửa sổ lần cuối) lúc đóng cửa sổ chính (`close_requested` MAIN) và khi Thoát từ tray. Khôi phục ở mọi chỗ mở `Window::MAIN`, kẹp hoàn toàn trong work area monitor đó (4 phía, monitor tọa độ âm, work area đổi/co lại, vị trí lưu ngoài màn hình); monitor không còn thì về mặc định cao trên monitor hiện hành. `main_ui` đọc `Ui::window_position`/`window_monitor` mỗi khung để kẹp lại theo work area logical thật của CPUI và cập nhật vị trí lưu; CPUI pin không có sự kiện move cho app nên không có debounce (chỉ ghi lúc đóng/Thoát). JSON hỏng: `load` báo lỗi, không áp dụng một phần, `save` từ chối ghi đè; file cũ thiếu khóa vẫn nạp mặc định rỗng.
+- Kiểm chứng: `cargo test --lib winpos` (5 test) + `settings::` (13 test) xanh; `cargo check --target x86_64-pc-windows-gnu --all-targets` EXIT0; `cargo build --release --target x86_64-pc-windows-gnu` EXIT0 (`results/winpos-a-build.log`); render `results/winpos-a-render-2400.png` đã tự nhìn. GUI Windows thật NOT_VERIFIED.
+
 ## [0.1.33] — 2026-12-17
 
 ### Added — Panel Danh bạ CPUI thay vỏ Win32

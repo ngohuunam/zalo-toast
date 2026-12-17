@@ -14,14 +14,47 @@ mod contacts_cpui;
 mod app;
 #[cfg(windows)]
 mod app_icon;
-#[cfg(windows)]
-mod pe_icon;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, not(windows))))]
 mod tray;
 #[cfg(windows)]
 mod winutil;
 
+#[cfg(all(test, not(windows)))]
+mod app {
+    pub enum AppMsg {
+        TrayOpen,
+        Contacts,
+        TrayDemo,
+        TrayCheckUpdate,
+        TrayChangelog,
+        TrayNextMonitor,
+        TrayQuit,
+        StatusLine(String),
+    }
+
+    pub struct Bus;
+    impl Bus {
+        pub fn push(&self, _message: AppMsg) {}
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod winutil {
+    pub fn monitors() -> Vec<()> {
+        Vec::new()
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+#[path = "app_icon.rs"]
+mod app_icon;
+
+#[cfg(all(test, not(windows)))]
+pub use zrust_notify_cpui::{contacts, contacts_panel_state};
+
 #[cfg(windows)]
+const APP_TITLE: &str = concat!("Zalo Toast v", env!("CARGO_PKG_VERSION"));
+#[cfg(all(test, not(windows)))]
 const APP_TITLE: &str = concat!("Zalo Toast v", env!("CARGO_PKG_VERSION"));
 
 #[cfg(windows)]

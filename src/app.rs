@@ -19,11 +19,13 @@ use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
+use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker};
 use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
     failure, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
 };
 use zrust_notify_cpui::settings::{self, Settings};
+use zrust_notify_cpui::winpos;
 use zrust_notify_cpui::update::{self, UpdateEvent};
 use zrust_notify_cpui::changelog;
 
@@ -36,10 +38,12 @@ use crate::winutil;
 pub enum AppMsg {
     TrayOpen,
     Contacts,
-    /// Header × clicked: close the panel fully and persist closed.
+    /// Header × clicked: turn background run off, close panel, persist closed.
     ContactsCloseExplicit,
-    /// Esc / pointer leave: temporarily hide, keep tray ✓, no persist write.
+    /// Esc / 1-second pointer leave: hide panel, stay enabled (✓ kept), no persist.
     ContactsHideTemp,
+    /// Mouse entered the left dock edge while enabled+hidden: show panel.
+    ContactsEdgeHover,
     /// The contacts panel was (re)shown: load the full node directory.
     LoadContacts,
     ContactSelected(u64, Contact),
@@ -421,23 +425,18 @@ fn dark_theme() -> Theme {
     Theme::dark().with_accent(Color::hex(0x2dd4bf))
 }
 
-fn main_options() -> Options {
+/// High default / restored placement: top gap 24, horizontally centred,
+/// bottom clear of the work-area bottom, clamped fully inside the monitor.
+/// CPUI takes logical px (see `winpos` and CPUI `Options::position`).
+fn main_options(placement: winpos::Placement) -> Options {
     let options = Options::new(crate::APP_TITLE)
-        // filterui-g: still one vertical column at 720px wide (never a
-        // left/right split), but every card now spreads its buttons and
-        // status across the full card width and merges related controls
-        // onto shared rows, so no card keeps a dead right half (owner
-        // screenshot 2026-12-15 23:51). Height fits the measured
-        // content (see filterui-g result); min_size keeps the 430x500
-        // floor so a resized window can still scroll via ui.scroll().
-        // filterui-g measured: content rows 19-861 (843px, filter-on) on
-        // the 720x1600 canvas; with the 16px page padding the cards need
-        // ~880px, so 720x920 fits them with headroom (incl. the contacts
-        // card when present) instead of f's 1050 -- narrower claim would
-        // scroll the default window. Width stays 720 (owner: fill the
-        // width, do not split or shrink the column).
-        .size(720.0, 920.0)
-        .min_size(430.0, 500.0)
+        // filterui-g layout: one 720px column, height fits measured content.
+        // The initial height/position now come from `winpos` (owner
+        // 2026-12-17: the old 720x920 with no position sat too low / had
+        // its bottom covered). min_size keeps the 430x500 floor.
+        .size(placement.w as f32, placement.h as f32)
+        .min_size(winpos::MIN_WIDTH as f32, winpos::MIN_HEIGHT as f32)
+        .position(placement.x as f32, placement.y as f32)
         .appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme());
     let icon = crate::app_icon::window_icon_rgba(32)
@@ -763,9 +762,12 @@ pub struct NotifyApp {
     contacts_motion_enabled: bool,
     /// Window operation waiting for the slide-out to reach opacity 0.
     contacts_deferred_window: Option<crate::contacts_panel_state::Effect>,
-    /// The pointer has been inside the panel since it was last shown; only
-    /// then does leaving the window act as the temporary-hide gesture.
+    /// The pointer has been inside the panel since it was shown; leaving
+    /// starts the 1-second hide timer (addendum 2026-12-17 07:44).
     contacts_pointer_seen: bool,
+    /// Wall-clock ms when the pointer left the visible panel; hide after 1000ms,
+    /// cleared if the pointer returns before then.
+    contacts_leave_since: Option<i64>,
     instance: Option<cpui_desktop::SingleInstance>,
     shortcuts: Option<cpui_desktop::GlobalShortcuts>,
     notifications_enabled: bool,
@@ -819,6 +821,11 @@ pub struct NotifyApp {
     react_hover_lost: HashMap<(u64, usize), Instant>,
     control_hover: HashMap<(u64, usize, u8), bool>,
     monitor: String,
+    /// Saved main-window placements per monitor device + last monitor.
+    window_positions: winpos::WindowPositions,
+    window_monitor: String,
+    /// Last logical outer position/content size seen for Window::MAIN.
+    main_last_rect: Option<winpos::Placement>,
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
     env_path: Option<PathBuf>,
@@ -833,6 +840,9 @@ pub struct NotifyApp {
     /// Latest connection-health state reported by the node for its
     /// Zalo account (separate from the app<->node session status).
     health: Option<HealthUpdate>,
+    /// Real connection signals (session status, node health, QR login)
+    /// feeding the four-colour tray icon.
+    conn_tracker: ConnectionTracker,
     login_panel: Option<LoginPanel>,
     update_status: String,
     pending_update: Option<update::Release>,
@@ -885,6 +895,8 @@ impl NotifyApp {
         }
         *self.conn.lock().unwrap() = None;
         self.health = None;
+        self.conn_tracker.reset_off();
+        self.sync_conn_icon();
         self.login_panel = None;
         self.popup_mgr.clear();
         if announce {
@@ -896,6 +908,8 @@ impl NotifyApp {
         self.auto_connect_epoch = None;
         if self.token.trim().is_empty() {
             self.status = "Nhập Bearer token để kết nối.".to_string();
+            self.conn_tracker.reset_off();
+            self.sync_conn_icon();
             return;
         }
         self.disconnect(false);
@@ -910,6 +924,8 @@ impl NotifyApp {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 self.status = e.to_string();
+                self.conn_tracker.reset_off();
+                self.sync_conn_icon();
                 return;
             }
         };
@@ -919,6 +935,8 @@ impl NotifyApp {
         *self.conn.lock().unwrap() = Some(session.clone());
         self.session = Some(session.clone());
         self.status = "Đang kiểm tra hợp đồng và quyền truy cập node…".to_string();
+        self.conn_tracker.begin_connect();
+        self.sync_conn_icon();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             // The engine owns preflight and transient retries. A separate
@@ -980,6 +998,8 @@ impl NotifyApp {
             pinned_conversations: self.popup_mgr.pinned_conversations(),
             toast_filter: self.popup_mgr.filter(),
             changelog_seen_version: self.changelog_seen.clone(),
+            window_positions: self.window_positions.clone(),
+            window_monitor: self.window_monitor.clone(),
         }
     }
 
@@ -997,6 +1017,8 @@ impl NotifyApp {
         self.trust_http = settings.trust_http;
         self.monitor = settings.monitor;
         self.changelog_seen = settings.changelog_seen_version.clone();
+        self.window_positions = settings.window_positions;
+        self.window_monitor = settings.window_monitor;
     }
 
     fn save_settings(&mut self) {
@@ -1028,6 +1050,74 @@ impl NotifyApp {
         saved.pinned_conversations = self.popup_mgr.pinned_conversations();
         saved.toast_filter = self.popup_mgr.filter();
         settings::save(path, &saved)
+    }
+
+    /// Monitor chosen for the main window: the saved window monitor when it
+    /// is still connected, otherwise the selected (toast) monitor, otherwise
+    /// the primary. Work area comes from Win32 physical px converted to the
+    /// logical px CPUI positions in; `main_ui` re-checks with CPUI's own
+    /// monitor/work-area data once the window exists.
+    fn main_window_placement(&self) -> winpos::Placement {
+        let monitors = winutil::monitors();
+        let scale = winutil::system_scale_factor();
+        let chosen = if !self.window_monitor.is_empty()
+            && monitors.iter().any(|m| m.device == self.window_monitor)
+        {
+            winutil::selected_monitor(&monitors, &self.window_monitor)
+        } else {
+            winutil::selected_monitor(&monitors, &self.monitor)
+        };
+        let (work, device) = match chosen {
+            Some(m) => (winpos::logical_work_area(m.work_area, scale), m.device.clone()),
+            None => ((0, 0, 1920, 1080), String::new()),
+        };
+        match self.window_positions.get(&device) {
+            Some(saved) => {
+                let mut p = saved.placement();
+                if p.w <= 0 || p.h <= 0 {
+                    p.w = winpos::DEFAULT_WIDTH;
+                    p.h = winpos::DEFAULT_HEIGHT;
+                }
+                winpos::clamp(work, p)
+            }
+            None => winpos::default_geometry(work, (winpos::DEFAULT_WIDTH, winpos::DEFAULT_HEIGHT)),
+        }
+    }
+
+    fn main_window_options(&self) -> Options {
+        main_options(self.main_window_placement())
+    }
+
+    /// Persist the last observed main-window placement, keyed by the monitor
+    /// device it sits on. Read-modify-write of only the window keys; a corrupt
+    /// .env is reported and never overwritten.
+    fn persist_window_position(&mut self) {
+        let Some(rect) = self.main_last_rect else { return; };
+        let monitors = winutil::monitors();
+        let scale = winutil::system_scale_factor();
+        let cx = rect.x + rect.w / 2;
+        let cy = rect.y + rect.h / 2;
+        let device = monitors
+            .iter()
+            .find(|m| winpos::work_area_contains(winpos::logical_work_area(m.work_area, scale), cx, cy))
+            .or_else(|| winutil::selected_monitor(&monitors, &self.monitor))
+            .map(|m| m.device.clone());
+        let Some(device) = device else { return; };
+        self.window_positions
+            .insert(device.clone(), winpos::SavedWindow::from_placement(rect));
+        self.window_monitor = device;
+        let Some(path) = self.env_path.clone() else { return; };
+        let result = (|| -> Result<(), &'static str> {
+            let mut saved = settings::load(&path)?.unwrap_or_default();
+            saved.window_positions = self.window_positions.clone();
+            saved.window_monitor = self.window_monitor.clone();
+            settings::save(&path, &saved)
+        })();
+        if let Err(error) = result {
+            let message = format!("Không lưu được vị trí cửa sổ: {error}");
+            self.settings_status = message.clone();
+            self.status = message;
+        }
     }
 
     fn persist_contacts_closed_inner(&self, closed: bool) -> Result<(), &'static str> {
@@ -1066,6 +1156,14 @@ impl NotifyApp {
                 } else {
                     self.contacts_slide.snap(1.0);
                 }
+            }
+            Effect::EnableHidden => {
+                // Background enabled: create the panel window hidden so the
+                // edge-hover unhide can show it later.
+                app.open_window(contacts_window(), contacts_options(&self.monitor));
+                app.hide_window(contacts_window());
+                self.contacts_deferred_window = None;
+                self.contacts_slide.snap(0.0);
             }
             Effect::Show => {
                 app.show_window(contacts_window());
@@ -1107,11 +1205,12 @@ impl NotifyApp {
         if transition.load {
             self.bus.push(AppMsg::LoadContacts);
         }
-        if matches!(transition.effect, Effect::Open | Effect::Show | Effect::Hide) {
+        if matches!(transition.effect, Effect::Open | Effect::Show | Effect::Hide | Effect::EnableHidden) {
             self.contacts_pointer_seen = false;
+            self.contacts_leave_since = None;
         }
         if let Some(tray) = &self.desktop_tray {
-            tray.set_contacts_checked(self.contacts_panel_state.tray_checked());
+            tray.set_contacts_enabled(self.contacts_panel_state.tray_checked());
         }
     }
 
@@ -1243,8 +1342,18 @@ impl NotifyApp {
                 expires_ms: 0,
             });
         }
+        if self.conn_tracker.apply_status(&status) {
+            self.sync_conn_icon();
+        }
         self.status = status;
         connected && self.tray_ready
+    }
+
+    /// Push the resolved four-colour state to the tray icon + tooltip.
+    fn sync_conn_icon(&self) {
+        if let Some(tray) = &self.desktop_tray {
+            tray.set_connection_state(self.conn_tracker.resolve());
+        }
     }
 
     /// A connection-health transition published by the node itself:
@@ -1259,6 +1368,9 @@ impl NotifyApp {
     fn on_health(&mut self, epoch: u64, h: HealthUpdate) {
         if epoch != self.epoch {
             return;
+        }
+        if self.conn_tracker.apply_health(&h.state) {
+            self.sync_conn_icon();
         }
         if h.state == "up" {
             self.popup_mgr.clear_alerts(true);
@@ -1315,6 +1427,9 @@ impl NotifyApp {
     }
 
     fn apply_login_update(&mut self, l: LoginUpdate) {
+        if self.conn_tracker.apply_login(&l.phase) {
+            self.sync_conn_icon();
+        }
         let panel = self.login_panel.get_or_insert_with(LoginPanel::default);
         panel.busy = false;
         panel.phase = l.phase.clone();
@@ -1401,6 +1516,12 @@ impl NotifyApp {
         self.health = None;
         self.login_panel = None;
         self.popup_mgr.clear();
+        if err.is_some() {
+            self.conn_tracker.end_failed();
+        } else {
+            self.conn_tracker.reset_off();
+        }
+        self.sync_conn_icon();
         if let Some(error) = err {
             self.status = format!("Kết nối dừng: {}", error);
             // A run that ended in error leaves a link-family
@@ -1750,7 +1871,21 @@ impl App for NotifyApp {
         if let Some(tray) = &self.desktop_tray {
             tray.wake_with(app.waker());
             tray.poll();
-            tray.set_contacts_checked(self.contacts_panel_state.tray_checked());
+            tray.set_contacts_enabled(self.contacts_panel_state.tray_checked());
+        }
+        // Background-run panel: hovering the left dock edge unhides it.
+        if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Hidden {
+            let area = winutil::work_area(&self.monitor).or_else(|| {
+                winutil::monitors().first().map(|m| m.work_area)
+            });
+            if let (Some(area), Some(point)) = (area, winutil::cursor_pos()) {
+                let edge = 8;
+                if point.0 >= area.0 && point.0 <= area.0 + edge
+                    && point.1 >= area.1 && point.1 < area.3
+                {
+                    self.bus.push(AppMsg::ContactsEdgeHover);
+                }
+            }
         }
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
@@ -1786,7 +1921,7 @@ impl App for NotifyApp {
         }
         let first_update = !self.started;
         if !self.started && self.start() {
-            app.open_window(Window::MAIN, main_options());
+            app.open_window(Window::MAIN, self.main_window_options());
         }
         if first_update {
             self.maybe_auto_show_changelog(app);
@@ -1802,7 +1937,7 @@ impl App for NotifyApp {
             match msg {
                 AppMsg::ShortcutPopup => summon_popup = true,
                 AppMsg::TrayOpen => {
-                    app.open_window(Window::MAIN, main_options());
+                    app.open_window(Window::MAIN, self.main_window_options());
                     app.focus_window(Window::MAIN);
                 }
                 AppMsg::Contacts => {
@@ -1814,7 +1949,12 @@ impl App for NotifyApp {
                     self.apply_contacts_transition(app, transition);
                 }
                 AppMsg::ContactsHideTemp => {
-                    if let Some(transition) = self.contacts_panel_state.temporary_hide() {
+                    if let Some(transition) = self.contacts_panel_state.hide_panel() {
+                        self.apply_contacts_transition(app, transition);
+                    }
+                }
+                AppMsg::ContactsEdgeHover => {
+                    if let Some(transition) = self.contacts_panel_state.edge_hover() {
                         self.apply_contacts_transition(app, transition);
                     }
                 }
@@ -1859,12 +1999,12 @@ impl App for NotifyApp {
                 }
                 AppMsg::ContactSelected(epoch, contact) => {
                     if epoch == self.epoch && !self.select_contact(contact) {
-                        app.open_window(Window::MAIN, main_options());
+                        app.open_window(Window::MAIN, self.main_window_options());
                     }
                 }
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayCheckUpdate => {
-                    app.open_window(Window::MAIN, main_options());
+                    app.open_window(Window::MAIN, self.main_window_options());
                     start_update_check(self.bus.clone());
                 }
                 AppMsg::TrayChangelog => self.open_changelog(app),
@@ -1874,14 +2014,17 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::TrayNextMonitor => self.next_monitor(),
-                AppMsg::TrayQuit => app.quit(),
+                AppMsg::TrayQuit => {
+                    self.persist_window_position();
+                    app.quit();
+                }
                 AppMsg::Arrived(epoch, m, ack) => {
                     self.deliver_message(epoch, m, ack);
                 }
                 AppMsg::Status(epoch, s) => {
                     if self.session_status(epoch, s) && !tray::notify_connected() {
                         self.status = "Đã kết nối, nhưng không tìm thấy cửa sổ khay.".to_string();
-                        app.open_window(Window::MAIN, main_options());
+                        app.open_window(Window::MAIN, self.main_window_options());
                     }
                 }
                 AppMsg::StatusLine(s) => {
@@ -1909,7 +2052,7 @@ impl App for NotifyApp {
                 }
                 AppMsg::RunEnded(epoch, err) => {
                     if self.session_ended(epoch, err) {
-                        app.open_window(Window::MAIN, main_options());
+                        app.open_window(Window::MAIN, self.main_window_options());
                     }
                 }
                 AppMsg::InteractionState(epoch, key, result) => {
@@ -1992,7 +2135,7 @@ impl App for NotifyApp {
                 app.focus_window(popup_window());
             } else {
                 // No fabricated demo cards when the real stack is empty.
-                app.open_window(Window::MAIN, main_options());
+                app.open_window(Window::MAIN, self.main_window_options());
                 app.focus_window(Window::MAIN);
             }
         }
@@ -2023,10 +2166,15 @@ impl App for NotifyApp {
                 self.persist_contacts_closed(true);
             }
         }
-        if window == Window::MAIN && !self.tray_ready {
-            // Without a tray icon a closed main window would strand
-            // the process; quit instead (the Go build's fallback).
-            self.want_quit = true;
+        if window == Window::MAIN {
+            // Owner 2026-12-17: remember the main-window placement before
+            // closing (per monitor). Uses the last frame's CPUI position.
+            self.persist_window_position();
+            if !self.tray_ready {
+                // Without a tray icon a closed main window would strand
+                // the process; quit instead (the Go build's fallback).
+                self.want_quit = true;
+            }
         }
         true
     }
@@ -2081,16 +2229,31 @@ impl NotifyApp {
         }
         let pointer_inside = ui.pointer().is_some();
         if pointer_inside {
+            // Returning within 1 second cancels the pending hide.
             self.contacts_pointer_seen = true;
+            self.contacts_leave_since = None;
         } else if self.contacts_pointer_seen
             && self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Open
         {
-            // Rê chuột ra ngoài: ẩn tạm (giữ ✓ tray, không ghi persist).
             self.contacts_pointer_seen = false;
-            if !motion {
-                ui.hide_window();
+            self.contacts_leave_since = Some(now);
+        }
+        if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Open {
+            if let Some(since) = self.contacts_leave_since {
+                let elapsed = now.saturating_sub(since);
+                if elapsed >= 1000 {
+                    // Rời chuột đúng 1 giây: ẩn panel, vẫn chạy nền (✓ giữ).
+                    self.contacts_leave_since = None;
+                    if !motion {
+                        ui.hide_window();
+                    }
+                    self.bus.push(AppMsg::ContactsHideTemp);
+                } else {
+                    ui.request_repaint_after(Duration::from_millis((1000 - elapsed).max(16) as u64));
+                }
             }
-            self.bus.push(AppMsg::ContactsHideTemp);
+        } else {
+            self.contacts_leave_since = None;
         }
         let pinned: HashSet<_> = self.popup_mgr.pinned_conversations().into_iter().collect();
         let Ok(directory) = self.contacts.try_lock() else {
@@ -2204,6 +2367,37 @@ impl NotifyApp {
     }
 
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        // Keep the main window fully inside its monitor's CPUI work area
+        // (logical px, same unit as Options::position/window_position) and
+        // remember it for saving on close. Also corrects the initial
+        // physical->logical approximation once CPUI reports real geometry.
+        if let Some((wx, wy)) = ui.window_position() {
+            let (cw, ch) = ui.window_size();
+            let mut p = winpos::Placement {
+                x: wx.round() as i32,
+                y: wy.round() as i32,
+                w: cw.round() as i32,
+                h: ch.round() as i32,
+            };
+            if let Some(m) = ui.window_monitor() {
+                let area = m.work_area;
+                let work = (
+                    area.x.round() as i32,
+                    area.y.round() as i32,
+                    area.right().round() as i32,
+                    area.bottom().round() as i32,
+                );
+                let fixed = winpos::clamp(work, p);
+                if fixed != p {
+                    if fixed.w != p.w || fixed.h != p.h {
+                        ui.set_window_size(fixed.w as f32, fixed.h as f32);
+                    }
+                    ui.set_window_position(fixed.x as f32, fixed.y as f32);
+                    p = fixed;
+                }
+            }
+            self.main_last_rect = Some(p);
+        }
         match ui.file_dialog_outcome("load-env") {
             Some(cpui::FileDialogOutcome::Chosen([path])) => {
                 self.load_settings_from(path);
@@ -2957,7 +3151,7 @@ impl NotifyApp {
             ui.request_repaint();
         }
         if open_main {
-            ui.open_window(Window::MAIN, main_options());
+            ui.open_window(Window::MAIN, self.main_window_options());
         }
         if stack_height > 0.0 || alert_height > 0.0 {
             let footer_extra = footer_height + 18.0 + stack_lift;
@@ -4708,7 +4902,7 @@ pub fn run() {
         .err()
         .map(|e| e.to_string());
 
-    let tray_result = tray::start(bus.clone());
+    let tray_result = tray::start(bus.clone(), ConnState::Off);
     let (tray_ready, tray_error) = match &tray_result {
         Ok(_) => (true, None),
         Err(e) => (false, Some(e.clone())),
@@ -4734,6 +4928,7 @@ pub fn run() {
         contacts_motion_enabled: true,
         contacts_deferred_window: None,
         contacts_pointer_seen: false,
+        contacts_leave_since: None,
         instance,
         shortcuts: None,
         notifications_enabled: true,
@@ -4768,6 +4963,9 @@ pub fn run() {
         react_hover_lost: HashMap::new(),
         control_hover: HashMap::new(),
         monitor: String::new(),
+        window_positions: Default::default(),
+        window_monitor: String::new(),
+        main_last_rect: None,
         auto_connect: false,
         auto_connect_epoch: None,
         env_path,
@@ -4780,6 +4978,7 @@ pub fn run() {
         settings_status: String::new(),
         status,
         health: None,
+        conn_tracker: ConnectionTracker::new(),
         login_panel: None,
         update_status,
         pending_update: None,
@@ -4816,7 +5015,8 @@ pub fn run() {
         }
         Err(error) => app.bus.push(AppMsg::StatusLine(format!("Phím tắt không khả dụng: {error}"))),
     }
-    let _ = cpui::run_in_background(main_options(), app);
+    let startup_options = app.main_window_options();
+    let _ = cpui::run_in_background(startup_options, app);
     // Normal return lets CPUI drop desktop handles and their native workers.
 }
 

@@ -1,12 +1,13 @@
-//! Host adapter evidence for atom impl-b2a: × full close persists across
-//! restart, tray "Danh bạ" ✓ toggles both ways, and Esc / pointer-leave hides
-//! temporarily while keeping ✓ without writing persisted-closed state.
+//! Host adapter evidence for addendum owner 2026-12-17 07:44:
+//! tray "Danh bạ" = background-run toggle (✓), enabled starts hidden,
+//! edge hover unhides, leaving 1s hides (return <1s cancels), Esc hides
+//! while staying enabled, × disables + persists, restart matches ✓.
 use super::*;
 
-struct Panel(NotifyApp);
+struct Panel(NotifyApp, i64);
 impl App for Panel {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.0.contacts_ui_at(ui, 122_400_000);
+        self.0.contacts_ui_at(ui, self.1);
     }
 }
 
@@ -64,7 +65,7 @@ fn setup(contacts_closed: bool) -> (Panel, Context, Offscreen, PathBuf) {
     let mut fonts = cpui::FontSet::default();
     fonts.ui = vec![cpui::FontSpec::Name("Noto Sans".into())];
     let target = Offscreen::with_fonts(360., 720., 1., &fonts).unwrap();
-    (Panel(app), context, target, env)
+    (Panel(app, 122_400_000), context, target, env)
 }
 
 fn click(p: &mut Panel, c: &mut Context, t: &mut Offscreen, x: f32, y: f32) -> cpui::FrameOutput {
@@ -84,123 +85,153 @@ fn persisted_closed(env: &Path) -> bool {
     settings::load(env).unwrap().unwrap().contacts_closed
 }
 
-#[test]
-fn contacts_b2a_close_button_persists_closed_across_restart() {
-    let (mut p, mut c, mut t, env) = setup(false);
-    assert_eq!(persisted_closed(&env), false);
-    // Open through the tray: ✓ is on (panel logically open).
+fn toggle_tray(p: &mut Panel) {
     p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
-    assert!(p.0.contacts_panel_state.tray_checked());
-    assert_eq!(persisted_closed(&env), false, "opening clears persisted closed");
-    // × in the header closes the window immediately and asks the host to persist.
-    let out = click(&mut p, &mut c, &mut t, 322., 41.);
-    assert!(out.close_window, "× closes the panel window");
-    assert!(!out.hide_window, "× is a full close, not a temporary hide");
+    run_update(p);
+}
+
+fn edge_hover(p: &mut Panel) {
+    p.0.bus.push(AppMsg::ContactsEdgeHover);
+    run_update(p);
+}
+
+fn flush_bus(p: &mut Panel) {
     let msgs = p.0.bus.drain();
-    assert!(msgs.iter().any(|m| matches!(m, AppMsg::ContactsCloseExplicit)));
     for m in msgs {
         p.0.bus.push(m);
     }
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Closed);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Closed,
-        "× is not a temp hide");
-    assert!(p.0.contacts_panel_state.persisted_closed());
-    assert!(!p.0.contacts_panel_state.tray_checked(), "✓ removed after ×");
-    // Persisted state read back from disk after restart = closed.
-    assert_eq!(persisted_closed(&env), true, "× writes ZRUST_NOTIFY_CONTACTS_CLOSED=true");
-    let restarted = crate::contacts_panel_state::PanelState::from_persisted(persisted_closed(&env));
-    assert_eq!(restarted.tray_checked(), false);
-    let mut restarted = restarted;
-    assert_eq!(restarted.startup(), None, "restart must not auto-open the panel");
-    std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
+    run_update(p);
 }
 
 #[test]
-fn contacts_b2a_tray_toggle_checks_and_unchecks_both_directions() {
-    let (mut p, mut c, mut t, env) = setup(true);
-    // Persisted closed from a previous ×: tray ✓ off.
+fn contacts_b2a_tray_toggles_background_run_and_persists_across_restart() {
+    use crate::contacts_panel_state::Mode;
+    let (mut p, _c, _t, env) = setup(true);
+    // Persisted off → no ✓, edge hover does nothing (no background run).
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Closed);
     assert!(!p.0.contacts_panel_state.tray_checked());
-    // Tray click while closed → open, ✓ on.
-    p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
-    assert!(p.0.contacts_panel_state.tray_checked(), "✓ when opened via tray");
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Closed, "off: edge must not show");
+    // Tray click ON → ✓, enabled+hidden, persist false.
+    toggle_tray(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Hidden, "enabled starts hidden");
+    assert!(p.0.contacts_panel_state.tray_checked(), "✓ = background running");
     assert_eq!(persisted_closed(&env), false);
-    // Tray click while open → close, ✓ off, persisted closed.
-    p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Closed);
-    assert!(!p.0.contacts_panel_state.tray_checked(), "tray toggle-close removes ✓");
-    assert_eq!(persisted_closed(&env), true);
-    // Tray click again → open, ✓ on.
-    p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
+    // Edge hover → unhide (Open), still ✓.
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
     assert!(p.0.contacts_panel_state.tray_checked());
-    // Open via tray, then ×: ✓ must drop too (two-way sync from both closes).
-    c.input.pointer = Some((120., 330.));
-    c.frame(&mut t, &mut p);
-    let out = click(&mut p, &mut c, &mut t, 322., 41.);
-    assert!(out.close_window);
-    run_update(&mut p);
-    assert!(!p.0.contacts_panel_state.tray_checked(), "× removes ✓ after tray open");
+    // Tray click OFF while open → fully closed, ✓ clears, persist true.
+    toggle_tray(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Closed);
+    assert!(!p.0.contacts_panel_state.tray_checked());
     assert_eq!(persisted_closed(&env), true);
+    // Restart reads persisted closed: off, startup does nothing, edge dead.
+    let mut restarted = crate::contacts_panel_state::PanelState::from_persisted(persisted_closed(&env));
+    assert_eq!(restarted.startup(), None);
+    assert!(!restarted.tray_checked());
+    assert_eq!(restarted.edge_hover(), None);
+    // Tray click ON again, restart while enabled → starts hidden with ✓.
+    toggle_tray(&mut p);
+    assert_eq!(persisted_closed(&env), false);
+    let mut restarted_on = crate::contacts_panel_state::PanelState::from_persisted(persisted_closed(&env));
+    let start = restarted_on.startup().unwrap();
+    assert_eq!(start.effect, crate::contacts_panel_state::Effect::EnableHidden);
+    assert!(restarted_on.tray_checked());
+    assert_eq!(restarted_on.mode(), Mode::Hidden);
     std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
 }
 
 #[test]
-fn contacts_b2a_escape_and_pointer_leave_hide_temp_keep_check_and_persist() {
+fn contacts_b2a_pointer_leave_hides_after_1s_and_return_under_1s_cancels() {
+    use crate::contacts_panel_state::Mode;
     let (mut p, mut c, mut t, env) = setup(false);
-    p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
-    assert_eq!(persisted_closed(&env), false);
-    // Pointer enters the panel, then leaves the window → temporary hide.
+    toggle_tray(&mut p);
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
+    let t0 = 122_400_000i64;
+    p.1 = t0;
     c.input.pointer = Some((120., 330.));
     c.frame(&mut t, &mut p);
+    // Rời chuột tại t0: chưa ẩn ngay.
     c.input.pointer = None;
+    p.1 = t0;
     let out = c.frame(&mut t, &mut p);
-    assert!(out.hide_window, "pointer leave hides the panel window");
-    assert!(!out.close_window, "pointer leave must not close the window");
-    let msgs = p.0.bus.drain();
-    assert!(msgs.iter().any(|m| matches!(m, AppMsg::ContactsHideTemp)));
-    assert!(!msgs.iter().any(|m| matches!(m, AppMsg::ContactsCloseExplicit)));
-    for m in msgs {
-        p.0.bus.push(m);
-    }
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::HiddenTemp);
-    assert!(p.0.contacts_panel_state.tray_checked(), "hide tạm keeps ✓");
-    assert_eq!(p.0.contacts_panel_state.persisted_closed(), false);
-    assert_eq!(persisted_closed(&env), false, "hide tạm must not write persisted closed");
-    // Tray click while temporarily hidden shows it again and keeps ✓.
-    p.0.bus.push(AppMsg::Contacts);
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::Open);
-    assert!(p.0.contacts_panel_state.tray_checked());
+    assert!(!out.hide_window, "1s timer starts on leave, no immediate hide");
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
+    // Rê lại vào panel trong <1s: hủy hẹn ẩn.
+    p.1 = t0 + 400;
+    c.input.pointer = Some((120., 330.));
+    let out = c.frame(&mut t, &mut p);
+    assert!(!out.hide_window);
+    p.1 = t0 + 1500;
+    let out = c.frame(&mut t, &mut p);
+    assert!(!out.hide_window, "returned before 1s cancels pending hide");
+    assert!(p.0.contacts_leave_since.is_none());
+    // Rời lại và đúng 1s → hide (vẫn chạy nền, ✓ giữ, không persist).
+    c.input.pointer = None;
+    p.1 = t0 + 2000;
+    c.frame(&mut t, &mut p);
+    p.1 = t0 + 2999;
+    let out = c.frame(&mut t, &mut p);
+    assert!(!out.hide_window, "not yet 1s");
+    p.1 = t0 + 3000;
+    let out = c.frame(&mut t, &mut p);
+    assert!(out.hide_window, "hide at exactly 1s");
+    flush_bus(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Hidden);
+    assert!(p.0.contacts_panel_state.tray_checked(), "still running background ✓");
     assert_eq!(persisted_closed(&env), false);
-    // Esc hides temporarily as well (keeps ✓, no persisted write).
+    // Rê mép lại → unhide lại.
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
+    std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn contacts_b2a_escape_hides_immediately_keeps_check_and_edge_reopens() {
+    use crate::contacts_panel_state::Mode;
+    let (mut p, mut c, mut t, env) = setup(false);
+    toggle_tray(&mut p);
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
     c.input.pointer = Some((120., 330.));
     c.frame(&mut t, &mut p);
     c.input.keys.push(cpui::Key::Escape);
     let out = c.frame(&mut t, &mut p);
     c.input.keys.clear();
-    assert!(out.hide_window, "Esc hides the panel window");
-    assert!(!out.close_window, "Esc must not close the window");
-    let msgs = p.0.bus.drain();
-    assert!(msgs.iter().any(|m| matches!(m, AppMsg::ContactsHideTemp)));
-    assert!(!msgs.iter().any(|m| matches!(m, AppMsg::ContactsCloseExplicit)));
-    for m in msgs {
-        p.0.bus.push(m);
-    }
-    run_update(&mut p);
-    assert_eq!(p.0.contacts_panel_state.mode(), crate::contacts_panel_state::Mode::HiddenTemp);
-    assert!(p.0.contacts_panel_state.tray_checked(), "Esc hide tạm keeps ✓");
-    assert_eq!(persisted_closed(&env), false, "Esc hide tạm must not write persisted closed");
-    // A restart after only temporary hide still auto-opens (persist unchanged).
+    assert!(out.hide_window, "Esc hides immediately");
+    assert!(!out.close_window);
+    flush_bus(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Hidden);
+    assert!(p.0.contacts_panel_state.tray_checked(), "Esc keeps background ✓");
+    assert_eq!(persisted_closed(&env), false, "Esc never persists closed");
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open, "edge hover reopens");
+    std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn contacts_b2a_close_button_disables_background_clears_check_and_restart() {
+    use crate::contacts_panel_state::Mode;
+    let (mut p, mut c, mut t, env) = setup(false);
+    toggle_tray(&mut p);
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
+    c.input.pointer = Some((120., 330.));
+    c.frame(&mut t, &mut p);
+    let out = click(&mut p, &mut c, &mut t, 322., 41.);
+    assert!(out.close_window, "× closes panel window immediately (no motion)");
+    assert!(!out.hide_window, "× is not a temporary hide");
+    flush_bus(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Closed);
+    assert!(!p.0.contacts_panel_state.tray_checked(), "× clears ✓ / background off");
+    assert!(p.0.contacts_panel_state.persisted_closed());
+    assert_eq!(persisted_closed(&env), true);
+    edge_hover(&mut p);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Closed, "edge dead after ×");
     let mut restarted = crate::contacts_panel_state::PanelState::from_persisted(persisted_closed(&env));
-    assert!(restarted.startup().is_some());
+    assert_eq!(restarted.startup(), None);
+    assert!(!restarted.tray_checked());
     std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
 }
