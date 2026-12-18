@@ -2,6 +2,8 @@
 
 Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.36** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
+## [Unreleased]
+
 ## [0.1.36] — 2026-12-18
 
 ### drag-b — CPUI 0.4.0 + bubble kéo được + tooltip cửa sổ riêng + tray 4 màu
