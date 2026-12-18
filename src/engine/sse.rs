@@ -27,6 +27,10 @@ pub enum RecvErr {
     /// diverging from what this stream delivered and ordered a
     /// resubscribe, whose snapshot replay re-syncs the app.
     Resync,
+    /// The receive watchdog's manifest poll found a real block: the
+    /// reader stops and the session goes back to blocked + backoff
+    /// (the blocking error itself is held by the watchdog).
+    Blocked,
 }
 
 /// Total stream silence tolerated before the stream is declared

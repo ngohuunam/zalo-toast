@@ -104,7 +104,16 @@ fn img_c_two_message_long_title_header() {
             }
             assert!(left <= x + w - 10.0);
             assert!(node("Tự tải ảnh").is_none());
-            assert!(rects[0].width() > 104.0, "{rects:?}");
+            // Lock-c: a locked group header spends 16 + 4 logical px on the
+            // padlock badge before this title (see toast_lock::ICON_SIZE/GAP),
+            // so the 124 px unlocked long-title budget leaves 104 px here.
+            assert!(
+                rects[0].width()
+                    >= 124.0
+                        - zrust_notify_cpui::toast_lock::ICON_SIZE as f64
+                        - zrust_notify_cpui::toast_lock::ICON_GAP as f64,
+                "{rects:?}"
+            );
             let arrow = node("↓").unwrap().1.bounds().unwrap();
             assert!(arrow.y0 >= (y + 10.0 + CONTROL_HOVER_SIZE) as f64);
             assert_eq!(arrow.height(), 22.0);

@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 mod toast;
 use toast::ToastStack;
 
+#[path = "app/node_ui.rs"]
+mod node_ui;
+
 use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, Options, Place, Theme, Ui, Waker, Window,
 };
@@ -22,10 +25,12 @@ use zrust_notify_cpui::cards::{
 use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker};
 use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
-    failure, Attachment, Error, HealthUpdate, LoginUpdate, Message, Options as EngineOptions, Session,
+    failure, warning_summary, Attachment, Error, HealthUpdate, LoginUpdate, Message,
+    NodeCheckSnapshot, Options as EngineOptions, PreflightOutcome, Session, STATUS_CONNECTED,
 };
 use zrust_notify_cpui::file_dl::{FileDownloadState, FileDownloads};
 use zrust_notify_cpui::settings::{self, Settings};
+use zrust_notify_cpui::toast_lock;
 use zrust_notify_cpui::winpos;
 use zrust_notify_cpui::update::{self, UpdateEvent};
 use zrust_notify_cpui::changelog;
@@ -76,6 +81,8 @@ pub enum AppMsg {
     Login(u64, LoginUpdate),
     /// A one-off login HTTP call finished (start or state read).
     LoginCall(u64, Result<LoginUpdate, Error>),
+    /// "Kiểm lại ngay" manifest poll finished (unfit-c), on a worker thread.
+    Recheck(u64, Result<NodeCheckSnapshot, Error>),
     /// Untagged status line (send outcomes, demo, tray problems).
     StatusLine(String),
     /// Panel row icon toggled (pin / filter / auto-image) without opening.
@@ -847,6 +854,10 @@ pub struct NotifyApp {
     contacts_view: crate::contacts_cpui::PanelView,
     contacts_bubble_view: crate::contacts_bubble::BubbleView,
     contacts_panel_state: crate::contacts_panel_state::PanelState,
+    /// Durable contacts state (enable, panel/bubble mode, bubble positions),
+    /// stored in %APPDATA%\zalo-toast\contacts-state.json (atom lock-b).
+    contacts_state: crate::contacts_persist::ContactsState,
+    contacts_state_path: Option<PathBuf>,
     /// 240ms ease-out-cubic slide (transform + opacity) of the CPUI panel.
     contacts_slide: crate::contacts_slide::Slide,
     /// Whether the last contacts frame had motion enabled; transitions defer
@@ -954,6 +965,17 @@ pub struct NotifyApp {
     /// Real connection signals (session status, node health, QR login)
     /// feeding the four-colour tray icon.
     conn_tracker: ConnectionTracker,
+    /// Latest structured manifest check for the warning banner/detail panel.
+    node_outcome: Option<PreflightOutcome>,
+    /// Wall-clock ms of the last successful fresh manifest check.
+    node_checked_at_ms: Option<i64>,
+    /// "Chi tiết" panel open state (independent of the banner; stays open
+    /// showing the all-clear empty state when a warning clears).
+    detail_open: bool,
+    /// "Kiểm lại ngay" worker in flight.
+    rechecking: bool,
+    /// Last "Kiểm lại ngay" failure; cleared on success or new attempt.
+    recheck_error: Option<String>,
     login_panel: Option<LoginPanel>,
     update_status: String,
     pending_update: Option<update::Release>,
@@ -1008,6 +1030,11 @@ impl NotifyApp {
         self.health = None;
         self.conn_tracker.reset_off();
         self.sync_conn_icon();
+        self.node_outcome = None;
+        self.node_checked_at_ms = None;
+        self.detail_open = false;
+        self.rechecking = false;
+        self.recheck_error = None;
         self.login_panel = None;
         self.popup_mgr.clear();
         if announce {
@@ -1032,7 +1059,11 @@ impl NotifyApp {
             trust_private_http: self.trust_http,
         };
         let session = match Session::new(opts, &state_dir()) {
-            Ok(s) => Arc::new(s),
+            Ok(mut s) => {
+                // Let the engine re-read .env on auth-blocked retries.
+                s.set_env_path(self.env_path.clone());
+                Arc::new(s)
+            }
             Err(e) => {
                 self.status = e.to_string();
                 self.conn_tracker.reset_off();
@@ -1115,10 +1146,25 @@ impl NotifyApp {
         }
     }
 
+    fn contacts_state_file(&self) -> Option<PathBuf> {
+        self.contacts_state_path
+            .clone()
+            .or_else(|| self.env_path.as_ref().map(|p| p.with_file_name("contacts-state.json")))
+    }
+
     fn apply_settings(&mut self, settings: Settings) {
+        // Durable contacts state lives outside the install dir; migrate the
+        // legacy .env values (closed flag + per-monitor bubble positions) the
+        // first time the durable file is missing, and fall back safely when
+        // it is corrupt.
+        let legacy = crate::contacts_persist::LegacyContacts::from_settings(&settings);
+        self.contacts_state = match self.contacts_state_file() {
+            Some(path) => crate::contacts_persist::load_or_migrate(&path, &legacy),
+            None => crate::contacts_persist::from_legacy(&legacy),
+        };
         if self.contacts_panel_state.mode() == crate::contacts_panel_state::Mode::Closed {
             self.contacts_panel_state =
-                crate::contacts_panel_state::PanelState::from_persisted(settings.contacts_closed);
+                crate::contacts_panel_state::PanelState::from_persisted_mode(self.contacts_state.mode);
         }
         self.popup_mgr.set_pinned_conversations(settings.pinned_conversations);
         self.popup_mgr.set_filter(settings.toast_filter);
@@ -1131,7 +1177,7 @@ impl NotifyApp {
         self.changelog_seen = settings.changelog_seen_version.clone();
         self.window_positions = settings.window_positions;
         self.window_monitor = settings.window_monitor;
-        self.bubble_positions = settings.bubble_positions;
+        self.bubble_positions = self.contacts_state.bubble_positions.clone();
     }
 
     /// Publish the panel mode + selected monitor to the edge watcher thread.
@@ -1235,20 +1281,51 @@ impl NotifyApp {
         }
     }
 
-    fn persist_contacts_closed_inner(&self, closed: bool) -> Result<(), &'static str> {
-        let path = self.env_path.as_ref()
-            .ok_or("Không xác định được .env; trạng thái Danh bạ chưa lưu.")?;
-        let mut saved = settings::load(path)?.unwrap_or_default();
-        saved.contacts_closed = closed;
-        settings::save(path, &saved)
+    /// Write the durable contacts state atomically to the AppData file
+    /// (outside the install dir so updates cannot drop it) and mirror the
+    /// legacy .env keys for rollback/older builds. A failed write is reported
+    /// loudly and never silently swallowed (rule 12).
+    fn persist_contacts_state_inner(&self, mode: crate::contacts_panel_state::PersistMode) -> Result<(), &'static str> {
+        let mut state = self.contacts_state.clone();
+        state.mode = mode;
+        state.contacts_closed = mode == crate::contacts_panel_state::PersistMode::Closed;
+        state = state.normalized();
+        let path = self.contacts_state_file()
+            .ok_or("Không xác định được file trạng thái Danh bạ; chưa lưu.")?;
+        crate::contacts_persist::save(&path, &state)?;
+        if let Some(env) = &self.env_path {
+            let mut saved = settings::load(env)?.unwrap_or_default();
+            saved.contacts_closed = state.contacts_closed;
+            saved.bubble_positions = state.bubble_positions.clone();
+            settings::save(env, &saved)?;
+        }
+        Ok(())
+    }
+
+    fn persist_contacts_state(&mut self, mode: crate::contacts_panel_state::PersistMode) {
+        let result = self.persist_contacts_state_inner(mode);
+        match result {
+            Ok(()) => {
+                self.contacts_state.mode = mode;
+                self.contacts_state.contacts_closed =
+                    mode == crate::contacts_panel_state::PersistMode::Closed;
+                self.bubble_positions = self.contacts_state.bubble_positions.clone();
+            }
+            Err(error) => {
+                let message = format!("Không lưu được trạng thái Danh bạ: {error}");
+                self.settings_status = message.clone();
+                self.status = message;
+            }
+        }
     }
 
     fn persist_contacts_closed(&mut self, closed: bool) {
-        if let Err(error) = self.persist_contacts_closed_inner(closed) {
-            let message = format!("Không lưu được trạng thái đóng Danh bạ: {error}");
-            self.settings_status = message.clone();
-            self.status = message;
-        }
+        let mode = if closed {
+            crate::contacts_panel_state::PersistMode::Closed
+        } else {
+            crate::contacts_panel_state::PersistMode::Bubble
+        };
+        self.persist_contacts_state(mode);
     }
 
     fn apply_contacts_transition(
@@ -1261,7 +1338,7 @@ impl NotifyApp {
         match transition.effect {
             Effect::ShowBubble => {
                 // Bubble hiện ngay (startup persist bật / bật tray); panel không mở.
-                app.open_window(bubble_window(), bubble_options(&self.monitor, &self.bubble_positions));
+                app.open_window(bubble_window(), bubble_options_for_state(&self.contacts_state, &self.monitor));
                 self.contacts_open_check = false;
                 self.contacts_deferred_window = None;
                 self.contacts_slide.snap(0.0);
@@ -1290,7 +1367,7 @@ impl NotifyApp {
             Effect::Collapse => {
                 // Thu gọn / Esc / rời chuột 1s: panel ẩn dần, bubble hiện lại
                 // đúng vị trí đã kéo (persisted per monitor).
-                app.open_window(bubble_window(), bubble_options(&self.monitor, &self.bubble_positions));
+                app.open_window(bubble_window(), bubble_options_for_state(&self.contacts_state, &self.monitor));
                 self.contacts_open_check = false;
                 if animate {
                     self.contacts_slide.request(0.0);
@@ -1318,9 +1395,8 @@ impl NotifyApp {
                 }
             }
         }
-        if let Some(closed) = transition.persist {
-            self.persist_contacts_closed(closed);
-        }
+        let _ = transition.persist;
+        self.persist_contacts_state(transition.persist_mode);
         if transition.load {
             self.bus.push(AppMsg::LoadContacts);
         }
@@ -1465,7 +1541,90 @@ impl NotifyApp {
             self.sync_conn_icon();
         }
         self.status = status;
+        self.refresh_node_snapshot();
         connected && self.tray_ready
+    }
+
+    /// Pull the engine's latest successful manifest snapshot (startup
+    /// preflight, 60s warning poll, or "Kiểm lại ngay") into UI state and
+    /// update the tray warning flag. The snapshot is authoritative over the
+    /// status prefix so a cleared warning hides the banner immediately.
+    fn refresh_node_snapshot(&mut self) {
+        let Some(snap) = self.session.as_ref().and_then(|s| s.node_snapshot()) else {
+            return;
+        };
+        let changed = self.node_checked_at_ms != Some(snap.checked_at_ms)
+            || self.node_outcome.as_ref() != Some(&snap.outcome);
+        if !changed {
+            return;
+        }
+        self.node_checked_at_ms = Some(snap.checked_at_ms);
+        self.apply_node_outcome(snap.outcome);
+    }
+
+    fn apply_node_outcome(&mut self, outcome: PreflightOutcome) {
+        let warning = !outcome.warnings().is_empty() || outcome.warning.is_some();
+        self.node_outcome = Some(outcome);
+        self.conn_tracker.set_warning(warning);
+        self.sync_conn_icon();
+    }
+
+    fn status_live_connected(&self) -> bool {
+        self.status.ends_with(STATUS_CONNECTED)
+    }
+
+    /// Current banner text, only while the stream is live. Uses the newest
+    /// structured snapshot when available, falling back to the engine's
+    /// warning prefix for the brief window before the snapshot lands.
+    fn warning_banner_text(&self) -> Option<String> {
+        if !self.status_live_connected() {
+            return None;
+        }
+        if let Some(outcome) = &self.node_outcome {
+            if outcome.warnings().is_empty() && outcome.warning.is_none() {
+                return None;
+            }
+            if let Some(caption) = node_ui::banner_caption(outcome) {
+                return Some(caption);
+            }
+            return outcome
+                .warning
+                .clone()
+                .or_else(|| warning_summary(&outcome.issues))
+                .or_else(|| Some("Node báo cảnh báo — vẫn nhận tin bình thường.".to_string()));
+        }
+        if self.status != STATUS_CONNECTED {
+            let prefix = self
+                .status
+                .strip_suffix(STATUS_CONNECTED)
+                .unwrap_or("")
+                .trim();
+            if !prefix.is_empty() {
+                return Some(prefix.to_string());
+            }
+        }
+        None
+    }
+
+    /// "Kiểm lại ngay": fetch the manifest immediately on a worker thread
+    /// (never opens SSE, never blocks the UI thread). Previous warning and
+    /// detail list stay visible until the result arrives.
+    fn start_recheck(&mut self) {
+        if self.rechecking {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.recheck_error = Some("Chưa có phiên kết nối để kiểm tra node.".to_string());
+            return;
+        };
+        self.rechecking = true;
+        self.recheck_error = None;
+        let bus = self.bus.clone();
+        let epoch = self.epoch;
+        std::thread::spawn(move || {
+            let result = session.recheck_now();
+            bus.push(AppMsg::Recheck(epoch, result));
+        });
     }
 
     /// Push the resolved four-colour state to the tray icon + tooltip.
@@ -1633,6 +1792,11 @@ impl NotifyApp {
         }
         *self.conn.lock().unwrap() = None;
         self.health = None;
+        self.node_outcome = None;
+        self.node_checked_at_ms = None;
+        self.detail_open = false;
+        self.rechecking = false;
+        self.recheck_error = None;
         self.login_panel = None;
         self.popup_mgr.clear();
         if err.is_some() {
@@ -2153,6 +2317,33 @@ impl App for NotifyApp {
                         app.open_window(Window::MAIN, self.main_window_options());
                     }
                 }
+                AppMsg::Recheck(epoch, result) => {
+                    if epoch == self.epoch {
+                        self.rechecking = false;
+                        match result {
+                            Ok(snap) => {
+                                self.recheck_error = None;
+                                self.node_checked_at_ms = Some(snap.checked_at_ms);
+                                let live = self.status_live_connected();
+                                let warning = snap.outcome.warning.clone();
+                                self.apply_node_outcome(snap.outcome);
+                                if live {
+                                    // Recheck does not emit a status line: keep
+                                    // the visible status/tooltip in sync so a
+                                    // cleared warning cannot linger in the
+                                    // paragraph after the banner disappears.
+                                    self.status = match warning {
+                                        Some(w) => format!("{w} {STATUS_CONNECTED}"),
+                                        None => STATUS_CONNECTED.to_string(),
+                                    };
+                                }
+                            }
+                            Err(e) => {
+                                self.recheck_error = Some(e.message().to_string());
+                            }
+                        }
+                    }
+                }
                 AppMsg::StatusLine(s) => {
                     self.status = s;
                 }
@@ -2177,8 +2368,18 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::RunEnded(epoch, err) => {
+                    let current = epoch == self.epoch;
+                    let config_changed = err
+                        .as_ref()
+                        .is_some_and(|e| e.code == "CONFIG_CHANGED");
                     if self.session_ended(epoch, err) {
                         app.open_window(Window::MAIN, self.main_window_options());
+                    }
+                    if current && config_changed && self.session.is_none() {
+                        // An auth-blocked retry found a corrected token in
+                        // .env: reload it and connect again right away.
+                        self.load_settings();
+                        self.connect();
                     }
                 }
                 AppMsg::InteractionState(epoch, key, result) => {
@@ -2341,6 +2542,25 @@ fn bubble_tip_window() -> Window { Window::named("contacts-bubble-tip") }
 /// Saved bubble position per monitor (logical px), clamped to that monitor's
 /// work area; missing entry keeps the default left-dock position. A saved
 /// monitor that disappeared falls back to the primary work area.
+/// Restore the bubble at its persisted dragged position using the durable
+/// state (last drop device+position first, then per-monitor maps), clamping
+/// into the monitor's logical work area (DPI scale applied). This replaces
+/// the old lookup keyed by `self.monitor` (the toast monitor setting, often
+/// "" = primary), which missed drops saved under a real device name.
+fn bubble_options_for_state(
+    state: &crate::contacts_persist::ContactsState,
+    selected_monitor: &str,
+) -> Options {
+    let scale = winutil::system_scale_factor();
+    let physical: Vec<_> = winutil::monitors()
+        .into_iter()
+        .map(|m| (m.device, m.primary, m.work_area))
+        .collect();
+    let areas = crate::contacts_persist::logical_monitors(&physical, scale);
+    let (x, y) = crate::contacts_persist::resolve_bubble_position(state, selected_monitor, &areas);
+    bubble_options_at(x, y)
+}
+
 fn bubble_saved_position(monitor: &str, positions: &crate::contacts_bubble::BubblePositions) -> (f32, f32) {
     use crate::contacts_bubble::{bubble_position_for, clamp_bubble};
     let scale = winutil::system_scale_factor();
@@ -2357,8 +2577,13 @@ fn bubble_saved_position(monitor: &str, positions: &crate::contacts_bubble::Bubb
 /// dọc work area của monitor đang chọn (logical px, clamp trong work area).
 /// `skip_taskbar(true)` keeps it out of the taskbar (S5).
 fn bubble_options(monitor: &str, positions: &crate::contacts_bubble::BubblePositions) -> Options {
-    use crate::contacts_bubble::BUBBLE_SIZE;
     let (x, y) = bubble_saved_position(monitor, positions);
+    bubble_options_at(x, y)
+}
+
+/// Danh bạ bubble window options at an already-resolved logical top-left.
+fn bubble_options_at(x: f32, y: f32) -> Options {
+    use crate::contacts_bubble::BUBBLE_SIZE;
     Options::new("Danh bạ")
         .size(BUBBLE_SIZE, BUBBLE_SIZE)
         .position(x, y)
@@ -2421,7 +2646,11 @@ impl NotifyApp {
 
     fn bubble_tip_pos_for(&self, ui: &Ui<'_>) -> Option<(f32, f32)> {
         let bubble = ui.window_position().or_else(|| {
-            self.bubble_positions.get(&self.monitor).map(|s| (s.x as f32, s.y as f32))
+            self.contacts_state
+                .last_bubble
+                .as_ref()
+                .map(|l| (l.x as f32, l.y as f32))
+                .or_else(|| self.bubble_positions.get(&self.monitor).map(|s| (s.x as f32, s.y as f32)))
         })?;
         let work = ui.window_monitor().map(|m| (
             m.work_area.x.round() as i32,
@@ -2443,15 +2672,20 @@ impl NotifyApp {
             .or_else(|| (!self.monitor.is_empty()).then(|| self.monitor.clone()));
         let Some(device) = device else { return; };
         let saved = crate::contacts_bubble::SavedBubble { x: x.round() as i32, y: y.round() as i32 };
-        if self.bubble_positions.get(&device) == Some(&saved) { return; }
-        self.bubble_positions.insert(device, saved);
-        let Some(path) = self.env_path.clone() else { return; };
-        let result = (|| -> Result<(), &'static str> {
-            let mut stored = settings::load(&path)?.unwrap_or_default();
-            stored.bubble_positions = self.bubble_positions.clone();
-            settings::save(&path, &stored)
-        })();
-        if let Err(error) = result {
+        let last = crate::contacts_persist::LastBubble {
+            device: device.clone(),
+            x: saved.x,
+            y: saved.y,
+        };
+        if self.contacts_state.last_bubble.as_ref() == Some(&last)
+            && self.contacts_state.bubble_positions.get(&device) == Some(&saved)
+        {
+            return;
+        }
+        self.contacts_state.last_bubble = Some(last);
+        self.contacts_state.bubble_positions.insert(device, saved);
+        self.bubble_positions = self.contacts_state.bubble_positions.clone();
+        if let Err(error) = self.persist_contacts_state_inner(self.contacts_state.mode) {
             let message = format!("Không lưu được vị trí bubble: {error}");
             self.settings_status = message.clone();
             self.status = message;
@@ -2581,6 +2815,10 @@ impl NotifyApp {
         );
         let status = directory.load_status_line();
         self.contacts_view.sync_status = (!status.is_empty()).then_some(status);
+        let node_warning = self
+            .warning_banner_text()
+            .map(|text| format!("Cảnh báo: {text}"));
+        self.contacts_view.node_warning = node_warning;
         let total = directory.search("").len();
         let mut view = directory.view(&self.contacts_view.query, &pinned, &flags);
         // Recent order remains the directory's merged order, including pinned rows;
@@ -2689,6 +2927,9 @@ impl NotifyApp {
     }
 
     fn main_ui(&mut self, ui: &mut Ui<'_>) {
+        if self.detail_open && ui.input().keys.contains(&cpui::Key::Escape) {
+            self.detail_open = false;
+        }
         // Keep the main window fully inside its monitor's CPUI work area
         // (logical px, same unit as Options::position/window_position) and
         // remember it for saving on close. Also corrects the initial
@@ -2746,6 +2987,9 @@ impl NotifyApp {
         let mut open_changelog = false;
         let mut qr_login = false;
         let mut close_login = false;
+        let mut toggle_detail = false;
+        let mut close_detail = false;
+        let mut recheck = false;
         let login_view = self.login_panel.as_ref().map(|p| {
             (
                 p.phase.clone(),
@@ -2763,6 +3007,27 @@ impl NotifyApp {
             .unwrap_or_else(|| "Màn hình thông báo: mặc định hệ thống".to_string());
         let status = self.status.clone();
         let health_line = self.health_line();
+        let banner_warning = self.warning_banner_text();
+        // Avoid repeating the whole warning sentence in both the plain
+        // status paragraph and the amber banner. The banner carries the
+        // warning; the paragraph stays the short connected status.
+        let status_display = if self.status_live_connected() {
+            STATUS_CONNECTED.to_string()
+        } else {
+            status.clone()
+        };
+        let detail_open = self.detail_open;
+        let checked_label = self
+            .node_checked_at_ms
+            .map(winutil::local_hhmmss)
+            .filter(|t| !t.is_empty());
+        let detail_view = node_ui::DetailView::from_outcome(
+            self.node_outcome.as_ref(),
+            checked_label,
+            self.rechecking,
+            self.recheck_error.clone(),
+            has_session,
+        );
         let update_status = self.update_status.clone();
         let settings_status = self.settings_status.clone();
         let mut toast_filter = self.popup_mgr.filter();
@@ -2900,7 +3165,29 @@ impl NotifyApp {
                     // unfit/degraded messages name the failing checks and can
                     // be long: wrap instead of truncate so the detail (e.g.
                     // satellite lag) is actually readable in the window.
-                    ui.text(status).w_fill().tooltip(status_tip);
+                    ui.text(status_display).w_fill().tooltip(status_tip);
+                    if let Some(warning) = banner_warning.as_deref() {
+                        // One-line banner: `banner_caption` already carries
+                        // the short lead; the engine warning prefix (fallback
+                        // before a snapshot lands) gets the same short lead.
+                        let banner_text = if warning.starts_with("Đã kết nối") {
+                            warning.to_string()
+                        } else {
+                            format!("Đã kết nối — vẫn nhận tin. Cảnh báo: {warning}")
+                        };
+                        if node_ui::warning_banner(ui, &banner_text, detail_open) {
+                            toggle_detail = true;
+                        }
+                    }
+                    if detail_open {
+                        let action = node_ui::detail_panel(ui, &detail_view);
+                        if action.close_detail {
+                            close_detail = true;
+                        }
+                        if action.recheck {
+                            recheck = true;
+                        }
+                    }
                     if !health_line.is_empty() {
                         let health_tip = health_line.clone();
                         ui.text(health_line).truncate().tooltip(health_tip);
@@ -2979,6 +3266,15 @@ impl NotifyApp {
                 });
             });
         });
+        if toggle_detail {
+            self.detail_open = !self.detail_open;
+        }
+        if close_detail {
+            self.detail_open = false;
+        }
+        if recheck {
+            self.start_recheck();
+        }
         if save {
             self.save_settings();
         }
@@ -3705,8 +4001,11 @@ impl NotifyApp {
         // Query on card presentation, not just latest-row hover: an older unknown
         // message must not remain fail-open when a second arrival replaces it.
         if !card.demo {
+            // The interaction-state recovery covers both group and 1-1 chats
+            // (`{"group": id}` / `{"to": id}`); only an already known advisory
+            // stops the query. The 5 s cache below still bounds the rate.
             if let Some(message) = card.messages.iter().find(|m|
-                m.is_group && m.interaction.as_ref().and_then(|i| i.can_reply).is_none()) {
+                toast_lock::interaction_probe_due(m)) {
                 let key = format!("{}:{}:{}", message.account.len(), message.account, message.conversation_id);
                 let due = self.interaction_queries.get(&key)
                     .map_or(true, |(at, pending)| !pending && now.duration_since(*at) >= Duration::from_secs(5));
@@ -3954,7 +4253,20 @@ impl NotifyApp {
                                 let (_, header) = ui.with_theme(header_theme, |ui| ui.row().w_fill()
                                     .h(CONTROL_HOVER_SIZE).gap(if tight { 1.0 } else { 3.0 }).children_with_response(|ui| {
                                     use cpui::IconName;
-                                    ui.text(title.replace(['\r', '\n'], " ")).font_bold().truncate().w_fill();
+                                    // Lock/block badge: 16 px cell + 4 px gap taken from the
+                                    // title's truncating budget; header stays 40 px, never wraps.
+                                    if let Some(kind) = toast_lock::lock_icon(&card.message) {
+                                        let tip = toast_lock::lock_tooltip(&card.message).unwrap_or("");
+                                        ui.row().w_fill().gap(toast_lock::ICON_GAP).children(|ui| {
+                                            ui.key(("lock-icon", card.id), |ui| {
+                                                lock_badge_ui(ui, kind, tip);
+                                            });
+                                            ui.text(title.replace(['\r', '\n'], " "))
+                                                .font_bold().truncate().w_fill();
+                                        });
+                                    } else {
+                                        ui.text(title.replace(['\r', '\n'], " ")).font_bold().truncate().w_fill();
+                                    }
                                     if card.message_count > 1 {
                                         header_metadata(ui, &format!("{} tin", card.message_count));
                                     }
@@ -5155,6 +5467,64 @@ fn grow_icon_button(
     (resp.clicked(), hit_rect)
 }
 
+/// Lock/block glyph on a toast header (16x16 logical, vector anti-aliased,
+/// stroke 1.6 round caps/joins). Not a button: no focus, no click handler;
+/// hover paints the cell background and shows the existing CPUI tooltip
+/// (float layer overlay, never participates in layout).
+fn lock_badge_ui(ui: &mut Ui<'_>, kind: toast_lock::LockIcon, tooltip: &str) {
+    use cpui::{LineCap, LineJoin, Path, Rect, StrokeStyle};
+    let color = Color::hex(kind.color());
+    let size = toast_lock::ICON_SIZE;
+    let stroke_width = toast_lock::ICON_STROKE;
+    let response = ui.canvas(size, size).paint(|p| {
+        if p.response().hovered() {
+            p.rounded(
+                Rect::new(0.0, 0.0, size, size),
+                toast_lock::HOVER_CELL_RADIUS,
+                Color::hex(toast_lock::HOVER_CELL_BG),
+            );
+        }
+        let stroke = || {
+            StrokeStyle::new(stroke_width)
+                .cap(LineCap::Round)
+                .join(LineJoin::Round)
+        };
+        match kind {
+            toast_lock::LockIcon::GroupLocked => {
+                // Arched shackle above the rounded lock body.
+                let mut shackle = Path::new();
+                shackle
+                    .move_to(5.0, 7.0)
+                    .line_to(5.0, 5.2)
+                    .cubic_to(5.0, 3.2, 11.0, 3.2, 11.0, 5.2)
+                    .line_to(11.0, 7.0);
+                p.stroke_path(&shackle, stroke(), color);
+                let mut body = Path::new();
+                body.move_to(5.6, 7.0)
+                    .line_to(10.4, 7.0)
+                    .quad_to(12.0, 7.0, 12.0, 8.6)
+                    .line_to(12.0, 11.4)
+                    .quad_to(12.0, 13.0, 10.4, 13.0)
+                    .line_to(5.6, 13.0)
+                    .quad_to(4.0, 13.0, 4.0, 11.4)
+                    .line_to(4.0, 8.6)
+                    .quad_to(4.0, 7.0, 5.6, 7.0)
+                    .close();
+                p.stroke_path(&body, stroke(), color);
+                // Keyhole: round head with a short stem, same colour.
+                p.line((8.0, 10.0), (8.0, 10.9), 1.8, color);
+            }
+            toast_lock::LockIcon::CounterpartBlocked => {
+                p.circle((8.0, 8.0), 6.0, stroke_width, color);
+                // Slash runs top-left -> bottom-right.
+                p.line((4.0, 4.0), (12.0, 12.0), stroke_width, color);
+            }
+        }
+    });
+    ui.tooltip_with(&response, tooltip)
+        .delay(Duration::from_millis(toast_lock::TOOLTIP_DELAY_MS));
+}
+
 fn header_metadata(ui: &mut Ui<'_>, text: &str) {
     let theme = ui.theme();
     let font = cpui::Font::ui(theme.font_size * theme.text_scale);
@@ -5360,6 +5730,8 @@ pub fn run() {
         contacts_view: Default::default(),
         contacts_bubble_view: Default::default(),
         contacts_panel_state: Default::default(),
+        contacts_state: Default::default(),
+        contacts_state_path: crate::contacts_persist::default_state_path(),
         contacts_slide: Default::default(),
         contacts_motion_enabled: true,
         contacts_deferred_window: None,
@@ -5424,6 +5796,11 @@ pub fn run() {
         status,
         health: None,
         conn_tracker: ConnectionTracker::new(),
+        node_outcome: None,
+        node_checked_at_ms: None,
+        detail_open: false,
+        rechecking: false,
+        recheck_error: None,
         login_panel: None,
         update_status,
         pending_update: None,

@@ -2,7 +2,7 @@
 //!
 //! The four icon variants mirror the owner's colour rule:
 //!   green  = connected (live/up)
-//!   yellow = connecting / reconnecting / degraded
+//!   yellow = connecting / reconnecting / any live warning (degraded, unfit-satellite)
 //!   red    = disconnected (link down, auth denied, connection error, needs login)
 //!   gray   = off / not running / not configured
 //!
@@ -20,7 +20,8 @@ pub enum ConnState {
     /// Green: app↔node stream is live and not degraded, node Zalo health not down.
     Connected,
     /// Yellow: startup before first status, connecting, reconnecting, stream
-    /// silent, degraded preflight/stream, or node Zalo health `down` (retrying).
+    /// silent, any non-blocking warning (degraded / unfit-satellite) even while
+    /// live (owner 2026-12-18), or node Zalo health `down` (retrying).
     Connecting,
     /// Red: terminal link failure, auth denied, session needs login, login error.
     Disconnected,
@@ -102,8 +103,8 @@ pub struct ConnectionTracker {
     pub link: LinkPhase,
     pub health: HealthPhase,
     pub login: LoginPhase,
-    /// Informational only (S3): a degraded-bus prefix on STATUS_CONNECTED.
-    /// It never forces the yellow colour; live remains Connected/green.
+    /// A non-blocking warning is present (degraded-bus or unfit-satellite).
+    /// Owner 2026-12-18 decided: yellow even while the SSE stream is live.
     pub degraded: bool,
 }
 
@@ -116,14 +117,13 @@ impl ConnectionTracker {
     /// Record an engine session status string. Returns true when recognized.
     pub fn apply_status(&mut self, status: &str) -> bool {
         if status.ends_with(STATUS_CONNECTED) {
-            // S3 (owner 2026-12-18): degraded-bus warning is informational
-            // only; a live connected status is always Live (green), never
-            // forced yellow.
+            // Any warning prefix (degraded bus or unfit/overlay warning) keeps
+            // the link Live but forces the tray yellow — owner 2026-12-18.
             self.degraded = status != STATUS_CONNECTED;
             self.link = LinkPhase::Live;
             return true;
         }
-        if status == STATUS_CONNECTING {
+        if status == STATUS_CONNECTING || status.ends_with(STATUS_CONNECTING) {
             self.link = LinkPhase::Connecting;
             return true;
         }
@@ -164,6 +164,12 @@ impl ConnectionTracker {
         self.degraded = false;
     }
 
+    /// Update the non-blocking warning flag directly (the app's refreshed
+    /// manifest snapshot can change before the next engine status line).
+    pub fn set_warning(&mut self, warning: bool) {
+        self.degraded = warning;
+    }
+
     /// Reset everything when no connection exists (startup without config,
     /// clean disconnect).
     pub fn reset_off(&mut self) {
@@ -180,10 +186,10 @@ impl ConnectionTracker {
 
     /// Resolve the four-colour state from the recorded signals.
     ///
-    /// Priority (S3 owner 2026-12-18): auth/session failure (red) > node
-    /// health down (yellow, retrying) > live stream (green; a degraded-bus
-    /// prefix is informational only and never forces yellow) > login failure
-    /// (red) > in-progress connecting/retry/login (yellow) > off (gray).
+    /// Priority (owner 2026-12-18): auth/session failure (red) > node health
+    /// needs_login (red) > health down (yellow) > login failure (red) > live
+    /// stream with a warning (yellow even while live) > healthy live (green) >
+    /// in-progress connecting/retry/login (yellow) > off (gray).
     pub fn resolve(&self) -> ConnState {
         if self.health == HealthPhase::NeedsLogin || self.link == LinkPhase::Failed {
             return ConnState::Disconnected;
@@ -192,7 +198,11 @@ impl ConnectionTracker {
             return ConnState::Connecting;
         }
         if matches!(self.link, LinkPhase::Live | LinkPhase::Degraded) {
-            return ConnState::Connected;
+            return if self.degraded || self.link == LinkPhase::Degraded {
+                ConnState::Connecting
+            } else {
+                ConnState::Connected
+            };
         }
         if self.login == LoginPhase::Failed {
             return ConnState::Disconnected;
@@ -254,8 +264,8 @@ mod tests {
         let mut t = ConnectionTracker::new();
         assert!(t.apply_status(&degraded));
         assert_eq!(t.link, LinkPhase::Live);
-        assert!(t.degraded, "degraded flag kept for information only");
-        assert_eq!(t.resolve(), ConnState::Connected, "S3: degraded stays green");
+        assert!(t.degraded, "degraded/warning prefix flags the tray");
+        assert_eq!(t.resolve(), ConnState::Connecting, "owner: warning live stays yellow");
         // Unknown sentence is not invented into a state.
         assert!(!t.apply_status("Một trạng thái lạ"));
         assert_eq!(t.link, LinkPhase::Live);
@@ -329,9 +339,12 @@ mod tests {
         // Live link + health up → green.
         t.health = HealthPhase::Up;
         assert_eq!(t.resolve(), ConnState::Connected);
-        // S3: degraded is informational only, a live link stays green.
+        // Owner 2026-12-18: warning while live forces yellow.
         t.health = HealthPhase::Unknown;
         t.link = LinkPhase::Degraded;
+        assert_eq!(t.resolve(), ConnState::Connecting);
+        t.set_warning(false);
+        t.link = LinkPhase::Live;
         assert_eq!(t.resolve(), ConnState::Connected);
         // Live link ignores a stale login failure: link still proves live.
         t.link = LinkPhase::Live;

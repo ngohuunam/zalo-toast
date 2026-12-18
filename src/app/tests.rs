@@ -1737,6 +1737,8 @@ fn popup() -> Popup {
         bubble_tip_want: false,
         bubble_hover_since: None,
         contacts_panel_state: Default::default(),
+        contacts_state: Default::default(),
+        contacts_state_path: None,
         contacts_slide: Default::default(),
         contacts_motion_enabled: true,
         contacts_deferred_window: None,
@@ -1797,6 +1799,11 @@ fn popup() -> Popup {
         status: String::new(),
         health: None,
         conn_tracker: ConnectionTracker::new(),
+        node_outcome: None,
+        node_checked_at_ms: None,
+        detail_open: false,
+        rechecking: false,
+        recheck_error: None,
         login_panel: None,
         update_status: "Chưa kiểm tra cập nhật".to_string(),
         pending_update: None,
@@ -7883,3 +7890,7 @@ fn react_b_picker_flips_above_near_bottom_and_stays_clickable() {
     assert!(!app.0.reaction_pickers.contains_key(&id));
     assert!(!app.0.composer_open.contains(&id));
 }
+
+#[cfg(not(windows))]
+#[path = "unfit_c_tests.rs"]
+mod unfit_c_tests;

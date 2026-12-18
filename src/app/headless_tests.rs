@@ -793,3 +793,244 @@ fn react_c_render_harness() {
     println!("REACTC_POINTER 8-locked {:?}", context.input.pointer);
     save(&target, "rc-8-locked.png", "8 locked group hover: no react/reply/picker");
 }
+
+// ---------------------------------------------------------------------------
+// lock-c visual gate: renders production card_ui offscreen at 2x for the
+// normal (expanded reading), compact and faded states of both lock icons plus
+// an icon-less control. Gated by LOCK_C_RENDER_DIR.
+
+struct LockCRender {
+    app: NotifyApp,
+    start: Instant,
+    now: Instant,
+    motion: bool,
+    expanded: bool,
+    faded: bool,
+    height: f32,
+}
+
+impl App for LockCRender {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let cards = self.app.popup_mgr.snapshot();
+        self.app.toasts.sync(&cards, self.now, self.motion);
+        for toast in &mut self.app.toasts.items {
+            toast.expanded = self.expanded;
+            if self.expanded {
+                toast.read_messages = toast.card.messages.to_vec();
+            }
+        }
+        let (_, content) = ui
+            .column()
+            .w_fill()
+            .p(8.0)
+            .children_with_response(|ui| {
+                for card in &cards {
+                    self.app.card_ui(ui, card, 1.0, false, self.now, self.motion, None);
+                }
+            });
+        self.height = content.rect().h;
+    }
+}
+
+fn lock_c_card(
+    conv: &str,
+    name: &str,
+    messages: &[(&str, &str)],
+    is_group: bool,
+    interaction: Option<zrust_notify_cpui::engine::Interaction>,
+) -> NotifyApp {
+    let mut app = popup().0;
+    for (i, (sender, text)) in messages.iter().enumerate() {
+        let mut m = Message::display_only(
+            "acct",
+            conv,
+            name,
+            sender,
+            text,
+            &format!("{conv}-{i}"),
+            is_group,
+            19 * 3600 + 12 * 60,
+        );
+        if i == 0 {
+            m.interaction = interaction.clone();
+        }
+        app.popup_mgr.add(m);
+    }
+    app
+}
+
+fn lock_c_advisory(reason: &str) -> Option<zrust_notify_cpui::engine::Interaction> {
+    Some(zrust_notify_cpui::engine::Interaction {
+        can_reply: Some(false),
+        reason: reason.into(),
+        basis: "group_state".into(),
+    })
+}
+
+fn lock_c_tile(
+    app: NotifyApp,
+    expanded: bool,
+    faded: bool,
+    pointer: Option<(f32, f32)>,
+    logical_w: f32,
+) -> (Offscreen, bool) {
+    let start = Instant::now();
+    let mut theme = Theme::dark();
+    theme.motion = 0.0;
+    theme.background = Color::hex(0x18181b);
+    let mut context = Context::new(theme);
+    let mut target = Offscreen::new_transparent(logical_w, 420.0, 2.0).unwrap();
+    let mut state = LockCRender {
+        app,
+        start,
+        now: start,
+        motion: false,
+        expanded,
+        faded,
+        height: 0.0,
+    };
+    context.input.time = Some(start);
+    for _ in 0..4 {
+        context.frame(&mut target, &mut state);
+    }
+    state.now = start + Duration::from_millis(if faded { 8000 } else { 1000 });
+    context.input.time = Some(state.now);
+    for _ in 0..8 {
+        context.frame(&mut target, &mut state);
+    }
+    let mut tooltip = false;
+    if let Some((x, y)) = pointer {
+        context.input.pointer = Some((x, y));
+        for step in 0..24 {
+            state.now = start + Duration::from_millis(1000 + step * 25);
+            context.input.time = Some(state.now);
+            context.frame(&mut target, &mut state);
+        }
+        let tree = context.accessibility();
+        tooltip = tree.nodes.iter().any(|(_, n)| {
+            n.role() == cpui::accesskit::Role::Tooltip
+                || n.label().is_some_and(|l| l.contains("Nhóm đã tắt chat"))
+        });
+    }
+    (target, tooltip)
+}
+
+fn lock_c_place(canvas: &mut [u32], cw: u32, ch: u32, tile: &Offscreen, ox: u32, oy: u32) {
+    let snap = tile.snapshot();
+    let (tw, th) = (snap.width, snap.height);
+    for y in 0..th.min(ch.saturating_sub(oy)) {
+        for x in 0..tw.min(cw.saturating_sub(ox)) {
+            let px = snap.pixels[(y * tw + x) as usize];
+            let a = ((px >> 24) & 0xff) as u32;
+            let dst = ((oy + y) * cw + ox + x) as usize;
+            if a == 255 {
+                canvas[dst] = px;
+            } else if a > 0 {
+                let bg = canvas[dst];
+                let mix = |shift: u32| -> u32 {
+                    let f = (px >> shift) & 0xff;
+                    let b = (bg >> shift) & 0xff;
+                    ((f * a + b * (255 - a)) / 255) & 0xff
+                };
+                canvas[dst] = 0xff00_0000 | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_c_render_states() {
+    let Ok(dir) = std::env::var("LOCK_C_RENDER_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let group_msgs = [
+        ("Mai", "Tối nay nhóm mình học bài lúc 7h nhé, mọi người nhớ mang vở."),
+        ("Trung", "Ok mình có mặt."),
+        ("Mai", "Nhóm trưởng đã tắt chat, chỉ đọc được thôi."),
+    ];
+    let direct_msgs = [
+        ("A", "Alo, cậu có ở đó không?"),
+        ("A", "Cho mình xin lại tài liệu hôm qua nhé."),
+    ];
+    let control_msgs = [
+        ("Mẹ", "Tối nay con ăn cơm nhà không?"),
+        ("Con", "Dạ con về ăn ạ."),
+    ];
+
+    let group = || {
+        lock_c_card(
+            "nhom-nhung",
+            "Nhà Nhung",
+            &group_msgs,
+            true,
+            lock_c_advisory("group_locked"),
+        )
+    };
+    let direct = || {
+        lock_c_card(
+            "nguyen-van-a",
+            "Nguyễn Văn A",
+            &direct_msgs,
+            false,
+            lock_c_advisory("counterpart_blocked"),
+        )
+    };
+    let control = || lock_c_card("gia-dinh", "Gia đình", &control_msgs, true, None);
+
+    let tile_h = 840u32;
+    let cw = 2400u32;
+    let row_step = tile_h + 8;
+    let ch = 8 + 3 * row_step;
+    let mut canvas = vec![0xff18_181bu32; (cw * ch) as usize];
+
+    let layouts = [(true, false), (false, false), (false, true)];
+    for (r, (expanded, faded)) in layouts.iter().enumerate() {
+        for c in 0..3 {
+            let app = match c {
+                0 => group(),
+                1 => direct(),
+                _ => control(),
+            };
+            let logical_w = if *faded { 206.0 } else { 396.0 };
+            let (tile, _) = lock_c_tile(app, *expanded, *faded, None, logical_w);
+            lock_c_place(&mut canvas, cw, ch, &tile, (c as u32) * 804, 8 + (r as u32) * row_step);
+        }
+    }
+    let bytes: Vec<u8> = canvas
+        .iter()
+        .flat_map(|px| {
+            [
+                ((px >> 16) & 255) as u8,
+                ((px >> 8) & 255) as u8,
+                (px & 255) as u8,
+                255,
+            ]
+        })
+        .collect();
+    let path = dir.join("lock-c-render-2400.png");
+    image::save_buffer(&path, &bytes, cw, ch, image::ColorType::Rgba8).unwrap();
+    println!("wrote {} {}x{}", path.display(), cw, ch);
+
+    // Tooltip hover attempt: pointer rests on the first header icon cell.
+    let (hover_tile, tooltip_seen) = lock_c_tile(group(), false, false, Some((26.0, 38.0)), 396.0);
+    let snap = hover_tile.snapshot();
+    let rgba: Vec<u8> = snap
+        .pixels
+        .iter()
+        .flat_map(|px| {
+            [
+                ((px >> 16) & 255) as u8,
+                ((px >> 8) & 255) as u8,
+                (px & 255) as u8,
+                255,
+            ]
+        })
+        .collect();
+    let path2 = dir.join("lock-c-render-tooltip.png");
+    image::save_buffer(&path2, &rgba, snap.width, snap.height, image::ColorType::Rgba8).unwrap();
+    println!("wrote {} {}x{} tooltip_seen={tooltip_seen}", path2.display(), snap.width, snap.height);
+    assert!(tooltip_seen, "CPUI tooltip must appear on hover over the lock icon");
+}

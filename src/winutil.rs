@@ -174,6 +174,38 @@ pub fn local_hhmm(timestamp_ms: i64) -> String {
     String::new()
 }
 
+/// Local wall-clock HH:MM:SS for the last manifest check timestamp
+/// shown in the node detail panel (unfit-c).
+pub fn local_hhmmss(timestamp_ms: i64) -> String {
+    let ticks = (timestamp_ms + 11_644_473_600_000) * 10_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut local = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local) != 0
+            && FileTimeToSystemTime(&local, &mut st) != 0
+        {
+            return format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
+        }
+    }
+    String::new()
+}
+
 /// The process integrity RID (SECURITY_MANDATORY_*_RID), or None when
 /// it cannot be read. Mirrors the Go build's `processDiagnostics`.
 pub fn integrity_rid() -> Option<u32> {

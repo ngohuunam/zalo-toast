@@ -17,6 +17,7 @@ pub enum Icon {
     Close,
     Search,
     Chevron,
+    Warning,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -38,6 +39,10 @@ pub struct PanelView {
     pub scroll: f32,
     /// Live host load state; None preserves the standalone visual fixture.
     pub sync_status: Option<String>,
+    /// Compact node-warning line (unfit-c): icon + text in the footer,
+    /// shown whenever a live non-blocking warning is active. Kept separate
+    /// from sync_status so a node warning never hides directory sync state.
+    pub node_warning: Option<String>,
     /// Host load flags (Directory::is_loading / page_failed / empty_kind).
     pub loading: bool,
     pub failed: bool,
@@ -130,6 +135,14 @@ pub fn draw_icon(p: &mut Painter<'_>, icon: Icon, x: f32, y: f32, size: f32, col
         Icon::Chevron => {
             line((8., 10.), (12., 14.));
             line((12., 14.), (16., 10.));
+        }
+        Icon::Warning => {
+            // Lucide triangle-alert geometry; not colour-only: paired text.
+            line((12., 3.5), (22., 20.));
+            line((22., 20.), (2., 20.));
+            line((2., 20.), (12., 3.5));
+            line((12., 9.5), (12., 14.));
+            p.circle((x + 12. * scale, y + 17. * scale), 1.15 * scale, 1.7 * scale, color);
         }
         Icon::Pin => {
             for (a, b) in [
@@ -544,15 +557,20 @@ impl PanelView {
                 Rect::new(1., 680., 358., 1.),
                 Color::hex(0xffffff).alpha(0.04),
             );
-            box_fill(p, Rect::new(24., 698., 5., 5.), 2.5, TEAL);
-            clipped_text(
-                p,
-                (35., 692.),
-                11.,
-                self.sync_status.as_deref().unwrap_or("Đã đồng bộ"),
-                240.,
-                0xb0bbc4,
-            );
+            if let Some(warn) = self.node_warning.as_deref() {
+                draw_icon(p, Icon::Warning, 23., 698., 13., Color::hex(0xfbbf24));
+                clipped_text(p, (39., 692.), 11., warn, 240., 0xfde68a);
+            } else {
+                box_fill(p, Rect::new(24., 698., 5., 5.), 2.5, TEAL);
+                clipped_text(
+                    p,
+                    (35., 692.),
+                    11.,
+                    self.sync_status.as_deref().unwrap_or("Đã đồng bộ"),
+                    240.,
+                    0xb0bbc4,
+                );
+            }
             text(p, (286., 692.), 10.8, false, "Vừa xong", 0xb0bbc4);
         });
         // Native CPUI clipping retains partial rows without painting over sections/footer.

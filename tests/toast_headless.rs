@@ -6,6 +6,7 @@
 pub use zrust_notify_cpui::media;
 pub use zrust_notify_cpui::contacts;
 pub use zrust_notify_cpui::contacts_panel_state;
+pub use zrust_notify_cpui::contacts_persist;
 pub use zrust_notify_cpui::contacts_slide;
 #[path = "../src/contacts_cpui.rs"]
 mod contacts_cpui;
@@ -89,6 +90,9 @@ mod winutil {
     }
     pub fn local_hhmm(_: i64) -> String {
         "12:00".into()
+    }
+    pub fn local_hhmmss(_: i64) -> String {
+        "12:00:00".into()
     }
     pub fn integrity_rid() -> Option<u32> {
         None

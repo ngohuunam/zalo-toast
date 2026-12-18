@@ -301,7 +301,7 @@ fn act_send_known_non_delivery_is_not_success_and_never_retries() {
                 respond_json(stream, 200, &body.to_string());
             }));
             let s = test_session(&server.url, &temp_dir("act-nondelivery"));
-            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+            *s.verdict.lock().unwrap() = Some(fit_outcome());
             let m = act_message(&s, act_event("group"));
             let result = if quoted {
                 s.send_reply_quoted(&m, "keep draft", "same-operation")
@@ -335,7 +335,7 @@ fn act_send_opaque_and_deduped_responses_remain_accepted() {
             respond_json(stream, 200, &body.to_string());
         }));
         let s = test_session(&server.url, &temp_dir("act-accepted"));
-        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+        *s.verdict.lock().unwrap() = Some(fit_outcome());
         let m = act_message(&s, act_event("user"));
         s.send_reply_quoted(&m, "quoted", "quoted-operation")
             .unwrap();
@@ -447,7 +447,7 @@ fn act_uncertain_requests_are_not_automatically_retried() {
                 }
             }));
             let s = test_session(&server.url, &temp_dir("act-uncertain"));
-            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+            *s.verdict.lock().unwrap() = Some(fit_outcome());
             let m = act_message(&s, act_event("user"));
             let send = || {
                 if action == "react" {
@@ -818,7 +818,7 @@ fn fields_refusal_and_119_http_and_ok_false_are_verbatim_without_auto_retry() {
                     respond_json(stream, status, &body)
                 }));
                 let s = test_session(&server.url, &temp_dir("fields-refusal"));
-                *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+                *s.verdict.lock().unwrap() = Some(fit_outcome());
                 let m = act_message(&s, act_event("group"));
                 let original = m.clone();
                 let send = || {
@@ -872,7 +872,7 @@ fn fields_119_negative_tokens_keep_existing_transient_retry_contract() {
             serde_json::json!({"ok":false,"error":{"code":code,"message":message}}).to_string();
         let server = start_server(Arc::new(move |_, stream| respond_json(stream, 502, &body)));
         let s = test_session(&server.url, &temp_dir("fields-negative-119"));
-        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+        *s.verdict.lock().unwrap() = Some(fit_outcome());
         let m = act_message(&s, act_event("user"));
         let err = s.send_reply(&m, "draft", "same-idem").unwrap_err();
         error_code(&err, "NODE_UNAVAILABLE");
@@ -937,6 +937,14 @@ fn manifest(verdict: &str) -> String {
         "{{\"ok\":true,\"data\":{{\"format\":\"zrust-bus-manifest/1\",\"contracts\":{{\"envelope\":1,\"cursor\":\"packaged/1\"}},\"verdict\":\"{}\"}}}}",
         verdict
     )
+}
+
+fn fit_outcome() -> PreflightOutcome {
+    PreflightOutcome {
+        verdict: "fit".to_string(),
+        issues: Vec::new(),
+        warning: None,
+    }
 }
 
 fn event_json(
@@ -1064,7 +1072,7 @@ fn fields_http_refusals_stop_and_explicit_retry_reuses_payload() {
                 );
             }));
             let s = test_session(&server.url, &temp_dir("fields-refusal"));
-            *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+            *s.verdict.lock().unwrap() = Some(fit_outcome());
             let m = act_message(&s, act_event("group"));
             let send = || {
                 if quoted {
@@ -1417,6 +1425,24 @@ fn test_session(node_url: &str, dir: &Path) -> Session {
     )
 }
 
+/// Drive `run` on a node that is expected to really block: capture the
+/// blocked status message and cancel the run there (the retry itself is
+/// covered by the backoff tests). Returns the captured statuses.
+fn run_until_blocked(s: &Arc<Session>) -> Vec<String> {
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let sc = s.clone();
+    let on_status = move |v: &str| {
+        st.lock().unwrap().push(v.to_string());
+        sc.cancel_run();
+    };
+    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+    s.run(&mut on_msg, Some(&on_status), None, None)
+        .expect("blocked node keeps retrying in the background; run ends on cancel");
+    let out = statuses.lock().unwrap().clone();
+    out
+}
+
 fn test_session_opts(opts: Options, dir: &Path) -> Session {
     let s = Session::new(opts, dir).expect("session");
     *s.wait_fn.lock().unwrap() = Box::new(|closed: &AtomicBool, _d: Duration| {
@@ -1511,7 +1537,6 @@ fn url_trust_and_token_validation() {
 #[test]
 fn preflight_mandatory_and_contract_failures() {
     let cases: Vec<(&str, String, &str)> = vec![
-        ("unfit", manifest("unfit"), "UNFIT"),
         ("unknown", manifest("future"), "INCOMPATIBLE"),
         (
             "wrong-format",
@@ -1541,72 +1566,139 @@ fn preflight_mandatory_and_contract_failures() {
             respond_json(stream, 200, &b);
         }));
         let dir = temp_dir("pre");
-        let s = test_session(&format!("{}/prefix", server.url), &dir);
-        let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+        let s = Arc::new(test_session(&format!("{}/prefix", server.url), &dir));
+        let statuses = run_until_blocked(&s);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "case {name}: one preflight, no SSE, no retry before the backoff wait"
+        );
+        assert_eq!(statuses.len(), 1, "case {name}: blocked status reported once");
+        // Failed preflights are never cached: the re-fetch proves the code
+        // and that the blocked status carries the exact preflight message.
         let err = s
-            .run(&mut on_msg, None, None, None)
-            .expect_err("run must fail");
+            .preflight_outcome()
+            .expect_err("blocked manifest must error");
         error_code(&err, code);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "case {}", name);
+        assert_eq!(statuses[0], err.message(), "case {name}");
         s.close();
     }
 }
 
 #[test]
-fn unfit_names_failing_fitness_checks_in_vietnamese() {
+fn unfit_satellite_in_sync_fail_connects_and_events_flow() {
     let body = manifest_fitness("unfit", r#"[{"check":"satellite_in_sync","status":"fail","satellite":"cloud-bussync","account":"huunam","detail":"lag 37325440 bytes"}]"#);
-    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
-        respond_json(stream, 200, &body);
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
     }));
     let dir = temp_dir("unfit1");
-    let s = test_session(&server.url, &dir);
-    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
-    error_code(&err, "UNFIT");
-    let m = err.message().to_string();
-    assert!(m.contains("satellite_in_sync"), "{m}");
-    assert!(m.contains("cloud-bussync"), "{m}");
-    assert!(m.contains("huunam"), "{m}");
-    assert!(m.contains("lag 37325440 bytes"), "{m}");
-    assert!(m.contains("Đồng bộ vệ tinh"), "{m}");
-    assert!(!m.contains("unfit bus. Ask"), "{m}");
-    assert!(!m.contains("The node reports"), "{m}");
+    let s = Arc::new(test_session(&server.url, &dir));
+    let outcome = s.preflight_outcome().expect("unfit satellite fail must not block");
+    assert_eq!(outcome.verdict, "unfit");
+    assert!(outcome.blocking().is_empty());
+    assert_eq!(outcome.warnings().len(), 1);
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let received = Arc::new(AtomicUsize::new(0));
+    let rc = received.clone();
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        rc.fetch_add(1, Ordering::SeqCst);
+        sc.cancel_run();
+        Ok(())
+    };
+    s.run(&mut on_msg, Some(&on_status), None, None)
+        .expect("unfit satellite_in_sync fail must still connect");
+    assert_eq!(received.load(Ordering::SeqCst), 1, "SSE event must flow");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(joined.contains("satellite_in_sync"), "{joined}");
+    assert!(joined.contains("cloud-bussync"), "{joined}");
+    assert!(joined.contains("huunam"), "{joined}");
+    assert!(joined.contains("lag 37325440 bytes"), "{joined}");
+    assert!(joined.contains("Đồng bộ vệ tinh"), "{joined}");
+    assert!(!joined.contains("unfit bus. Ask"), "{joined}");
+    assert!(!joined.contains("The node reports"), "{joined}");
     s.close();
 }
 
 #[test]
-fn unfit_caps_listed_fails_at_three() {
+fn unfit_unknown_warning_summary_lists_heaviest_and_real_count() {
     let fit = (0..5).map(|i| format!(r#"{{"check":"check_{}","status":"fail","detail":"d{}"}}"#, i, i)).collect::<Vec<_>>().join(",");
     let body = manifest_fitness("unfit", &format!("[{fit}]"));
-    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
-        respond_json(stream, 200, &body);
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
     }));
     let dir = temp_dir("unfit2");
-    let s = test_session(&server.url, &dir);
-    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
-    error_code(&err, "UNFIT");
-    let m = err.message().to_string();
-    assert!(m.contains("check_0") && m.contains("check_2"), "{m}");
-    assert!(!m.contains("check_3"), "{m}");
-    assert!(m.contains("và 2 mục fail nữa"), "{m}");
+    let s = Arc::new(test_session(&server.url, &dir));
+    let outcome = s.preflight_outcome().expect("unknown fail checks are fail-open warnings");
+    assert_eq!(outcome.verdict, "unfit");
+    assert!(outcome.blocking().is_empty());
+    assert_eq!(outcome.warnings().len(), 5);
+    for i in 0..5 {
+        let issue = outcome.issues.iter().find(|x| x.check == format!("check_{i}")).expect("full list keeps every check");
+        assert_eq!(issue.detail, format!("d{i}"), "original detail kept verbatim");
+        assert_eq!(issue.status, "fail");
+        assert_eq!(issue.severity, IssueSeverity::Warning);
+    }
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        sc.cancel_run();
+        Ok(())
+    };
+    s.run(&mut on_msg, Some(&on_status), None, None).expect("warnings must not block");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(joined.contains("check_0"), "{joined}");
+    assert!(!joined.contains("check_3"), "summary lists only the heaviest: {joined}");
+    assert!(joined.contains("(và 4 mục nữa)."), "real remaining count: {joined}");
     s.close();
 }
 
 #[test]
-fn unfit_without_fitness_is_generic_vietnamese() {
+fn unfit_without_fitness_is_generic_vietnamese_and_connects() {
     let body = manifest("unfit");
-    let server = start_server(std::sync::Arc::new(move |_rec: &Recorded, stream: &mut TcpStream| {
-        respond_json(stream, 200, &body);
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
     }));
     let dir = temp_dir("unfit3");
-    let s = test_session(&server.url, &dir);
-    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None, None, None).expect_err("unfit must fail");
-    error_code(&err, "UNFIT");
-    let m = err.message().to_string();
-    assert!(m.contains("không kèm chi tiết"), "{m}");
-    assert!(!m.contains("Ask the node owner"), "{m}");
+    let s = Arc::new(test_session(&server.url, &dir));
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        sc.cancel_run();
+        Ok(())
+    };
+    s.run(&mut on_msg, Some(&on_status), None, None)
+        .expect("unfit without blocking issues must connect");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(joined.contains("không kèm chi tiết"), "{joined}");
+    assert!(!joined.contains("Ask the node owner"), "{joined}");
     s.close();
 }
 
@@ -1617,13 +1709,218 @@ fn unknown_verdict_message_is_vietnamese() {
         respond_json(stream, 200, &body);
     }));
     let dir = temp_dir("unfit4");
-    let s = test_session(&server.url, &dir);
-    let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-    let err = s.run(&mut on_msg, None, None, None).expect_err("unknown verdict must fail");
+    let s = Arc::new(test_session(&server.url, &dir));
+    let statuses = run_until_blocked(&s);
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    let err = s.preflight_outcome().expect_err("unknown verdict must fail");
     error_code(&err, "INCOMPATIBLE");
     let m = err.message().to_string();
     assert!(m.contains("không nhận diện được: future"), "{m}");
     assert!(!m.contains("unknown bus fitness"), "{m}");
+    assert_eq!(statuses[0], m, "blocked status carries the preflight text");
+    s.close();
+}
+
+#[test]
+fn fitness_classification_table_covers_every_check() {
+    use IssueSeverity::*;
+    let table: &[(&str, &str, IssueSeverity)] = &[
+        ("envelope_supported", "fail", Blocking),
+        ("envelope_supported", "warn", Warning),
+        ("satellite_in_sync", "warn", Warning),
+        ("satellite_in_sync", "fail", Warning),
+        ("promote_backlog", "warn", Warning),
+        ("promote_backlog", "fail", Warning),
+        ("log_size", "warn", Warning),
+        ("log_size", "fail", Warning),
+        ("guard_log_active", "warn", Warning),
+        ("guard_log_active", "fail", Warning),
+        ("cursor_valid", "warn", Warning),
+        ("cursor_valid", "fail", Warning),
+        ("account_live", "warn", Info),
+        ("account_live", "fail", Info),
+        ("auth_mode", "warn", Info),
+        ("auth_mode", "fail", Info),
+        ("legacy_break_glass", "warn", Info),
+        ("legacy_break_glass", "fail", Info),
+        ("future_new_check", "warn", Warning),
+        ("future_new_check", "fail", Warning),
+        ("custom_auth_gate", "warn", Blocking),
+        ("custom_auth_gate", "fail", Blocking),
+        ("my_envelope_probe", "fail", Blocking),
+        ("bus_contract_v9", "warn", Blocking),
+    ];
+    for &(check, status, expected) in table {
+        assert_eq!(classify_check(check, status), expected, "{check}/{status}");
+    }
+    // Issue keeps the node's original fields verbatim + Vietnamese name.
+    let item = serde_json::json!({
+        "check": "satellite_in_sync",
+        "status": "fail",
+        "satellite": "media-vault",
+        "account": "huunam",
+        "detail": "lag 1798577 bytes"
+    });
+    let issue = classify_fitness_entry(&item).expect("non-ok entry classified");
+    assert_eq!(issue.severity, Warning);
+    assert_eq!(issue.check, "satellite_in_sync");
+    assert_eq!(issue.status, "fail");
+    assert_eq!(issue.detail, "lag 1798577 bytes");
+    assert_eq!(issue.satellite.as_deref(), Some("media-vault"));
+    assert_eq!(issue.account.as_deref(), Some("huunam"));
+    assert_eq!(issue.name_vi, "Đồng bộ vệ tinh");
+    // ok entries are not issues.
+    assert!(classify_fitness_entry(&serde_json::json!({"check": "log_size", "status": "ok"})).is_none());
+}
+
+#[test]
+fn envelope_supported_fail_blocks_without_sse() {
+    let body = manifest_fitness("unfit", r#"[{"check":"envelope_supported","status":"fail","detail":"envelope v1 unreadable"}]"#);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        c.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(rec.path(), "/v1/bus/status");
+        respond_json(stream, 200, &body);
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("envfail")));
+    let statuses = run_until_blocked(&s);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "blocked preflight must not open SSE");
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    let err = s.preflight_outcome().expect_err("envelope fail must block");
+    error_code(&err, "UNFIT");
+    let m = err.message().to_string();
+    assert!(m.contains("Blocking"), "{m}");
+    assert!(m.contains("envelope_supported"), "{m}");
+    assert!(m.contains("envelope v1 unreadable"), "{m}");
+    assert_eq!(statuses[0], m);
+    s.close();
+}
+
+#[test]
+fn unknown_check_containing_auth_blocks() {
+    let body = manifest_fitness("unfit", r#"[{"check":"future_auth_probe","status":"fail","detail":"token boundary changed"}]"#);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        c.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(rec.path(), "/v1/bus/status");
+        respond_json(stream, 200, &body);
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("authunknown")));
+    let statuses = run_until_blocked(&s);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "blocked preflight must not open SSE");
+    assert_eq!(statuses.len(), 1, "{statuses:?}");
+    let err = s.preflight_outcome().expect_err("auth-named unknown check must block");
+    error_code(&err, "UNFIT");
+    let m = err.message().to_string();
+    assert!(m.contains("Blocking"), "{m}");
+    assert!(m.contains("future_auth_probe"), "{m}");
+    assert!(m.contains("token boundary changed"), "{m}");
+    assert_eq!(statuses[0], m);
+    s.close();
+}
+
+#[test]
+fn unknown_check_fail_open_connects_and_events_flow() {
+    let body = manifest_fitness("unfit", r#"[{"check":"future_new_check","status":"fail","detail":"node added new check"}]"#);
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("unknowncheck")));
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let received = Arc::new(AtomicUsize::new(0));
+    let rc = received.clone();
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        rc.fetch_add(1, Ordering::SeqCst);
+        sc.cancel_run();
+        Ok(())
+    };
+    s.run(&mut on_msg, Some(&on_status), None, None).expect("unknown check is fail-open warning");
+    assert_eq!(received.load(Ordering::SeqCst), 1, "SSE event must flow");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(joined.contains("future_new_check"), "{joined}");
+    assert!(joined.contains("node added new check"), "{joined}");
+    s.close();
+}
+
+#[test]
+fn merge_multiple_warnings_heavy_cursor_outranks_and_keeps_all_details() {
+    let data = serde_json::json!({"fitness": [
+        {"check": "satellite_in_sync", "status": "fail", "satellite": "media-vault", "detail": "lag 1798577 bytes"},
+        {"check": "log_size", "status": "warn", "detail": "log 150MB"},
+        {"check": "cursor_valid", "status": "fail", "satellite": "cloud-bussync", "detail": "cursor 900 > eof 800"},
+    ]});
+    let issues = classify_fitness(&data);
+    assert_eq!(issues.len(), 3);
+    let summary = warning_summary(&issues).expect("warnings");
+    assert_eq!(
+        summary,
+        "Node báo tình trạng luồng tin đang suy giảm — Con trỏ hợp lệ (cursor_valid), vệ tinh cloud-bussync: cursor 900 > eof 800 (và 2 mục nữa)."
+    );
+    // Full list keeps every original detail untouched.
+    assert_eq!(issues[0].detail, "lag 1798577 bytes");
+    assert_eq!(issues[1].detail, "log 150MB");
+    assert_eq!(issues[2].detail, "cursor 900 > eof 800");
+    // Single warning: no "(và ... nữa)" suffix.
+    let single = warning_summary(&issues[..1]);
+    assert_eq!(
+        single.as_deref(),
+        Some("Node báo tình trạng luồng tin đang suy giảm — Đồng bộ vệ tinh (satellite_in_sync), vệ tinh media-vault: lag 1798577 bytes.")
+    );
+}
+
+#[test]
+fn info_only_connects_without_warning() {
+    let body = manifest_fitness(
+        "unfit",
+        r#"[{"check":"account_live","status":"fail","detail":"session offline"},{"check":"auth_mode","status":"warn","detail":"compat mode"},{"check":"legacy_break_glass","status":"warn","detail":"glass enabled"}]"#,
+    );
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" | "/prefix/v1/bus/status" => respond_json(stream, 200, &body),
+            _ => {
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                write_chunk(stream, frame("c1", &event_json("acc", "g", "m", "group", "backlog", false, "hello")).as_bytes());
+                end_chunks(stream);
+            }
+        }
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("infoonly")));
+    let outcome = s.preflight_outcome().expect("info-only must not block");
+    assert!(outcome.warnings().is_empty());
+    assert!(outcome.blocking().is_empty());
+    assert_eq!(outcome.info().len(), 3);
+    assert!(outcome.warning.is_none(), "info-only must not raise a banner warning");
+    assert_eq!(outcome.info()[0].detail, "session offline");
+    assert_eq!(outcome.info()[1].status, "warn");
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let received = Arc::new(AtomicUsize::new(0));
+    let rc = received.clone();
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        rc.fetch_add(1, Ordering::SeqCst);
+        sc.cancel_run();
+        Ok(())
+    };
+    s.run(&mut on_msg, Some(&on_status), None, None).expect("info-only must connect");
+    assert_eq!(received.load(Ordering::SeqCst), 1, "SSE event must flow");
+    let joined = statuses.lock().unwrap().join(" | ");
+    assert!(!joined.contains("suy giảm"), "no warning banner text: {joined}");
+    assert!(!joined.contains("unfit"), "no warning banner text: {joined}");
+    assert!(joined.contains(STATUS_CONNECTED), "plain connected status: {joined}");
     s.close();
 }
 
@@ -1825,18 +2122,30 @@ fn auth_permanent_and_redirect_do_not_retry() {
             );
         }));
         let dir = temp_dir("auth");
-        let s = test_session(&format!("{}/prefix", server.url), &dir);
-        let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
-        let err = s
-            .run(&mut on_msg, None, None, None)
-            .expect_err("run must fail");
+        let s = Arc::new(test_session(&format!("{}/prefix", server.url), &dir));
+        // Blocked states now retry in the background: record the scheduled
+        // wait, capture the blocked status and cancel before a second try.
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let statuses = run_until_blocked(&s);
+        assert_eq!(statuses.len(), 1, "status {status}: {statuses:?}");
         assert!(
-            !err.to_string().contains(TOKEN),
+            !statuses[0].contains(TOKEN),
             "raw error exposed for status {}",
             status
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "status {}", status);
         assert_eq!(dest_hits.load(Ordering::SeqCst), 0, "redirect followed");
+        let want = if matches!(status, 401 | 403) { 60 } else { 5 };
+        assert_eq!(
+            *waits.lock().unwrap(),
+            vec![Duration::from_secs(want)],
+            "status {status}: blocked backoff"
+        );
         s.close();
     }
 }
@@ -2187,7 +2496,7 @@ fn send_network_retry_same_operation_and_bounded() {
     let server = start_server(Arc::new(move |_rec: &Recorded, _s: &mut TcpStream| {}));
     let dir = temp_dir("sendnet");
     let s = test_session(&server.url, &dir);
-    *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+    *s.verdict.lock().unwrap() = Some(fit_outcome());
     let m = Message::incoming(
         "a".to_string(),
         "u".to_string(),
@@ -2236,7 +2545,7 @@ fn send_permanent_and_cancellation() {
         }));
         let dir = temp_dir("sendperm");
         let s = test_session(&server.url, &dir);
-        *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+        *s.verdict.lock().unwrap() = Some(fit_outcome());
         let m = Message::incoming(
             "a".to_string(),
             "u".to_string(),
@@ -2271,7 +2580,7 @@ fn backoff_bound_stability_and_cancel() {
     let server = start_server(Arc::new(move |_rec: &Recorded, _s: &mut TcpStream| {}));
     let dir = temp_dir("backoff");
     let s = test_session(&server.url, &dir);
-    *s.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+    *s.verdict.lock().unwrap() = Some(fit_outcome());
     let delays: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
     let dl = delays.clone();
     *s.wait_fn.lock().unwrap() = Box::new(move |cancelled: &AtomicBool, d: Duration| {
@@ -2331,7 +2640,7 @@ fn backoff_bound_stability_and_cancel() {
     }));
     let dir2 = temp_dir("backoff2");
     let s2 = Arc::new(test_session(&server2.url, &dir2));
-    *s2.verdict.lock().unwrap() = Some(("fit".to_string(), None));
+    *s2.verdict.lock().unwrap() = Some(fit_outcome());
     let ck2 = clock.clone();
     *s2.now_fn.lock().unwrap() = Box::new(move || *ck2.lock().unwrap());
     let delays2: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2978,4 +3287,112 @@ fn probe_divergence_forces_resync_until_snapshot_converges() {
             || t.contains("Trạng thái node đã khớp lại")));
     assert!(status_calls.load(Ordering::SeqCst) >= 3);
     s.close();
+}
+
+#[test]
+fn blocked_backoff_schedule_poll_cadence_and_auth_classification() {
+    // SPEC §5 blocked retry: 5s → 15s → 30s → 60s ceiling.
+    let seq: Vec<u64> = (0..7).map(|i| blocked_backoff(i, false).as_secs()).collect();
+    assert_eq!(seq, vec![5, 15, 30, 60, 60, 60, 60]);
+    // Auth 401/403: fixed 60s at every attempt.
+    for i in 0..5 {
+        assert_eq!(blocked_backoff(i, true), Duration::from_secs(60));
+    }
+    assert_eq!(BLOCKED_BACKOFF_SECS, [5, 15, 30, 60]);
+    assert_eq!(AUTH_BACKOFF_SECS, 60);
+    // Poll cadence 60s, 3 consecutive transient failures before LinkDown.
+    assert_eq!(WARNING_POLL_INTERVAL, Duration::from_secs(60));
+    assert_eq!(POLL_FAILURE_LIMIT, 3);
+    // Auth refusal detection (status 401/403 or the classified codes).
+    assert!(is_auth_error(&classified_error(401, "")));
+    assert!(is_auth_error(&classified_error(403, "")));
+    assert!(!is_auth_error(&classified_error(503, "")));
+    assert!(!is_auth_error(&failure("UNFIT", "envelope_supported")));
+    assert!(!is_auth_error(&failure("INCOMPATIBLE", "format")));
+    // Self-heal log line names the verdict and the green state.
+    let line = warning_cleared_log("fit");
+    assert!(line.contains("verdict=fit"), "{line}");
+    assert!(line.contains("tự xanh"), "{line}");
+}
+
+#[test]
+fn recheck_now_polls_manifest_immediately_and_never_opens_second_sse() {
+    use std::sync::atomic::AtomicUsize;
+    let warn_body = manifest_fitness(
+        "unfit",
+        r#"[{"check":"satellite_in_sync","status":"fail","satellite":"cloud-bussync","detail":"lag 4096 bytes"}]"#,
+    );
+    let fit_body = manifest_fitness("fit", "[]");
+    let current = Arc::new(Mutex::new(warn_body));
+    let manifests = Arc::new(AtomicUsize::new(0));
+    let sse_conns = Arc::new(AtomicUsize::new(0));
+    let cbody = current.clone();
+    let mhits = manifests.clone();
+    let sse = sse_conns.clone();
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        match rec.path() {
+            "/v1/bus/status" => {
+                mhits.fetch_add(1, Ordering::SeqCst);
+                let body = cbody.lock().unwrap().clone();
+                respond_json(stream, 200, &body);
+            }
+            _ => {
+                sse.fetch_add(1, Ordering::SeqCst);
+                sse_headers(stream, "text/event-stream; charset=utf-8");
+                std::thread::sleep(Duration::from_millis(1200));
+                end_chunks(stream);
+            }
+        }
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("recheck")));
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let sc = s.clone();
+    let mut on_msg = move |_m: Message| -> Result<(), Error> {
+        sc.cancel_run();
+        Ok(())
+    };
+    let sr = s.clone();
+    let run = std::thread::spawn(move || {
+        sr.run(&mut on_msg, Some(&on_status), None, None)
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.ends_with(STATUS_CONNECTED))
+    {
+        assert!(Instant::now() < deadline, "no live status: {:?}", statuses.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(sse_conns.load(Ordering::SeqCst), 1, "one SSE stream live");
+    let before = s.node_snapshot().expect("preflight snapshot");
+    assert!(before.outcome.warning.is_some());
+    assert!(before.outcome.warnings().len() == 1);
+    let manifests_before = manifests.load(Ordering::SeqCst);
+
+    // A failed immediate re-check keeps the previous good snapshot/warning.
+    *current.lock().unwrap() = "not json".to_string();
+    let err = s.recheck_now().expect_err("bad manifest must surface error");
+    assert_eq!(err.code, "PROTOCOL");
+    let kept = s.node_snapshot().expect("previous snapshot kept");
+    assert_eq!(kept, before, "error must not drop last good warning");
+    assert_eq!(manifests.load(Ordering::SeqCst), manifests_before + 1);
+
+    // A fit immediate re-check refreshes the snapshot and clears the warning
+    // without opening another SSE stream.
+    *current.lock().unwrap() = fit_body;
+    let snap = s.recheck_now().expect("fit recheck");
+    assert!(snap.outcome.warning.is_none());
+    assert!(snap.outcome.warnings().is_empty());
+    assert!(snap.checked_at_ms >= before.checked_at_ms);
+    assert_eq!(snap, s.node_snapshot().expect("snapshot updated"));
+    assert_eq!(manifests.load(Ordering::SeqCst), manifests_before + 2);
+    assert_eq!(sse_conns.load(Ordering::SeqCst), 1, "recheck never opens second SSE");
+    assert_eq!(s.has_warning(), false);
+    s.cancel_run();
+    s.close();
+    let _ = run.join();
 }

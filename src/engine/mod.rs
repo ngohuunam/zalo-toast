@@ -203,6 +203,42 @@ pub const STATUS_CONNECTING: &str = "Đang kết nối tới luồng tin của n
 /// multiple, so the stream is torn down and reconnected.
 pub const STATUS_STREAM_SILENT: &str = "Luồng sự kiện đã im lặng — app đang kết nối lại.";
 
+/// Cadence of the manifest re-check while connected with a non-blocking
+/// warning (SPEC §5: matches the node's own 60s manifest refresh). Runs
+/// through the same preflight path; never opens a new SSE stream.
+pub const WARNING_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Consecutive transient manifest-poll failures before the node is treated
+/// as lost (then the existing reconnect/LinkDown path takes over).
+pub const POLL_FAILURE_LIMIT: u32 = 3;
+/// Real-block retry backoff in seconds (SPEC §5): 5 → 15 → 30 → 60 ceiling.
+pub const BLOCKED_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
+/// Auth refusals (HTTP 401/403) retry at this fixed, slower cadence: the
+/// user has to correct the token in .env first.
+pub const AUTH_BACKOFF_SECS: u64 = 60;
+
+/// Pure: base delay before retry number `attempt` (0-based) of a blocked
+/// node — 5s, 15s, 30s, then 60s ceiling; auth refusals always 60s.
+pub fn blocked_backoff(attempt: u32, auth: bool) -> Duration {
+    if auth {
+        return Duration::from_secs(AUTH_BACKOFF_SECS);
+    }
+    let idx = (attempt as usize).min(BLOCKED_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(BLOCKED_BACKOFF_SECS[idx])
+}
+
+/// Auth refusals get the slower fixed retry (the user must fix .env).
+fn is_auth_error(e: &Error) -> bool {
+    matches!(e.status, 401 | 403) || matches!(e.code.as_str(), "UNAUTHORIZED" | "FORBIDDEN")
+}
+
+/// The single log line written when a manifest poll clears the warning
+/// (self-heal = green again, SSE untouched).
+pub fn warning_cleared_log(verdict: &str) -> String {
+    format!(
+        "unfit-b: manifest poll thấy verdict={verdict}, hết cảnh báo — trạng thái tự xanh, giữ nguyên SSE."
+    )
+}
+
 /// Options are kept in memory; the token is never placed in a URL or
 /// the state file.
 #[derive(Clone, Debug, Default)]
@@ -547,6 +583,7 @@ pub const MAX_SEND_ATTEMPTS: usize = 4;
 type WaitFn = Box<dyn Fn(&AtomicBool, Duration) -> Result<(), ()> + Send + Sync>;
 type NowFn = Box<dyn Fn() -> Instant + Send + Sync>;
 type JitterFn = Box<dyn Fn(Duration) -> Duration + Send + Sync>;
+type LogFn = Box<dyn Fn(&str) + Send + Sync>;
 
 pub struct Session {
     opts: Options,
@@ -557,10 +594,11 @@ pub struct Session {
     namespace: String,
     state_path: PathBuf,
     state: Mutex<DurableState>,
-    /// Cached successful preflight: (verdict, degraded-warn
-    /// message in Vietnamese when the manifest carried warn
-    /// entries; None for fit or degraded-without-warn).
-    verdict: Mutex<Option<(String, Option<String>)>>,
+    /// Cached successful preflight outcome (verdict + classified
+    /// fitness issues + derived Vietnamese warning text).
+    verdict: Mutex<Option<PreflightOutcome>>,
+    /// Latest fresh manifest check for the UI banner/detail panel.
+    node_snapshot: Mutex<Option<NodeCheckSnapshot>>,
     preflight_lock: Mutex<()>,
     running: AtomicBool,
     interaction_granted: AtomicBool,
@@ -573,6 +611,17 @@ pub struct Session {
     probe_interval: Duration,
     probe_resyncs: Mutex<u32>,
     probe_failures: Mutex<u32>,
+    /// Non-blocking warning currently shown (SPEC §5): refreshed in place by
+    /// the manifest poll; `None` = node fit/info-only (self-healed).
+    warning_state: Mutex<Option<String>>,
+    /// Consecutive transient manifest-poll failures while connected.
+    poll_failures: Mutex<u32>,
+    /// Cadence of the warning manifest poll (60s; overridable in tests).
+    warning_poll_interval: Duration,
+    /// `.env` beside the executable; re-read on auth-blocked retries.
+    env_path: Option<PathBuf>,
+    /// One-line log sink (stderr by default; tests capture it).
+    log_fn: Mutex<LogFn>,
     closed: AtomicBool,
     wait_fn: Mutex<WaitFn>,
     now_fn: Mutex<NowFn>,
@@ -580,10 +629,19 @@ pub struct Session {
 }
 
 
-/// Vietnamese label for a known fitness check, keeping the raw
-/// check code in parentheses so it stays greppable in node logs.
-/// Unknown checks keep their raw name (never swallowed).
+/// Helper/contract failures that block the stream.
 fn fitness_label(check: &str) -> String {
+    let label = fitness_name_vi(check);
+    if label == check {
+        check.to_string()
+    } else {
+        format!("{label} ({check})")
+    }
+}
+
+/// Plain Vietnamese name for a known fitness check; unknown checks
+/// keep their raw code so nothing is swallowed or invented.
+fn fitness_name_vi(check: &str) -> String {
     let label = match check {
         "guard_log_active" => Some("Nhật ký bảo vệ đang hoạt động"),
         "account_live" => Some("Tài khoản trực tiếp"),
@@ -593,12 +651,221 @@ fn fitness_label(check: &str) -> String {
         "cursor_valid" => Some("Con trỏ hợp lệ"),
         "promote_backlog" => Some("Thúc đẩy tồn đọng"),
         "auth_mode" => Some("Chế độ xác thực"),
+        "legacy_break_glass" => Some("Cơ chế khẩn cấp kế thừa"),
         _ => None,
     };
     match label {
-        Some(l) => format!("{l} ({check})"),
+        Some(l) => l.to_string(),
         None => check.to_string(),
     }
+}
+
+/// Classification of one fitness check for the current client
+/// decision: Blocking stops the stream, Warning keeps receiving but
+/// surfaces a banner/tray warning, Info is detail-only (no banner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Blocking,
+    Warning,
+    Info,
+}
+
+/// One classified manifest `fitness[]` issue, keeping the node's
+/// original fields verbatim plus a Vietnamese name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitnessIssue {
+    pub severity: IssueSeverity,
+    pub check: String,
+    pub name_vi: String,
+    pub status: String,
+    pub detail: String,
+    pub satellite: Option<String>,
+    pub account: Option<String>,
+}
+
+/// Structured preflight result: manifest verdict plus every
+/// classified non-ok fitness entry and the derived warning text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightOutcome {
+    pub verdict: String,
+    pub issues: Vec<FitnessIssue>,
+    pub warning: Option<String>,
+}
+
+/// Last successful manifest check plus the wall-clock instant it ran.
+/// The app uses this snapshot for the warning banner / detail panel and
+/// the "kiểm lúc" timestamp (unfit-c); it is refreshed by startup
+/// preflight, the 60s warning poll and the immediate "Kiểm lại ngay" poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCheckSnapshot {
+    pub outcome: PreflightOutcome,
+    pub checked_at_ms: i64,
+}
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl PreflightOutcome {
+    pub fn blocking(&self) -> Vec<&FitnessIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Blocking)
+            .collect()
+    }
+
+    pub fn warnings(&self) -> Vec<&FitnessIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Warning)
+            .collect()
+    }
+
+    pub fn info(&self) -> Vec<&FitnessIssue> {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Info)
+            .collect()
+    }
+}
+
+/// Classify a single fitness check. Blocking: envelope_supported
+/// fail, and unknown checks whose name mentions envelope/auth/
+/// contract (never guess past a contract boundary). Warning: storage/
+/// sync checks (warn AND fail), envelope_supported warn, and all
+/// other unknown checks (fail-open, recorded). Info: detail-only
+/// checks handled elsewhere (health/QR) or node security posture.
+pub fn classify_check(check: &str, status: &str) -> IssueSeverity {
+    match check {
+        "account_live" | "auth_mode" | "legacy_break_glass" => IssueSeverity::Info,
+        "envelope_supported" => {
+            if status == "fail" {
+                IssueSeverity::Blocking
+            } else {
+                IssueSeverity::Warning
+            }
+        }
+        "satellite_in_sync"
+        | "promote_backlog"
+        | "log_size"
+        | "guard_log_active"
+        | "cursor_valid" => IssueSeverity::Warning,
+        other => {
+            let lower = other.to_lowercase();
+            if lower.contains("envelope") || lower.contains("auth") || lower.contains("contract") {
+                IssueSeverity::Blocking
+            } else {
+                IssueSeverity::Warning
+            }
+        }
+    }
+}
+
+/// Build one FitnessIssue from a manifest fitness[] entry, or None
+/// for ok/unknown-status entries.
+pub fn classify_fitness_entry(item: &serde_json::Value) -> Option<FitnessIssue> {
+    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if status != "warn" && status != "fail" {
+        return None;
+    }
+    let check = item.get("check").and_then(|v| v.as_str()).unwrap_or("");
+    let detail = item
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let satellite = item
+        .get("satellite")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let account = item
+        .get("account")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    Some(FitnessIssue {
+        severity: classify_check(check, status),
+        check: check.to_string(),
+        name_vi: fitness_name_vi(check),
+        status: status.to_string(),
+        detail,
+        satellite,
+        account,
+    })
+}
+
+/// Classify every non-ok fitness[] entry of a manifest.
+pub fn classify_fitness(data: &serde_json::Value) -> Vec<FitnessIssue> {
+    data.get("fitness")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(classify_fitness_entry).collect())
+        .unwrap_or_default()
+}
+
+/// Render one classified issue with the node's original fields
+/// verbatim (label + optional satellite/account + original detail).
+fn issue_item_text(issue: &FitnessIssue) -> String {
+    let mut out = fitness_label(&issue.check);
+    if let Some(sat) = &issue.satellite {
+        out.push_str(&format!(", vệ tinh {sat}"));
+    }
+    if let Some(acc) = &issue.account {
+        out.push_str(&format!(", tài khoản {acc}"));
+    }
+    let detail = issue.detail.trim();
+    if !detail.is_empty() {
+        out.push_str(&format!(": {detail}"));
+    }
+    out
+}
+
+/// Merged warning line: the heaviest warning (cursor_valid outranks
+/// ordinary warnings) + "(và N mục nữa)" with the real count. The
+/// full list stays in `issues` with every original detail intact.
+pub fn warning_summary(issues: &[FitnessIssue]) -> Option<String> {
+    let warns: Vec<&FitnessIssue> = issues
+        .iter()
+        .filter(|i| i.severity == IssueSeverity::Warning)
+        .collect();
+    if warns.is_empty() {
+        return None;
+    }
+    let rank = |check: &str| if check == "cursor_valid" { 0u8 } else { 1u8 };
+    let mut heaviest = warns[0];
+    for issue in &warns[1..] {
+        if rank(&issue.check) < rank(&heaviest.check) {
+            heaviest = issue;
+        }
+    }
+    let mut out = format!(
+        "Node báo tình trạng luồng tin đang suy giảm — {}",
+        issue_item_text(heaviest)
+    );
+    if warns.len() > 1 {
+        out.push_str(&format!(" (và {} mục nữa).", warns.len() - 1));
+    } else {
+        out.push('.');
+    }
+    Some(out)
+}
+
+/// Hard-block error text naming the Blocking section items.
+fn blocking_message(blocking: &[&FitnessIssue]) -> String {
+    if blocking.is_empty() {
+        return "Node báo bus chưa đạt (unfit) nhưng không kèm chi tiết mục chặn. Cần chủ node kiểm tra rồi kết nối lại.".to_string();
+    }
+    let fails: Vec<String> = blocking.iter().map(|i| issue_item_text(i)).collect();
+    let mut listed = fails[..fails.len().min(3)].join("; ");
+    if fails.len() > 3 {
+        listed.push_str(&format!("; và {} mục chặn nữa", fails.len() - 3));
+    }
+    format!(
+        "Node báo bus chưa đạt (unfit) — mục Blocking: {listed}. Cần chủ node xử lý các mục chặn trên rồi kết nối lại."
+    )
 }
 
 /// One manifest fitness[] entry rendered for the status line:
@@ -622,21 +889,6 @@ fn fitness_entries(data: &serde_json::Value, wanted: &str) -> Vec<String> {
     data.get("fitness").and_then(|v| v.as_array()).map(|items| {
         items.iter().filter(|i| i.get("status").and_then(|v| v.as_str()) == Some(wanted)).map(fitness_item_text).collect()
     }).unwrap_or_default()
-}
-
-/// Vietnamese UNFIT message naming up to 3 failing fitness checks
-/// (plus a count of the rest); generic sentence when the manifest
-/// carries no fitness[] failures.
-fn unfit_message(data: &serde_json::Value) -> String {
-    let fails = fitness_entries(data, "fail");
-    if fails.is_empty() {
-        return "Node báo bus chưa đạt (unfit) nhưng không kèm chi tiết mục kiểm tra fail. Cần chủ node kiểm tra rồi kết nối lại.".to_string();
-    }
-    let mut listed = fails[..fails.len().min(3)].join("; ");
-    if fails.len() > 3 {
-        listed.push_str(&format!("; và {} mục fail nữa", fails.len() - 3));
-    }
-    format!("Node báo bus chưa đạt (unfit) — {listed}. Cần chủ node xử lý các mục fail trên rồi kết nối lại.")
 }
 
 /// Group key of one warn entry, from its OWN fields only: an
@@ -825,6 +1077,7 @@ impl Session {
             state_path,
             state: Mutex::new(st),
             verdict: Mutex::new(None),
+            node_snapshot: Mutex::new(None),
             preflight_lock: Mutex::new(()),
             running: AtomicBool::new(false),
             interaction_granted: AtomicBool::new(false),
@@ -837,6 +1090,11 @@ impl Session {
             wait_fn: Mutex::new(Box::new(default_wait)),
             now_fn: Mutex::new(Box::new(Instant::now)),
             jitter_fn: Mutex::new(Box::new(default_jitter)),
+            warning_state: Mutex::new(None),
+            poll_failures: Mutex::new(0),
+            warning_poll_interval: WARNING_POLL_INTERVAL,
+            env_path: None,
+            log_fn: Mutex::new(Box::new(|line: &str| eprintln!("{line}"))),
         })
     }
 
@@ -884,6 +1142,99 @@ impl Session {
         self.wait(self.jitter(delay).min(Duration::from_secs(30)))
     }
 
+    /// Point the session at the app's `.env` so auth-blocked retries can
+    /// re-read it (SPEC §5: "đọc lại .env mỗi lần thử").
+    pub fn set_env_path(&mut self, path: Option<PathBuf>) {
+        self.env_path = path;
+    }
+
+    /// One-line log (stderr by default).
+    fn log(&self, line: &str) {
+        (self.log_fn.lock().unwrap())(line);
+    }
+
+    /// Whether a non-blocking warning is currently active (the poll only
+    /// runs while there is something to clear or update).
+    fn has_warning(&self) -> bool {
+        self.warning_state.lock().unwrap().is_some()
+    }
+
+    /// Backoff wait for a real block: 5 → 15 → 30 → 60s ceiling with
+    /// jitter (capped after jitter); auth refusals wait a fixed 60s.
+    fn wait_blocked(&self, attempts: &mut u32, auth: bool) -> Result<(), ()> {
+        let base = blocked_backoff(*attempts, auth);
+        *attempts = attempts.saturating_add(1);
+        let delay = if auth {
+            base
+        } else {
+            self.jitter(base)
+                .min(Duration::from_secs(BLOCKED_BACKOFF_SECS[3]))
+        };
+        self.wait(delay)
+    }
+
+    /// Re-read `.env` on an auth refusal; true when the token there changed
+    /// (then the run ends with CONFIG_CHANGED so the app rebuilds the session).
+    fn env_token_changed(&self) -> bool {
+        let Some(path) = self.env_path.as_deref() else {
+            return false;
+        };
+        match crate::settings::load(path) {
+            Ok(Some(s)) => {
+                let token = s.token.trim();
+                !token.is_empty() && token != self.opts.token
+            }
+            _ => false,
+        }
+    }
+
+    /// One 60s manifest poll while connected with a warning (SPEC §5):
+    /// same preflight validation path, no new SSE. Updates the cached
+    /// outcome and the warning state in place.
+    fn poll_manifest(&self, client: &Client) -> PollOutcome {
+        let _guard = self.preflight_lock.lock().unwrap();
+        if self.is_closed() || self.run_cancelled.load(Ordering::SeqCst) {
+            return PollOutcome::Cancelled;
+        }
+        match self.fetch_outcome(client) {
+            Ok(outcome) => {
+                *self.poll_failures.lock().unwrap() = 0;
+                let mut cur = self.warning_state.lock().unwrap();
+                if *cur == outcome.warning {
+                    *self.verdict.lock().unwrap() = Some(outcome);
+                    return PollOutcome::Unchanged;
+                }
+                let next = outcome.warning.clone();
+                let cleared = outcome.verdict.clone();
+                *cur = next.clone();
+                *self.verdict.lock().unwrap() = Some(outcome);
+                match next {
+                    Some(w) => PollOutcome::Changed(w),
+                    None => PollOutcome::Cleared(warning_cleared_log(&cleared)),
+                }
+            }
+            Err(e) => {
+                if e.is_cancelled() || self.is_closed() {
+                    return PollOutcome::Cancelled;
+                }
+                if e.transient {
+                    let mut failures = self.poll_failures.lock().unwrap();
+                    *failures = failures.saturating_add(1);
+                    if *failures >= POLL_FAILURE_LIMIT {
+                        PollOutcome::Lost
+                    } else {
+                        PollOutcome::Transient
+                    }
+                } else {
+                    // Manifest now really blocks: drop the cached OK outcome
+                    // and let the blocked path close the SSE + backoff.
+                    *self.verdict.lock().unwrap() = None;
+                    PollOutcome::Blocked(e)
+                }
+            }
+        }
+    }
+
     fn wait_send(&self, d: Duration) -> Result<(), ()> {
         // SendReply's retry wait is bound to the SESSION, not the
         // run: in Go it waits on the session context, which Run's
@@ -928,15 +1279,54 @@ impl Session {
     }
 
     /// Validate zbus/1 compatibility, caching only a successful result.
+    /// Returns the manifest verdict; see `preflight_outcome` for the
+    /// structured verdict + classified issues.
     pub fn preflight(&self) -> Result<String, Error> {
-        self.preflight_with(&self.client).map(|(verdict, _)| verdict)
+        self.preflight_with(&self.client).map(|o| o.verdict)
     }
 
-    /// Internal preflight returning (verdict, degraded warning).
-    /// The warning is the Vietnamese status text built from the
-    /// manifest's warn fitness[] entries (None when degraded has
-    /// no warn entries, or verdict is fit).
-    fn preflight_with(&self, client: &Client) -> Result<(String, Option<String>), Error> {
+    /// Structured preflight: manifest verdict plus every classified
+    /// fitness issue (Blocking / Warning / Info) and the derived
+    /// Vietnamese warning text. Only Blocking issues (and format/
+    /// contracts/verdict mismatches) stop the stream; warnings keep
+    /// the SSE connection open.
+    pub fn preflight_outcome(&self) -> Result<PreflightOutcome, Error> {
+        self.preflight_with(&self.client)
+    }
+
+    /// Latest successful manifest check (fit/degraded/unfit + classified
+    /// issues + timestamp). None until the first preflight succeeds.
+    pub fn node_snapshot(&self) -> Option<NodeCheckSnapshot> {
+        self.node_snapshot.lock().unwrap().clone()
+    }
+
+    /// "Kiểm lại ngay" (unfit-c): run the exact same fresh manifest fetch
+    /// as the 60s poll immediately, update the cached warning/verdict, and
+    /// return the new snapshot. Never opens a new SSE stream. On error the
+    /// previous warning banner/detail stays intact so the panel can show
+    /// the failure without losing the last good check.
+    pub fn recheck_now(&self) -> Result<NodeCheckSnapshot, Error> {
+        let _guard = self.preflight_lock.lock().unwrap();
+        if self.is_closed() || self.run_cancelled.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
+        match self.fetch_outcome(&self.client) {
+            Ok(outcome) => {
+                *self.poll_failures.lock().unwrap() = 0;
+                *self.warning_state.lock().unwrap() = outcome.warning.clone();
+                *self.verdict.lock().unwrap() = Some(outcome);
+                self.node_snapshot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| failure("STATE", "Không đọc được kết quả kiểm tra node."))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Internal preflight returning the cached structured outcome.
+    fn preflight_with(&self, client: &Client) -> Result<PreflightOutcome, Error> {
         let _guard = self.preflight_lock.lock().unwrap();
         if self.is_closed() {
             return Err(failure("CLOSED", "The connection has been closed."));
@@ -944,6 +1334,16 @@ impl Session {
         if let Some(v) = self.verdict.lock().unwrap().clone() {
             return Ok(v);
         }
+        let outcome = self.fetch_outcome(client)?;
+        *self.verdict.lock().unwrap() = Some(outcome.clone());
+        Ok(outcome)
+    }
+
+    /// Fresh, uncached manifest fetch + validation + classification — the
+    /// one preflight path shared by the startup preflight and the 60s
+    /// warning poll (SPEC §5 "qua cùng đường preflight"). Callers hold
+    /// `preflight_lock`.
+    fn fetch_outcome(&self, client: &Client) -> Result<PreflightOutcome, Error> {
         let data = self.request_json(client, "GET", "v1/bus/status", None, &[])?;
         let format = data.get("format").and_then(|v| v.as_str()).unwrap_or("");
         let envelope = data
@@ -963,21 +1363,76 @@ impl Session {
             ));
         }
         let verdict = data.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-        let warning = match verdict {
-            "fit" => None,
-            "degraded" => degraded_warning(&data),
-            "unfit" => {
-                return Err(failure("UNFIT", &unfit_message(&data)))
+        if !matches!(verdict, "fit" | "degraded" | "unfit") {
+            return Err(failure(
+                "INCOMPATIBLE",
+                &format!("Node trả verdict fitness không nhận diện được: {verdict}."),
+            ));
+        }
+        let issues = classify_fitness(&data);
+        let blocking: Vec<&FitnessIssue> = issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Blocking)
+            .collect();
+        if !blocking.is_empty() {
+            return Err(failure("UNFIT", &blocking_message(&blocking)));
+        }
+        let warn_entries = data
+            .get("fitness")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("warn"))
+                    .count()
+            })
+            .unwrap_or(0);
+        let warning_count = issues
+            .iter()
+            .filter(|i| i.severity == IssueSeverity::Warning)
+            .count();
+        let warning = if warning_count > 0 {
+            let only_warn_entries = warn_entries > 0
+                && issues
+                    .iter()
+                    .filter(|i| i.severity == IssueSeverity::Warning)
+                    .all(|i| i.status == "warn")
+                && issues
+                    .iter()
+                    .filter(|i| i.status == "warn")
+                    .all(|i| i.severity == IssueSeverity::Warning);
+            if verdict == "degraded" && only_warn_entries {
+                degraded_warning(&data).or_else(|| warning_summary(&issues))
+            } else {
+                warning_summary(&issues)
             }
-            _ => {
-                return Err(failure(
-                    "INCOMPATIBLE",
-                    &format!("Node trả verdict fitness không nhận diện được: {verdict}."),
-                ))
+        } else if verdict == "degraded" {
+            if issues.is_empty() {
+                Some("Node báo tình trạng luồng tin đang suy giảm.".to_string())
+            } else {
+                None
             }
+        } else if verdict == "unfit" {
+            if issues.is_empty() {
+                Some(
+                    "Node báo bus chưa đạt (unfit) nhưng không kèm chi tiết mục kiểm tra fail — vẫn kết nối nhận tin."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let outcome = (verdict.to_string(), warning);
-        *self.verdict.lock().unwrap() = Some(outcome.clone());
+        let outcome = PreflightOutcome {
+            verdict: verdict.to_string(),
+            issues,
+            warning,
+        };
+        *self.node_snapshot.lock().unwrap() = Some(NodeCheckSnapshot {
+            outcome: outcome.clone(),
+            checked_at_ms: wall_now_ms(),
+        });
         Ok(outcome)
     }
 
@@ -1074,89 +1529,126 @@ impl Session {
                 f(l);
             }
         };
-        let mut failures: u32 = 0;
-        let (verdict, degraded_warn) = loop {
-            if self.stopped() {
-                return Ok(());
-            }
-            match self.preflight_with(&client) {
-                Ok(v) => break v,
-                Err(e) => {
-                    if self.stopped() || e.is_cancelled() {
-                        return Ok(());
-                    }
-                    if !e.transient {
-                        return Err(e);
-                    }
-                    if self.wait_reconnect(&mut failures, &status).is_err() {
-                        return if self.stopped() {
-                            Ok(())
-                        } else {
-                            Err(network_error())
-                        };
-                    }
-                }
-            }
-        };
-        // Degraded warning (specific warn entry when the manifest
-        // carried one, else the plain sentence) is composed into
-        // the connecting/connected statuses below so later status
-        // updates cannot overwrite it away unseen.
-        let degraded_msg: Option<String> = if verdict == "degraded" {
-            Some(degraded_warn.unwrap_or_else(|| "Node báo tình trạng luồng tin đang suy giảm.".to_string()))
-        } else {
-            None
-        };
+        let mut failures: u32 = 0; // transient (network) retry cycle: 1..30s
+        let mut blocked_attempts: u32 = 0; // real block retry: 5→15→30→60s
+        let mut pending_blocked: Option<Error> = None;
         loop {
             if self.stopped() {
                 return Ok(());
             }
-            match &degraded_msg {
-                Some(w) => status(&format!("{w} {STATUS_CONNECTING}")),
-                None => status(STATUS_CONNECTING),
-            }
-            let mut connected_since: Option<Instant> = None;
-            let outcome = {
-                let mut on_connected = || connected_since = Some(self.now());
-                // Keep the degraded warning visible in the
-                // connected status too (receive() emits
-                // STATUS_CONNECTED itself).
-                let effective_status = |s: &str| {
-                    if s == STATUS_CONNECTED {
-                        if let Some(w) = &degraded_msg {
-                            status(&format!("{w} {s}"));
-                            return;
-                        }
-                    }
-                    status(s);
-                };
-                self.receive(
-                    &client,
-                    on_message,
-                    &effective_status,
-                    &health,
-                    &login,
-                    &mut on_connected,
-                )
-            };
-            if self.stopped() {
-                return Ok(());
-            }
-            match outcome {
-                ReceiveOutcome::Cancelled => return Ok(()),
-                ReceiveOutcome::Fatal(e) => return Err(e),
-                ReceiveOutcome::Retryable => {}
-            }
-            if let Some(since) = connected_since {
-                if self.now().duration_since(since) >= Duration::from_secs(60) {
-                    failures = 0;
-                }
-            }
-            if self.wait_reconnect(&mut failures, &status).is_err() {
+            // --- preflight, or the real-block retry loop (SPEC §5) ---
+            let outcome = loop {
                 if self.stopped() {
                     return Ok(());
                 }
-                return Err(network_error());
+                let attempt = match pending_blocked.take() {
+                    Some(e) => Err(e),
+                    None => self.preflight_with(&client),
+                };
+                match attempt {
+                    Ok(v) => {
+                        blocked_attempts = 0;
+                        break v;
+                    }
+                    Err(e) => {
+                        if self.stopped() || e.is_cancelled() {
+                            return Ok(());
+                        }
+                        if e.transient {
+                            if self.wait_reconnect(&mut failures, &status).is_err() {
+                                return if self.stopped() {
+                                    Ok(())
+                                } else {
+                                    Err(network_error())
+                                };
+                            }
+                            continue;
+                        }
+                        // A real block: report it, then retry on the
+                        // 5/15/30/60s schedule (fixed 60s for auth refusals).
+                        status(e.message());
+                        let auth = is_auth_error(&e);
+                        if auth && self.env_token_changed() {
+                            return Err(failure(
+                                "CONFIG_CHANGED",
+                                "Cấu hình trong .env đã đổi — app sẽ kết nối lại với cấu hình mới.",
+                            ));
+                        }
+                        if self.wait_blocked(&mut blocked_attempts, auth).is_err() {
+                            return if self.stopped() {
+                                Ok(())
+                            } else {
+                                Err(network_error())
+                            };
+                        }
+                    }
+                }
+            };
+            // The non-blocking warning (degraded / unfit without Blocking) is
+            // shared with the receive watchdog so the 60s manifest poll can
+            // clear or update it in place without touching the SSE stream.
+            *self.warning_state.lock().unwrap() = outcome.warning.clone();
+            *self.poll_failures.lock().unwrap() = 0;
+            loop {
+                if self.stopped() {
+                    return Ok(());
+                }
+                let mut connected_since: Option<Instant> = None;
+                let connecting = match self.warning_state.lock().unwrap().clone() {
+                    Some(w) => format!("{w} {STATUS_CONNECTING}"),
+                    None => STATUS_CONNECTING.to_string(),
+                };
+                status(&connecting);
+                let rx = {
+                    let mut on_connected = || connected_since = Some(self.now());
+                    // Keep the current warning visible in the connected
+                    // status; the poll reads the same shared state so a
+                    // changed/cleared warning shows up at the next emit.
+                    let effective_status = |s: &str| {
+                        if s == STATUS_CONNECTED {
+                            if let Some(w) = self.warning_state.lock().unwrap().clone() {
+                                status(&format!("{w} {s}"));
+                                return;
+                            }
+                        }
+                        status(s);
+                    };
+                    self.receive(
+                        &client,
+                        on_message,
+                        &effective_status,
+                        &health,
+                        &login,
+                        &mut on_connected,
+                    )
+                };
+                if self.stopped() {
+                    return Ok(());
+                }
+                match rx {
+                    ReceiveOutcome::Cancelled => return Ok(()),
+                    ReceiveOutcome::Fatal(e) => return Err(e),
+                    ReceiveOutcome::Blocked(e) => {
+                        // Poll found a real block: SSE is closed (we left the
+                        // reader), re-check fresh and back off.
+                        *self.verdict.lock().unwrap() = None;
+                        pending_blocked = Some(e);
+                        failures = 0;
+                        break;
+                    }
+                    ReceiveOutcome::Retryable => {}
+                }
+                if let Some(since) = connected_since {
+                    if self.now().duration_since(since) >= Duration::from_secs(60) {
+                        failures = 0;
+                    }
+                }
+                if self.wait_reconnect(&mut failures, &status).is_err() {
+                    if self.stopped() {
+                        return Ok(());
+                    }
+                    return Err(network_error());
+                }
             }
         }
     }
@@ -1172,6 +1664,7 @@ impl Session {
     ) -> ReceiveOutcome {
         // Negotiation is connection-local and never part of durable replay state.
         self.interaction_granted.store(false, Ordering::SeqCst);
+        *self.poll_failures.lock().unwrap() = 0;
         let mut query: Vec<(&str, &str)> = vec![
             ("types", "message,health,login_progress"),
             ("provide", "interaction"),
@@ -1205,7 +1698,9 @@ impl Session {
             if err.transient {
                 return ReceiveOutcome::Retryable;
             }
-            return ReceiveOutcome::Fatal(err);
+            // Stream-level refusal (401/403, contract errors): a real block,
+            // retried on the blocked backoff with a fresh manifest check.
+            return ReceiveOutcome::Blocked(err);
         }
         let content_type = exchange
             .head
@@ -1217,35 +1712,56 @@ impl Session {
             .trim()
             .to_lowercase();
         if content_type != "text/event-stream" {
-            return ReceiveOutcome::Fatal(failure(
+            return ReceiveOutcome::Blocked(failure(
                 "PROTOCOL",
                 "The node did not return a Server-Sent Events stream.",
             ));
         }
         on_connected();
         status(STATUS_CONNECTED);
+        let mut dispatch_fatal = false;
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
-            self.handle_frame(id, data, on_message, status, on_health, on_login)
+            let r = self.handle_frame(id, data, on_message, status, on_health, on_login);
+            if r.is_err() {
+                dispatch_fatal = true;
+            }
+            r
         };
         // The watchdog wraps the raw body: it enforces the
         // probe cadence and the probe's resync order on chunk
         // boundaries (a healthy stream crosses one at least
-        // every keepalive, ~15s).
+        // every keepalive, ~15s), and runs the 60s manifest poll
+        // while a non-blocking warning is showing (SPEC §5).
         let mut source = WatchdogSource {
             body: &mut exchange.body,
             session: self,
             client,
             status,
             next_probe: self.now() + self.probe_interval,
+            next_poll: self.now() + self.warning_poll_interval,
+            blocked: None,
         };
         match sse::read_sse(&mut source, &mut dispatch) {
-            RecvErr::Fatal(e) => ReceiveOutcome::Fatal(e),
+            // A dispatch (handler/frame) error stays terminal: the app owns
+            // those codes. Stream-level refusals (401/403, wrong content
+            // type, oversized frame) are real blocks: retry with backoff.
+            RecvErr::Fatal(e) => {
+                if dispatch_fatal {
+                    ReceiveOutcome::Fatal(e)
+                } else {
+                    ReceiveOutcome::Blocked(e)
+                }
+            }
             RecvErr::Cancelled => ReceiveOutcome::Cancelled,
             RecvErr::Silent => {
                 status(STATUS_STREAM_SILENT);
                 ReceiveOutcome::Retryable
             }
             RecvErr::Resync => ReceiveOutcome::Retryable,
+            RecvErr::Blocked => match source.blocked.take() {
+                Some(e) => ReceiveOutcome::Blocked(e),
+                None => ReceiveOutcome::Retryable,
+            },
             RecvErr::Eof | RecvErr::Network => ReceiveOutcome::Retryable,
         }
     }
@@ -1689,6 +2205,27 @@ enum ReceiveOutcome {
     Retryable,
     Cancelled,
     Fatal(Error),
+    /// The 60s manifest poll found a real block: the SSE is closed, the
+    /// caller returns to the blocked state + backoff.
+    Blocked(Error),
+}
+
+/// Result of one manifest poll while connected with a warning (SPEC §5).
+enum PollOutcome {
+    /// Same warning as displayed: no status emission, no flicker.
+    Unchanged,
+    /// Warning changed to another item: update in place.
+    Changed(String),
+    /// No warning left (node fit/info-only): self-heal, carries the log line.
+    Cleared(String),
+    /// Manifest now really blocks: close SSE, back to blocked + backoff.
+    Blocked(Error),
+    /// Transient poll failure, still below the consecutive limit.
+    Transient,
+    /// Third consecutive transient poll failure: node is lost (LinkDown).
+    Lost,
+    /// Run cancelled or session closed during the poll.
+    Cancelled,
 }
 
 /// The receive stream's body wrapped with the self-check duties:
@@ -1703,6 +2240,8 @@ struct WatchdogSource<'a> {
     client: &'a Client,
     status: &'a dyn Fn(&str),
     next_probe: Instant,
+    next_poll: Instant,
+    blocked: Option<Error>,
 }
 
 impl sse::FrameSource for WatchdogSource<'_> {
@@ -1716,6 +2255,27 @@ impl sse::FrameSource for WatchdogSource<'_> {
             self.session.run_probe(self.client, self.status);
             if self.session.force_resync.swap(false, Ordering::SeqCst) {
                 return Err(sse::RecvErr::Resync);
+            }
+        }
+        if now >= self.next_poll {
+            self.next_poll = now + self.session.warning_poll_interval;
+            if self.session.has_warning() {
+                match self.session.poll_manifest(self.client) {
+                    PollOutcome::Unchanged | PollOutcome::Transient => {}
+                    PollOutcome::Changed(w) => {
+                        (self.status)(&format!("{w} {STATUS_CONNECTED}"));
+                    }
+                    PollOutcome::Cleared(line) => {
+                        self.session.log(&line);
+                        (self.status)(STATUS_CONNECTED);
+                    }
+                    PollOutcome::Blocked(e) => {
+                        self.blocked = Some(e);
+                        return Err(sse::RecvErr::Blocked);
+                    }
+                    PollOutcome::Lost => return Err(sse::RecvErr::Network),
+                    PollOutcome::Cancelled => return Err(sse::RecvErr::Cancelled),
+                }
             }
         }
         <http::BodySource as sse::FrameSource>::next_chunk(self.body, out)
@@ -2233,22 +2793,215 @@ mod reconnect_regression {
         assert_eq!(node.calls.load(Ordering::SeqCst), 14);
     }
 
-    #[test]
-    fn fatal_preflight_auth_and_contract_are_terminal() {
-        for status in [401, 200] {
-            let node = Node::new(move |_| (status, "application/json", r#"{"ok":true,"data":{}}"#));
-            let s = session(&node);
-            assert!(
-                !s.run(&mut |_| Ok(()), None, None, None)
-                    .unwrap_err()
-                    .transient
+    /// Poll fixture: chunked SSE kept open with keepalives, manifest
+    /// served from a switchable body (or 503 when `manifest_503` is set).
+    /// Counts SSE connections, manifest GETs, and detects a client-closed
+    /// SSE stream.
+    struct PollNode {
+        url: String,
+        manifest: Arc<Mutex<String>>,
+        manifest_503: Arc<AtomicBool>,
+        manifest_503_hits: Arc<AtomicUsize>,
+        manifest_hits: Arc<AtomicUsize>,
+        sse_conns: Arc<AtomicUsize>,
+        sse_closed: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PollNode {
+        fn new(manifest: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let manifest = Arc::new(Mutex::new(manifest.to_string()));
+            let manifest_503 = Arc::new(AtomicBool::new(false));
+            let manifest_503_hits = Arc::new(AtomicUsize::new(0));
+            let manifest_hits = Arc::new(AtomicUsize::new(0));
+            let sse_conns = Arc::new(AtomicUsize::new(0));
+            let sse_closed = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (m, m503, fhits, hits, conns, closed, done) = (
+                manifest.clone(),
+                manifest_503.clone(),
+                manifest_503_hits.clone(),
+                manifest_hits.clone(),
+                sse_conns.clone(),
+                sse_closed.clone(),
+                stop.clone(),
             );
-            assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+            let worker = std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let (m, m503, fhits, hits, conns, closed, done) = (
+                                m.clone(),
+                                m503.clone(),
+                                fhits.clone(),
+                                hits.clone(),
+                                conns.clone(),
+                                closed.clone(),
+                                done.clone(),
+                            );
+                            std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                let mut request = Vec::new();
+                                let mut byte = [0u8; 1];
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    match stream.read(&mut byte) {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => request.push(byte[0]),
+                                    }
+                                }
+                                let text = String::from_utf8_lossy(&request);
+                                let path = text
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .split(' ')
+                                    .nth(1)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if path.ends_with("/v1/bus/status") {
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let (status, body) = if m503.load(Ordering::SeqCst) {
+                                        fhits.fetch_add(1, Ordering::SeqCst);
+                                        (503u16, "{}".to_string())
+                                    } else {
+                                        (200u16, m.lock().unwrap().clone())
+                                    };
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    return;
+                                }
+                                if path.contains("/v1/events") {
+                                    conns.fetch_add(1, Ordering::SeqCst);
+                                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                                    if stream.write_all(head.as_bytes()).is_err() {
+                                        closed.store(true, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    while !done.load(Ordering::SeqCst) {
+                                        let ping = b": ping\n\n";
+                                        let chunk = format!("{:x}\r\n", ping.len());
+                                        if stream.write_all(chunk.as_bytes()).is_err()
+                                            || stream.write_all(ping).is_err()
+                                            || stream.write_all(b"\r\n").is_err()
+                                            || stream.flush().is_err()
+                                        {
+                                            closed.store(true, Ordering::SeqCst);
+                                            return;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    closed.store(true, Ordering::SeqCst);
+                                }
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                manifest,
+                manifest_503,
+                manifest_503_hits,
+                manifest_hits,
+                sse_conns,
+                sse_closed,
+                stop,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for PollNode {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    const SATELLITE_WARN: &str = r#"[{"check":"satellite_in_sync","status":"fail","satellite":"media-vault","detail":"lag 1798577 bytes"}]"#;
+    const ENVELOPE_FAIL: &str = r#"[{"check":"envelope_supported","status":"fail","detail":"envelope v1 unreadable"}]"#;
+
+    fn manifest_with(verdict: &str, fitness_json: &str) -> String {
+        format!(
+            r#"{{"ok":true,"data":{{"format":"zrust-bus-manifest/1","contracts":{{"envelope":1,"cursor":"packaged/1"}},"verdict":"{verdict}","fitness":{fitness_json}}}}}"#
+        )
+    }
+
+    fn poll_session(node: &PollNode, poll_ms: u64) -> Session {
+        let dir = std::env::temp_dir().join(format!(
+            "rb-b-poll-{}-{}",
+            std::process::id(),
+            node.url.rsplit(':').next().unwrap()
+        ));
+        let mut s = Session::new(
+            Options {
+                node_url: node.url.clone(),
+                token: "synthetic-rb-b-token".into(),
+                ..Options::default()
+            },
+            &dir,
+        )
+        .unwrap();
+        s.warning_poll_interval = Duration::from_millis(poll_ms);
+        *s.jitter_fn.lock().unwrap() = Box::new(|d| d);
+        s
+    }
+
+    /// Wait (bounded) until `cond` is true; returns whether it became true.
+    fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..400 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn blocked_preflight_auth_and_contract_retry_with_backoff() {
+        for status in [401u16, 200] {
+            let node = Node::new(move |_| (status, "application/json", r#"{"ok":true,"data":{}}"#));
+            let s = Arc::new(session(&node));
+            let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+            let ws = waits.clone();
+            *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+                ws.lock().unwrap().push(d);
+                Ok(())
+            });
+            let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let st = statuses.clone();
+            let sc = s.clone();
+            let on_status = move |v: &str| {
+                st.lock().unwrap().push(v.to_string());
+                sc.cancel_run();
+            };
+            s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+            assert_eq!(node.calls.load(Ordering::SeqCst), 1, "one attempt, no SSE");
+            assert_eq!(statuses.lock().unwrap().len(), 1, "blocked status reported");
+            let want = if status == 401 { 60 } else { 5 };
+            assert_eq!(
+                *waits.lock().unwrap(),
+                vec![Duration::from_secs(want)],
+                "status {status}: blocked backoff"
+            );
         }
     }
 
     #[test]
-    fn fatal_receive_auth_is_terminal() {
+    fn blocked_receive_auth_retries_at_60s() {
         let node = Node::new(|n| {
             if n == 0 {
                 (200, "application/json", MANIFEST)
@@ -2256,36 +3009,238 @@ mod reconnect_regression {
                 (403, "application/json", "{}")
             }
         });
-        let s = session(&node);
+        let s = Arc::new(session(&node));
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = statuses.clone();
+        let sc = s.clone();
+        let on_status = move |v: &str| {
+            st.lock().unwrap().push(v.to_string());
+            if v.contains("denied") {
+                sc.cancel_run();
+            }
+        };
+        s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+        assert_eq!(node.calls.load(Ordering::SeqCst), 2, "manifest + events");
         assert!(
-            !s.run(&mut |_| Ok(()), None, None, None)
-                .unwrap_err()
-                .transient
+            statuses.lock().unwrap().iter().any(|v| v.contains("denied")),
+            "blocked status: {:?}",
+            statuses.lock().unwrap()
         );
-        assert_eq!(node.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*waits.lock().unwrap(), vec![Duration::from_secs(60)]);
     }
 
     #[test]
-    fn cancel_and_close_interrupt_real_preflight_backoff() {
-        for close in [false, true] {
-            let node = Node::new(|_| (503, "application/json", "{}"));
-            let s = Arc::new(session(&node));
-            *s.wait_fn.lock().unwrap() = Box::new(default_wait);
-            let cancel = s.clone();
-            let trigger = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(30));
-                if close {
-                    cancel.close();
-                } else {
-                    cancel.cancel_run();
-                }
-            });
-            let started = Instant::now();
-            s.run(&mut |_| Ok(()), None, None, None).unwrap();
-            trigger.join().unwrap();
-            assert!(started.elapsed() < Duration::from_secs(1));
-            assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+    fn wait_blocked_jitters_and_caps_at_60_but_auth_stays_fixed_60() {
+        let node = Node::new(|_| unreachable!());
+        let s = session(&node);
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        *s.jitter_fn.lock().unwrap() = Box::new(|d| d + d / 4);
+        let mut attempts = 0u32;
+        for _ in 0..6 {
+            s.wait_blocked(&mut attempts, false).unwrap();
         }
+        let expected: Vec<u64> = vec![6250, 18750, 37500, 60000, 60000, 60000];
+        assert_eq!(
+            *waits.lock().unwrap(),
+            expected.into_iter().map(Duration::from_millis).collect::<Vec<_>>()
+        );
+        let mut auth_attempts = 0u32;
+        for _ in 0..3 {
+            s.wait_blocked(&mut auth_attempts, true).unwrap();
+        }
+        assert_eq!(
+            waits.lock().unwrap()[6..],
+            [Duration::from_secs(60); 3],
+            "auth refusals keep the fixed 60s retry"
+        );
+    }
+
+    #[test]
+    fn auth_blocked_retry_rereads_env_and_restarts_on_new_token() {
+        let node = Node::new(|_| (401, "application/json", r#"{"ok":false,"error":{"code":"UNAUTHORIZED","message":"no"}}"#));
+        let dir = std::env::temp_dir().join(format!("rb-b-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = dir.join(".env");
+        std::fs::write(&env, "ZRUST_NOTIFY_TOKEN=synthetic-rb-b-token\n").unwrap();
+        let mut s = session(&node);
+        s.set_env_path(Some(env.clone()));
+        let s = Arc::new(s);
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let sc = s.clone();
+        let on_status = move |_: &str| sc.cancel_run();
+        s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+        assert_eq!(node.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *waits.lock().unwrap(),
+            vec![Duration::from_secs(60)],
+            "unchanged .env token keeps the 60s auth retry"
+        );
+
+        // The corrected token in .env is picked up on the next attempt: the
+        // run ends with CONFIG_CHANGED so the app reconnects with it.
+        std::fs::write(&env, "ZRUST_NOTIFY_TOKEN=fresh-token-from-env\n").unwrap();
+        let node2 = Node::new(|_| (401, "application/json", r#"{"ok":false,"error":{"code":"UNAUTHORIZED","message":"no"}}"#));
+        let mut s2 = session(&node2);
+        s2.set_env_path(Some(env.clone()));
+        let err = s2
+            .run(&mut |_| Ok(()), None, None, None)
+            .expect_err("changed .env token restarts the session");
+        assert_eq!(err.code, "CONFIG_CHANGED");
+        assert_eq!(node2.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn warning_poll_self_heals_to_fit_without_reopening_sse() {
+        let node = Arc::new(PollNode::new(&manifest_with("unfit", SATELLITE_WARN)));
+        let s = Arc::new(poll_session(&node, 15));
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lg = logs.clone();
+        *s.log_fn.lock().unwrap() = Box::new(move |line: &str| lg.lock().unwrap().push(line.to_string()));
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = statuses.clone();
+        let sc = s.clone();
+        let on_status = move |v: &str| {
+            st.lock().unwrap().push(v.to_string());
+            if v == STATUS_CONNECTED {
+                sc.cancel_run();
+            }
+        };
+        let mn = node.manifest.clone();
+        let conns = node.sse_conns.clone();
+        let flipper = std::thread::spawn(move || {
+            assert!(wait_until(|| conns.load(Ordering::SeqCst) > 0), "SSE must open");
+            std::thread::sleep(Duration::from_millis(25));
+            *mn.lock().unwrap() = MANIFEST.to_string();
+        });
+        s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+        flipper.join().unwrap();
+        assert_eq!(
+            node.sse_conns.load(Ordering::SeqCst),
+            1,
+            "self-heal must not open a new SSE stream"
+        );
+        assert!(node.manifest_hits.load(Ordering::SeqCst) >= 2, "60s poll ran");
+        let got = statuses.lock().unwrap().clone();
+        let joined = got.join(" | ");
+        assert!(joined.contains("satellite_in_sync"), "{joined}");
+        assert!(joined.contains("media-vault"), "{joined}");
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some(STATUS_CONNECTED),
+            "final status is the plain connected state (self-healed): {joined}"
+        );
+        let logs = logs.lock().unwrap().join("\n");
+        assert!(logs.contains("tự xanh"), "one self-heal log line: {logs}");
+        assert!(waits.lock().unwrap().is_empty(), "no reconnect backoff on self-heal");
+    }
+
+    #[test]
+    fn warning_poll_blocking_closes_sse_and_backs_off_five_seconds() {
+        let node = Arc::new(PollNode::new(&manifest_with("unfit", SATELLITE_WARN)));
+        let s = Arc::new(poll_session(&node, 15));
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = statuses.clone();
+        let sc = s.clone();
+        let on_status = move |v: &str| {
+            st.lock().unwrap().push(v.to_string());
+            if v.contains("envelope_supported") {
+                sc.cancel_run();
+            }
+        };
+        let mn = node.manifest.clone();
+        let conns = node.sse_conns.clone();
+        let flipper = std::thread::spawn(move || {
+            assert!(wait_until(|| conns.load(Ordering::SeqCst) > 0), "SSE must open");
+            std::thread::sleep(Duration::from_millis(25));
+            *mn.lock().unwrap() = manifest_with("unfit", ENVELOPE_FAIL);
+        });
+        s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+        flipper.join().unwrap();
+        let joined = statuses.lock().unwrap().join(" | ");
+        assert!(joined.contains("Blocking"), "blocked status: {joined}");
+        assert!(joined.contains("envelope_supported"), "{joined}");
+        assert_eq!(
+            *waits.lock().unwrap(),
+            vec![Duration::from_secs(5)],
+            "blocking poll must drop into the blocked backoff"
+        );
+        assert!(
+            wait_until(|| node.sse_closed.load(Ordering::SeqCst)),
+            "SSE must be closed when the manifest turns Blocking"
+        );
+        assert_eq!(node.sse_conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poll_network_failures_keep_state_until_third_then_linkdown() {
+        let node = Arc::new(PollNode::new(&manifest_with("unfit", SATELLITE_WARN)));
+        let s = Arc::new(poll_session(&node, 15));
+        let waits: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws = waits.clone();
+        *s.wait_fn.lock().unwrap() = Box::new(move |_: &AtomicBool, d: Duration| {
+            ws.lock().unwrap().push(d);
+            Ok(())
+        });
+        let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let st = statuses.clone();
+        let sc = s.clone();
+        let on_status = move |v: &str| {
+            st.lock().unwrap().push(v.to_string());
+            if v == STATUS_RECONNECTING {
+                sc.cancel_run();
+            }
+        };
+        let fail = node.manifest_503.clone();
+        let conns = node.sse_conns.clone();
+        let flipper = std::thread::spawn(move || {
+            assert!(wait_until(|| conns.load(Ordering::SeqCst) > 0), "SSE must open");
+            std::thread::sleep(Duration::from_millis(25));
+            fail.store(true, Ordering::SeqCst);
+        });
+        s.run(&mut |_| Ok(()), Some(&on_status), None, None).unwrap();
+        flipper.join().unwrap();
+        let got = statuses.lock().unwrap().clone();
+        assert_eq!(
+            got.len(),
+            3,
+            "1-2 failed polls keep the displayed state (no flicker): {got:?}"
+        );
+        assert_eq!(got[2], STATUS_RECONNECTING, "3rd failure → LinkDown path: {got:?}");
+        assert_eq!(
+            node.manifest_503_hits.load(Ordering::SeqCst),
+            3,
+            "exactly 3 failed polls before the LinkDown path"
+        );
+        assert_eq!(*s.poll_failures.lock().unwrap(), 3);
+        assert_eq!(*waits.lock().unwrap(), vec![Duration::from_secs(1)]);
     }
 
     #[test]
