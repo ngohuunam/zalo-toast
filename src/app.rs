@@ -1986,6 +1986,13 @@ impl NotifyApp {
 impl App for NotifyApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.bus.set_waker(app.waker());
+        #[cfg(windows)]
+        {
+            tray::init_notifications(app.waker());
+            for _ in tray::take_notification_clicks() {
+                self.bus.push(AppMsg::TrayOpen);
+            }
+        }
         if let Some(tray) = &self.desktop_tray {
             tray.wake_with(app.waker());
             tray.poll();

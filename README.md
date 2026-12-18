@@ -117,7 +117,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.36** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.37** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
 2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
 > Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
@@ -158,9 +158,9 @@ Bấm biểu tượng hình ảnh trên tiêu đề hoặc bấm chuột phải 
 
 - `src/engine/` — HTTP/1.1 trên `TcpStream` + `rustls`, không redirect/proxy/cookie ngoài ý muốn; đóng socket để hủy SSE. Cursor chỉ commit sau frame xử lý thành công, FIFO chống trùng 4096 và tiền kiểm manifest.
 - `src/cards.rs` — state machine của thẻ, grouping/history và actions tách khỏi UI.
-- `src/app.rs`, `src/app/toast.rs` — CPUI popup không viền/topmost, layout đo thật; khay Windows bằng `windows-sys`.
+- `src/app.rs`, `src/app/toast.rs` — CPUI popup không viền/topmost, layout đo thật; tray `cpui_desktop::Tray` + thông báo khởi động `cpui_notify::Notifications` native (phase B; `winutil.rs` chỉ còn glue Win32 monitor/DPI/cursor/animations/time/integrity/Downloads).
 - `src/file_dl.rs` — tải file đính kèm: sanitize tên, đích Downloads (`.part` → rename, trùng tên create_new), fetch HTTPS anonymous cap 100 MiB/redirect ≤5/timeout, state machine Idle/Loading/Saved/Failed, ≤2 worker, cancel; `Message.attachment` do `src/engine/sse.rs::parse_attachment` dựng; `winutil::downloads_dir`/`reveal_in_explorer` mở Explorer `/select`.
-- `src/settings.rs` — parser/load/save cấu hình `.env`; `src/winutil.rs` — màn hình/work-area/DPI và helpers native.
+- `src/settings.rs` — parser/load/save cấu hình `.env`; `src/winutil.rs` — màn hình/work-area/DPI/cursor/animations/time/integrity/Downloads helpers Win32 (glue; phase B bỏ `post_to_window`/`wide` chết); `src/tray.rs` — tray `cpui_desktop` native + thông báo khởi động `cpui_notify` native (phase B bỏ `src/tray_balloon.rs`).
 - `src/assets/zalo-toast.ico` + `build.rs` — resource exe tĩnh dùng biến thể XÁM (7 cỡ 16/24/32/48/64/128/256, sinh từ `src/assets/generate_icon.py`); bốn biến thể `zalo-toast-{green,yellow,red,gray}.ico` được `src/app_icon.rs` nhúng lúc compile cho tray động qua `src/conn_status.rs` (`Tray::set_icon`), còn `zalo-toast.ico` nhúng làm resource PE `RT_GROUP_ICON`/`RT_ICON` qua `embed-resource` (chỉ target Windows) để Explorer/shortcut/taskbar hiển thị icon XÁM khi app chưa chạy; không có version-info.
 - `scripts/monitor-resources.ps1` — monitor CPU/RAM độc lập, hướng dẫn tại [docs/resource-monitor.md](docs/resource-monitor.md).
 
@@ -178,7 +178,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/monitor-resour
 
 CI chạy `cargo test --release` trên `windows-latest` với Rust toolchain `stable` (workflow `dtolnay/rust-toolchain@stable`); không có file `rust-toolchain` ghim phiên bản cụ thể và `Cargo.toml` không khai báo `rust-version`, nên dùng bản stable hiện hành trên Windows. Workflow release kiểm tag `v*` khớp version trước khi build/phát hành. Đợt merge này không tag hoặc release.
 
-CPUI ghim bất biến tại rev **`596e6337e59a7ea6415586b788eb15c9e8e5bb05`** của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui); không tự nâng dependency khi merge UI.
+CPUI ghim bất biến tại rev tag **`2408bff99dac84a2f11037e82a58c8ae691e8533`** (`v0.4.0`, peeled commit `e8edd7a9`) của upstream [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui); không tự nâng dependency khi merge UI.
 
 ## Changelog
 

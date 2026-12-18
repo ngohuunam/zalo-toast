@@ -1,7 +1,9 @@
 //! Small Win32 helpers shared by the app and tray modules:
-//! window lookup, monitor bounds/work areas,
-//! local-time formatting and the process integrity level (used by
-//! the tray-failure hint).
+//! monitor bounds/work areas, cursor position, DPI, local-time formatting,
+//! animations preference and the process integrity level (used by
+//! the tray-failure hint). Phase B removed the dead `post_to_window` window
+//! lookup and `wide`; cpui-desktop `SingleInstance` and `cpui-notify` own
+//! those paths now.
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -19,38 +21,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetCursorPos, PostMessageW, SystemParametersInfoW, HWND_MESSAGE,
-    MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
+    GetCursorPos, SystemParametersInfoW, MONITORINFOF_PRIMARY, SPI_GETCLIENTAREAANIMATION,
 };
-
-/// UTF-16 string with a terminating NUL, for Win32 W APIs. Embedded
-/// NULs are replaced, like the Go build's `replaceNUL`.
-pub fn wide(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s
-        .encode_utf16()
-        .map(|u| if u == 0 { 0xFFFD } else { u })
-        .collect();
-    v.push(0);
-    v
-}
-
-
-/// Post a message to the (hidden) window of the given class, if it
-/// exists. Used by a second instance to activate the first.
-pub fn post_to_window(class: &str, msg: u32) -> bool {
-    let w = wide(class);
-    unsafe {
-        let mut h = FindWindowExW(HWND_MESSAGE, null_mut(), w.as_ptr(), null_mut());
-        if h.is_null() {
-            h = FindWindowW(w.as_ptr(), null_mut());
-        }
-        if h.is_null() {
-            false
-        } else {
-            PostMessageW(h, msg, 0, 0) != 0
-        }
-    }
-}
 
 /// Current screen cursor position (physical px) for edge-hover detection.
 pub fn cursor_pos() -> Option<(i32, i32)> {
@@ -349,49 +321,6 @@ mod tests {
                 monitor.device, monitor.work_area, monitor.primary
             );
             assert_eq!(work_area(&monitor.device), Some(monitor.work_area));
-        }
-    }
-
-    #[test]
-    fn posts_to_message_only_windows_used_by_the_tray() {
-        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassExW,
-            UnregisterClassW, MSG, PM_REMOVE, WM_APP, WNDCLASSEXW,
-        };
-        let name = format!("ZrustNotifyCpui.TestPost.{}", std::process::id());
-        let class = wide(&name);
-        unsafe {
-            let instance = GetModuleHandleW(null_mut());
-            let mut wc: WNDCLASSEXW = std::mem::zeroed();
-            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-            wc.lpfnWndProc = Some(DefWindowProcW);
-            wc.hInstance = instance;
-            wc.lpszClassName = class.as_ptr();
-            assert_ne!(RegisterClassExW(&wc), 0);
-            let hwnd = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                class.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                instance,
-                null_mut(),
-            );
-            assert!(!hwnd.is_null());
-            let posted = post_to_window(&name, WM_APP + 100);
-            let mut msg: MSG = std::mem::zeroed();
-            let received = PeekMessageW(&mut msg, hwnd, WM_APP + 100, WM_APP + 100, PM_REMOVE);
-            DestroyWindow(hwnd);
-            UnregisterClassW(class.as_ptr(), instance);
-            assert!(posted, "message-only tray window was not found");
-            assert_ne!(received, 0);
-            assert_eq!(msg.message, WM_APP + 100);
         }
     }
 }

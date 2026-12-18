@@ -1,10 +1,15 @@
-//! CPUI owns the persistent tray icon, menu and event queue. Keep DesktopTray
-//! on the application thread for the lifetime of the background application.
-//! Only the startup balloon uses a bounded, separate Win32 compatibility path:
-//! the pinned cpui-desktop API does not expose balloons or its native HWND.
+//! CPUI owns the tray icon, menu, event queue and the startup system
+//! notification. Keep DesktopTray on the application thread for the lifetime
+//! of the background application. Phase B replaced the Win32
+//! Shell_NotifyIconW balloon (and its temporary second tray icon) with
+//! `cpui_notify::Notifications`: the pinned cpui-desktop API exposes no
+//! balloon or HWND, while CPUI's native notification crate posts a Windows
+//! toast and reports the click back to `App::update`.
 
 use std::cell::Cell;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 use cpui::Bitmap;
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
@@ -13,10 +18,6 @@ use zrust_notify_cpui::conn_status::ConnState;
 
 use crate::app::{AppMsg, Bus};
 use zrust_notify_cpui::tray_text;
-
-#[cfg(windows)]
-#[path = "tray_balloon.rs"]
-mod balloon;
 
 const APP_ID: &str = "com.deeix.zalo-toast";
 const OPEN: &str = "open";
@@ -28,8 +29,14 @@ const QUIT: &str = "quit";
 const CHANGELOG: &str = "changelog";
 
 // notify_connected is called by existing connection handling, not necessarily
-// while borrowing DesktopTray. A weak reference does not extend app lifetime.
-static BALLOON_BUS: OnceLock<std::sync::Mutex<Weak<Bus>>> = OnceLock::new();
+// while borrowing DesktopTray.
+#[cfg(windows)]
+const CONNECTED_NOTIFICATION: &str = "startup-connected";
+
+/// Native notification handle, created once from `App::update` with the app
+/// waker so a click requests a frame. `None` = the service is unavailable.
+#[cfg(windows)]
+static NOTIFICATIONS: OnceLock<Option<cpui_notify::Notifications>> = OnceLock::new();
 
 pub struct DesktopTray {
     tray: Tray,
@@ -65,10 +72,6 @@ pub fn start(bus: Arc<Bus>, initial: ConnState) -> Result<DesktopTray, String> {
     tray.set_tooltip(&merged_tooltip(initial, None));
     let multiple_monitors = crate::winutil::monitors().len() >= 2;
     tray.set_menu(&menu(multiple_monitors, false));
-    *BALLOON_BUS
-        .get_or_init(|| std::sync::Mutex::new(Weak::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::downgrade(&bus);
     Ok(DesktopTray {
         tray,
         bus,
@@ -134,22 +137,61 @@ impl DesktopTray {
     }
 }
 
+/// Creates the native notification service once with the app waker so a click
+/// requests a frame. Call from `App::update`; later calls are no-ops.
+#[cfg(windows)]
+pub fn init_notifications(waker: cpui::Waker) {
+    let _ = NOTIFICATIONS.get_or_init(|| cpui_notify::Notifications::new(crate::APP_TITLE, waker).ok());
+}
+
+#[cfg(windows)]
+pub const CONNECTED_NOTIFICATION_TEXT: &str =
+    "Đã tự kết nối thành công từ .env. Ứng dụng đang chạy nền.";
+
+/// Posts the startup "connected from .env" notice through CPUI's native
+/// system notification (Windows toast). Returns false when the notification
+/// service is unavailable or the notification is refused, so the caller can
+/// surface the failure.
+#[cfg(windows)]
 pub fn notify_connected() -> bool {
-    #[cfg(windows)]
-    {
-        let Some(bus) = BALLOON_BUS.get().and_then(|bus| {
-            bus.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .upgrade()
-        }) else {
-            return false;
-        };
-        return balloon::notify(bus);
+    let Some(Some(notifications)) = NOTIFICATIONS.get() else {
+        return false;
+    };
+    notifications
+        .send(
+            CONNECTED_NOTIFICATION,
+            cpui_notify::Notification::new(crate::APP_TITLE)
+                .body(CONNECTED_NOTIFICATION_TEXT)
+                .show_in_front(true),
+        )
+        .is_ok()
+}
+
+/// Keys of notifications the user clicked since the last call; a clicked
+/// startup notice is removed from the notification center.
+#[cfg(windows)]
+pub fn take_notification_clicks() -> Vec<String> {
+    let Some(Some(notifications)) = NOTIFICATIONS.get() else {
+        return Vec::new();
+    };
+    let clicked = notifications.clicked();
+    for key in &clicked {
+        notifications.remove(key);
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    clicked
+}
+
+#[cfg(not(windows))]
+pub fn init_notifications(_waker: cpui::Waker) {}
+
+#[cfg(not(windows))]
+pub fn notify_connected() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn take_notification_clicks() -> Vec<String> {
+    Vec::new()
 }
 
 /// Map the four connection states to the four icon variants.
