@@ -1,3 +1,13 @@
+## Bubble drag-b — CPUI 0.4.0 (Unreleased, owner duyệt S2/S3 2026-12-18)
+
+- **Pin CPUI**: `rev = e8edd7a956eecd9c3a9337678973c05d7eb5bd41` (tag `v0.4.0`), `Cargo.lock` 0.4.0.
+- **S5 taskbar**: `Options::skip_taskbar(true)` cho bubble, panel `contacts-cpui`, image viewer, changelog, tooltip `contacts-bubble-tip`; popup giữ true, Main giữ false.
+- **Drag/click**: `BubbleView::ui` gọi `ui.drag_window()` khi pressed; CPUI chờ ngưỡng 4 logical px/trục, tự bỏ release khi kéo nên không phát `ContactsBubbleClick`; `self.press` reset khi bắt đầu drag; `ui.set_cursor(Grab/Grabbing)`; frame Dragging giữ palette `0x19191c`/teal α0.75. Sau thả (`take_dropped`): `ui.window_position()` + `ui.window_monitor().work_area` (logical) → `clamp_bubble` 44×44 trong 4 biên → `ui.set_window_position` nếu lệch → ghi một lần `ZRUST_NOTIFY_BUBBLE_POSITIONS` (`BTreeMap<device, {x,y}>`) qua `settings::load/save`; load lại clamp vào work area monitor (mất monitor fallback primary). Thu gọn/Esc/rời 1s/restart dùng vị trí đã lưu.
+- **S2 tooltip cửa sổ riêng** (`contacts-bubble-tip`, 164×28): transparent, click_through, focused(false), skip_taskbar, decorations(false), always_on_top, resizable(false), visible(true); delay 400ms (`TOOLTIP_DELAY_MS`); `bubble_tip_position` chọn phải/trái/trên/dưới rồi clamp 4 biên, không đè bubble; ẩn khi press/drag/leave/Esc/panel mở. Đã bỏ `ui.tooltip` khỏi bubble.
+- **S3 tray**: `merged_tooltip` = `APP_TITLE` cho mọi trạng thái/notification flag. `ConnectionTracker.degraded` chỉ thông tin; `apply_status` mọi `ends_with(STATUS_CONNECTED)` → `LinkPhase::Live`; `resolve`: NeedsLogin/Failed → đỏ, health Down → vàng, Live/Degraded → xanh, login Failed → đỏ, connecting/retrying/pending → vàng, còn lại xám. `set_icon` gọi lại khi state đổi.
+- **Slide**: root container dùng `.translate(slide_x, 0)` (CPUI 0.4.0) thay `Style::offset`, vẫn opacity + 240ms ease-out-cubic.
+- **Test/render**: `cargo test --offline`, `cargo check --offline --target x86_64-pc-windows-gnu --all-targets`; render thật offscreen `results/drag-b-render-2400.png` từ `tests/drag_b_render.rs`. **GUI Windows thật: NOT_VERIFIED.**
+
 # Đặc tả Zalo Toast
 
 ## Tải file đính kèm (file-b, Unreleased — file_dl)

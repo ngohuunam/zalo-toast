@@ -51,12 +51,9 @@ pub fn contacts_item(enabled: bool) -> (&'static str, bool) {
 
 /// Tooltip = tray_text background-run wording (both features) with the short
 /// connection-state label inserted right after the app title.
-fn merged_tooltip(state: ConnState, notifications: Option<bool>) -> String {
-    let base = match notifications {
-        None => tray_text::tooltip(crate::APP_TITLE),
-        Some(enabled) => tray_text::tooltip_notifications(crate::APP_TITLE, enabled),
-    };
-    base.replacen(" — ", &format!(" — {} — ", state.label_vi()), 1)
+fn merged_tooltip(_state: ConnState, _notifications: Option<bool>) -> String {
+    // Owner 2026-12-17 19:21: tray tooltip is version-only (APP_TITLE).
+    crate::APP_TITLE.to_string()
 }
 
 /// Construct on the app thread and retain the result in the application.
@@ -345,22 +342,19 @@ mod tests {
     }
 
     #[test]
-    fn connection_state_maps_to_expected_icon_variant_and_tooltip_text() {
+    fn connection_state_maps_to_expected_icon_variant_and_version_only_tooltip() {
         use crate::app_icon::ConnectionIcon as Icon;
-        for (state, icon, label) in [
-            (ConnState::Connected, Icon::Green, "Đã nối"),
-            (ConnState::Connecting, Icon::Yellow, "Đang nối"),
-            (ConnState::Disconnected, Icon::Red, "Mất nối"),
-            (ConnState::Off, Icon::Gray, "Tắt"),
+        for (state, icon) in [
+            (ConnState::Connected, Icon::Green),
+            (ConnState::Connecting, Icon::Yellow),
+            (ConnState::Disconnected, Icon::Red),
+            (ConnState::Off, Icon::Gray),
         ] {
             assert_eq!(connection_icon(state), icon);
-            let text = merged_tooltip(state, None);
-            assert!(text.contains(label), "{text}");
-            assert!(text.contains("nhấp mở app"), "{text}");
-            assert!(text.contains("bật/tắt chạy nền") && text.contains("rê mép trái khi ẩn để hiện"), "{text}");
-            let off = merged_tooltip(state, Some(false));
-            assert!(off.contains(label) && off.contains("tạm tắt") && off.contains("Ctrl+Shift+M"), "{off}");
-            assert!(off.contains("bật/tắt chạy nền"), "{off}");
+            for notifications in [None, Some(true), Some(false)] {
+                assert_eq!(merged_tooltip(state, notifications), crate::APP_TITLE);
+            }
+            let _ = tray_text::tooltip;
         }
     }
 }

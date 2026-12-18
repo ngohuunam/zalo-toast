@@ -119,12 +119,123 @@ impl MessageBody {
         }
     }
 
+    /// Width of `range` as CPUI 0.4.0's wrap measures a line: the text is split into the
+    /// same UAX #14 break units CPUI uses and each unit is measured on its own (plus CPUI's
+    /// squeeze seam between adjacent full-width punctuation). `FontSystem::measure` is not
+    /// additive for a whole slice containing ZWJ emoji, so measuring a whole prefix here
+    /// disagreed with CPUI's wrap/clamp unit sum and let CPUI rewrap the preview.
     fn width(&self, range: Range<usize>, fonts: &FontSystem, font: Font) -> f32 {
-        let mut width = 0.0;
-        self.runs(range, font, |r, font| {
-            width += fonts.measure(font, &self.text[r])
+        let text = &self.text[range.clone()];
+        let runs = self.style_runs(range, 0, font);
+        Self::measured(text, &runs, fonts)
+    }
+
+    /// Style runs of `range` relative to its start, with `extra` trailing bytes in `font`.
+    fn style_runs(&self, range: Range<usize>, extra: usize, font: Font) -> Vec<(Range<usize>, Font)> {
+        let mut runs = Vec::new();
+        self.runs(range.clone(), font, |r, f| {
+            runs.push((r.start - range.start..r.end - range.start, f))
         });
+        if extra > 0 {
+            let len = range.len();
+            runs.push((len..len + extra, font));
+        }
+        runs
+    }
+
+    fn styled_width(
+        text: &str,
+        runs: &[(Range<usize>, Font)],
+        range: Range<usize>,
+        fonts: &FontSystem,
+    ) -> f32 {
+        let mut width = 0.0;
+        for (run, font) in runs {
+            let lo = run.start.max(range.start);
+            let hi = run.end.min(range.end);
+            if lo < hi {
+                width += fonts.measure(*font, &text[lo..hi]);
+            }
+        }
         width
+    }
+
+    /// Byte ranges of one paragraph's CPUI wrap units: the UAX #14 line-break segmeter CPUI
+    /// 0.4.0 uses in `wrap::breaks` (`LineSegmenter::new_for_non_complex_scripts`), ending
+    /// at the paragraph end.
+    fn units(paragraph: &str) -> Vec<Range<usize>> {
+        use icu_segmenter::options::LineBreakOptions;
+        use icu_segmenter::LineSegmenter;
+        let segmenter = LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default());
+        let mut units = Vec::new();
+        let mut start = 0;
+        for at in segmenter.segment_str(paragraph) {
+            if at > 0 {
+                units.push(start..at);
+                start = at;
+            }
+        }
+        units
+    }
+
+    /// CPUI's prefilter for full-width punctuation that squeezes across a unit seam.
+    fn squeezable(c: char) -> bool {
+        matches!(c as u32,
+            0x2018..=0x201F | 0x3001..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF1F
+            | 0xFF3B..=0xFF3D | 0xFF5B..=0xFF65)
+    }
+
+    /// CPUI `wrap::joint`: how much wider (usually negative) adjacent units `a` and `b` are
+    /// joined than measured apart, for squeezable full-width punctuation only.
+    fn joint_width(
+        text: &str,
+        a: &Range<usize>,
+        b: &Range<usize>,
+        runs: &[(Range<usize>, Font)],
+        fonts: &FontSystem,
+    ) -> f32 {
+        let (Some(p), Some(n)) = (
+            text[a.clone()].chars().next_back(),
+            text[b.clone()].chars().next(),
+        ) else {
+            return 0.0;
+        };
+        if !Self::squeezable(p) || !Self::squeezable(n) {
+            return 0.0;
+        }
+        let (from, to) = (a.end - p.len_utf8(), b.start + n.len_utf8());
+        Self::styled_width(text, runs, from..to, fonts)
+            - Self::styled_width(text, runs, from..a.end, fonts)
+            - Self::styled_width(text, runs, b.start..to, fonts)
+    }
+
+    /// Width of `text` as CPUI 0.4.0's wrap accumulates a line: sum every unit measured on
+    /// its own, plus the squeeze seam between consecutive units.
+    fn measured(text: &str, runs: &[(Range<usize>, Font)], fonts: &FontSystem) -> f32 {
+        let mut width = 0.0;
+        let mut prev: Option<Range<usize>> = None;
+        for unit in Self::units(text) {
+            if let Some(prev) = prev.replace(unit.clone()) {
+                width += Self::joint_width(text, &prev, &unit, runs, fonts);
+            }
+            width += Self::styled_width(text, runs, unit, fonts);
+        }
+        width
+    }
+
+    fn trimmed_end(&self, range: Range<usize>) -> Range<usize> {
+        range.start..range.start + self.text[range].trim_end_matches(' ').len()
+    }
+
+    /// Width of `self.text[range]` plus the literal `...` the preview appends, measured as
+    /// CPUI wraps that final preview line.
+    fn dotted_width(&self, range: Range<usize>, fonts: &FontSystem, font: Font) -> f32 {
+        let slice = &self.text[range.clone()];
+        let mut text = String::with_capacity(slice.len() + 3);
+        text.push_str(slice);
+        text.push_str("...");
+        let runs = self.style_runs(range, 3, font);
+        Self::measured(&text, &runs, fonts)
     }
 
     fn append(&self, range: Range<usize>, out: &mut Self) {
@@ -156,6 +267,9 @@ impl MessageBody {
         let mut preview = Self::default();
         let mut lines = 0;
         let mut base = 0;
+        // Candidates are the shaped text's clusters (never splitting a space/combining-mark
+        // cluster or a ZWJ emoji) and each candidate is measured with `width`, which sums the
+        // same UAX #14 units CPUI 0.4.0's wrap/clamp sums, so CPUI does not rewrap the preview.
         for paragraph in self.text.split('\n') {
             let mut ends = vec![0];
             self.runs(base..base + paragraph.len(), font, |range, font| {
@@ -198,12 +312,10 @@ impl MessageBody {
                 lines += 1;
                 if lines == max_lines && !self.text[base + end..].trim().is_empty() {
                     let mut cut = end;
-                    while self.width(base + start..base + trim_end(cut), fonts, font) + dots > width
+                    while cut > start
+                        && self.dotted_width(base + start..base + trim_end(cut), fonts, font) > width
                     {
                         cut = *ends.iter().rev().find(|&&end| end < cut).unwrap_or(&start);
-                        if cut == start {
-                            break;
-                        }
                     }
                     self.append(base + start..base + trim_end(cut), &mut preview);
                     preview.text.push_str("...");

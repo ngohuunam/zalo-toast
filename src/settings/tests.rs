@@ -233,3 +233,27 @@ fn window_positions_without_w_h_still_parse_for_forward_compat() {
     let entry = loaded.window_positions[r"\\.\DISPLAY1"];
     assert_eq!((entry.x, entry.y, entry.w, entry.h), (5, 6, 0, 0));
 }
+
+#[test]
+fn bubble_positions_roundtrip_preserve_other_keys_and_corrupt_not_overwritten() {
+    let temp = Temp::new();
+    fs::write(temp.path(), "# keep me\nCUSTOM_KEY=value\n").unwrap();
+    let mut original = Settings::default();
+    original.bubble_positions.insert(
+        r"\\.\DISPLAY1".into(),
+        crate::winpos::SavedBubble { x: 640, y: 320 },
+    );
+    original.token = "synthetic-token".into();
+    save(&temp.path(), &original).unwrap();
+    let text = fs::read_to_string(temp.path()).unwrap();
+    assert!(text.contains("ZRUST_NOTIFY_BUBBLE_POSITIONS="));
+    assert!(text.contains("CUSTOM_KEY=value"));
+    let loaded = load(&temp.path()).unwrap().unwrap();
+    assert!(loaded == original);
+    assert_eq!(loaded.bubble_positions[&r"\\.\DISPLAY1".to_string()], crate::winpos::SavedBubble { x: 640, y: 320 });
+    // Corrupt value in .env: load reports an error and save refuses to overwrite.
+    fs::write(temp.path(), "ZRUST_NOTIFY_BUBBLE_POSITIONS=\"not-json\"\n").unwrap();
+    assert!(load(&temp.path()).is_err());
+    assert!(save(&temp.path(), &original).is_err());
+    assert_eq!(fs::read_to_string(temp.path()).unwrap(), "ZRUST_NOTIFY_BUBBLE_POSITIONS=\"not-json\"\n");
+}

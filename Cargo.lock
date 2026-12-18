@@ -582,8 +582,8 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
+version = "0.4.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e8edd7a956eecd9c3a9337678973c05d7eb5bd41#e8edd7a956eecd9c3a9337678973c05d7eb5bd41"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -612,8 +612,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-desktop"
-version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
+version = "0.4.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e8edd7a956eecd9c3a9337678973c05d7eb5bd41#e8edd7a956eecd9c3a9337678973c05d7eb5bd41"
 dependencies = [
  "async-channel",
  "cpui",
@@ -627,13 +627,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
+version = "0.4.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e8edd7a956eecd9c3a9337678973c05d7eb5bd41#e8edd7a956eecd9c3a9337678973c05d7eb5bd41"
 
 [[package]]
 name = "cpui-render"
-version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
+version = "0.4.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e8edd7a956eecd9c3a9337678973c05d7eb5bd41#e8edd7a956eecd9c3a9337678973c05d7eb5bd41"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -667,8 +667,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-test"
-version = "0.3.0"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=e27fd6c021c01d49a60c11f92e34b2ff88deae2d#e27fd6c021c01d49a60c11f92e34b2ff88deae2d"
+version = "0.4.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e8edd7a956eecd9c3a9337678973c05d7eb5bd41#e8edd7a956eecd9c3a9337678973c05d7eb5bd41"
 dependencies = [
  "cpui",
  "cpui-render",
@@ -3648,6 +3648,7 @@ dependencies = [
  "cpui-desktop",
  "cpui-test",
  "embed-resource",
+ "icu_segmenter",
  "image",
  "rustls",
  "serde",

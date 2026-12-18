@@ -200,3 +200,7 @@ Chi tiết: [CHANGELOG.md](CHANGELOG.md).
 - [Kế hoạch message actions](docs/message-actions-plan.md) là tài liệu lịch sử của nhánh UI trước merge; các đoạn nói reaction/quote “chưa triển khai” không phủ định implementation Issue #1 của main. Xem [ghi chú merge](docs/merge-ui-line.md) trước khi dùng làm contract hiện tại.
 
 Tài liệu chi tiết: [SPEC.md](SPEC.md) · [CHANGELOG.md](CHANGELOG.md)
+
+### drag-b (CPUI 0.4.0, Unreleased) — bubble kéo được, tooltip riêng, tray version-only
+
+Bubble Danh bạ kéo được bằng cửa sổ CPUI (`ui.drag_window()`, click thường mở panel / kéo không mở, cursor Grab/Grabbing); thả chuột tự clamp 44×44 vào work area 4 biên và lưu vị trí theo monitor (`ZRUST_NOTIFY_BUBBLE_POSITIONS`, restart/thu gọn/Esc/rời 1s nhớ vị trí đã kéo). Tooltip bubble là cửa sổ CPUI riêng `contacts-bubble-tip` (transparent, click-through, không focus, không taskbar; delay 400ms; clamp 4 biên không đè/cắt; ẩn khi press/drag/leave/Esc/panel mở). Tooltip tray chỉ còn `Zalo Toast v...` (APP_TITLE). Chấm tray 4 màu: xanh live (degraded chỉ thông tin, không ép vàng), vàng connecting/retry/health down, đỏ failed/needs_login, xám off. Bubble/panel/image viewer/changelog/tooltip ẩn khỏi taskbar (`skip_taskbar(true)`); Main và popup giữ như cũ. Panel slide dùng `Container::translate` của CPUI 0.4.0. **GUI Windows thật NOT_VERIFIED.**

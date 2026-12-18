@@ -102,6 +102,9 @@ pub struct ConnectionTracker {
     pub link: LinkPhase,
     pub health: HealthPhase,
     pub login: LoginPhase,
+    /// Informational only (S3): a degraded-bus prefix on STATUS_CONNECTED.
+    /// It never forces the yellow colour; live remains Connected/green.
+    pub degraded: bool,
 }
 
 impl ConnectionTracker {
@@ -113,13 +116,11 @@ impl ConnectionTracker {
     /// Record an engine session status string. Returns true when recognized.
     pub fn apply_status(&mut self, status: &str) -> bool {
         if status.ends_with(STATUS_CONNECTED) {
-            // The engine prefixes STATUS_CONNECTED with the degraded-bus
-            // warning when the node preflight verdict was `degraded`.
-            self.link = if status == STATUS_CONNECTED {
-                LinkPhase::Live
-            } else {
-                LinkPhase::Degraded
-            };
+            // S3 (owner 2026-12-18): degraded-bus warning is informational
+            // only; a live connected status is always Live (green), never
+            // forced yellow.
+            self.degraded = status != STATUS_CONNECTED;
+            self.link = LinkPhase::Live;
             return true;
         }
         if status == STATUS_CONNECTING {
@@ -160,6 +161,7 @@ impl ConnectionTracker {
         self.link = LinkPhase::Connecting;
         self.health = HealthPhase::Unknown;
         self.login = LoginPhase::None;
+        self.degraded = false;
     }
 
     /// Reset everything when no connection exists (startup without config,
@@ -173,13 +175,15 @@ impl ConnectionTracker {
         self.link = LinkPhase::Failed;
         self.health = HealthPhase::Unknown;
         self.login = LoginPhase::None;
+        self.degraded = false;
     }
 
     /// Resolve the four-colour state from the recorded signals.
     ///
-    /// Priority: auth/session failure (red) > node health down (yellow,
-    /// retrying) > degraded stream (yellow) > live stream (green) > login
-    /// failure (red) > in-progress connecting/login (yellow) > off (gray).
+    /// Priority (S3 owner 2026-12-18): auth/session failure (red) > node
+    /// health down (yellow, retrying) > live stream (green; a degraded-bus
+    /// prefix is informational only and never forces yellow) > login failure
+    /// (red) > in-progress connecting/retry/login (yellow) > off (gray).
     pub fn resolve(&self) -> ConnState {
         if self.health == HealthPhase::NeedsLogin || self.link == LinkPhase::Failed {
             return ConnState::Disconnected;
@@ -187,10 +191,7 @@ impl ConnectionTracker {
         if self.health == HealthPhase::Down {
             return ConnState::Connecting;
         }
-        if self.link == LinkPhase::Degraded {
-            return ConnState::Connecting;
-        }
-        if self.link == LinkPhase::Live {
+        if matches!(self.link, LinkPhase::Live | LinkPhase::Degraded) {
             return ConnState::Connected;
         }
         if self.login == LoginPhase::Failed {
@@ -207,18 +208,10 @@ impl ConnectionTracker {
 
 /// Tray tooltip keeps the existing information (click hint / notification
 /// toggle shortcut) and adds the short Vietnamese state label.
-pub fn tray_tooltip(title: &str, state: ConnState, notifications: Option<bool>) -> String {
-    match notifications {
-        None => format!("{title} — {} — nhấp để mở", state.label_vi()),
-        Some(true) => format!(
-            "{title} — {} — thông báo bật — Ctrl+Shift+M",
-            state.label_vi()
-        ),
-        Some(false) => format!(
-            "{title} — {} — thông báo tạm tắt — Ctrl+Shift+M",
-            state.label_vi()
-        ),
-    }
+/// Owner 2026-12-17 19:21: tray tooltip is ONLY the app title/version
+/// (e.g. "Zalo Toast v0.1.36"); no state labels, hints or shortcuts.
+pub fn tray_tooltip(title: &str, _state: ConnState, _notifications: Option<bool>) -> String {
+    title.to_string()
 }
 
 #[cfg(test)]
@@ -260,11 +253,12 @@ mod tests {
         let degraded = format!("Node báo tình trạng luồng tin đang suy giảm. {STATUS_CONNECTED}");
         let mut t = ConnectionTracker::new();
         assert!(t.apply_status(&degraded));
-        assert_eq!(t.link, LinkPhase::Degraded);
-        assert_eq!(t.resolve(), ConnState::Connecting);
+        assert_eq!(t.link, LinkPhase::Live);
+        assert!(t.degraded, "degraded flag kept for information only");
+        assert_eq!(t.resolve(), ConnState::Connected, "S3: degraded stays green");
         // Unknown sentence is not invented into a state.
         assert!(!t.apply_status("Một trạng thái lạ"));
-        assert_eq!(t.link, LinkPhase::Degraded);
+        assert_eq!(t.link, LinkPhase::Live);
     }
 
     #[test]
@@ -335,10 +329,10 @@ mod tests {
         // Live link + health up → green.
         t.health = HealthPhase::Up;
         assert_eq!(t.resolve(), ConnState::Connected);
-        // Live link + degraded warning → yellow.
+        // S3: degraded is informational only, a live link stays green.
         t.health = HealthPhase::Unknown;
         t.link = LinkPhase::Degraded;
-        assert_eq!(t.resolve(), ConnState::Connecting);
+        assert_eq!(t.resolve(), ConnState::Connected);
         // Live link ignores a stale login failure: link still proves live.
         t.link = LinkPhase::Live;
         t.login = LoginPhase::Failed;
@@ -350,22 +344,37 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_keeps_old_information_and_adds_state() {
-        assert_eq!(
-            tray_tooltip("Zalo Toast v0.1.33", ConnState::Connected, None),
-            "Zalo Toast v0.1.33 — Đã nối — nhấp để mở"
-        );
-        assert_eq!(
-            tray_tooltip("Zalo Toast v0.1.33", ConnState::Connecting, Some(true)),
-            "Zalo Toast v0.1.33 — Đang nối — thông báo bật — Ctrl+Shift+M"
-        );
-        assert_eq!(
-            tray_tooltip("Zalo Toast v0.1.33", ConnState::Disconnected, Some(false)),
-            "Zalo Toast v0.1.33 — Mất nối — thông báo tạm tắt — Ctrl+Shift+M"
-        );
-        assert_eq!(
-            tray_tooltip("Zalo Toast v0.1.33", ConnState::Off, None),
-            "Zalo Toast v0.1.33 — Tắt — nhấp để mở"
-        );
+    fn tooltip_is_only_app_title_for_all_states_and_notification_flags() {
+        for state in ConnState::ALL {
+            for notifications in [None, Some(true), Some(false)] {
+                assert_eq!(
+                    tray_tooltip("Zalo Toast v0.1.36", state, notifications),
+                    "Zalo Toast v0.1.36"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tray_state_transition_sequence_gray_yellow_green_yellow_green_red_gray() {
+        let mut t = ConnectionTracker::new();
+        let mut seen = vec![t.resolve()];
+        t.apply_status(STATUS_CONNECTING);
+        seen.push(t.resolve());
+        t.apply_status(STATUS_CONNECTED);
+        seen.push(t.resolve());
+        t.apply_health("down");
+        seen.push(t.resolve());
+        t.apply_health("up");
+        seen.push(t.resolve());
+        t.apply_health("needs_login");
+        seen.push(t.resolve());
+        t.reset_off();
+        seen.push(t.resolve());
+        assert_eq!(seen, vec![
+            ConnState::Off, ConnState::Connecting, ConnState::Connected,
+            ConnState::Connecting, ConnState::Connected,
+            ConnState::Disconnected, ConnState::Off,
+        ]);
     }
 }

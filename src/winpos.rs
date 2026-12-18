@@ -64,6 +64,16 @@ impl SavedWindow {
 /// Persisted map monitor device -> saved window placement.
 pub type WindowPositions = BTreeMap<String, SavedWindow>;
 
+/// Saved Danh bạ bubble top-left (logical px) per monitor device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBubble {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Persisted map monitor device -> saved bubble position (logical px).
+pub type BubblePositions = BTreeMap<String, SavedBubble>;
+
 fn work_size(work: WorkArea) -> (i32, i32) {
     ((work.2 - work.0).max(1), (work.3 - work.1).max(1))
 }

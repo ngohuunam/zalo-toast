@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cards::ToastFilter;
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "ZRUST_NOTIFY_CHANGELOG_SEEN_VERSION",
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
@@ -19,6 +19,7 @@ const KEYS: [&str; 12] = [
     "ZRUST_NOTIFY_CONTACTS_CLOSED",
     "ZRUST_NOTIFY_WINDOW_POSITIONS",
     "ZRUST_NOTIFY_WINDOW_MONITOR",
+    "ZRUST_NOTIFY_BUBBLE_POSITIONS",
 ];
 
 // Deliberately no Debug: credentials must not end up in diagnostics.
@@ -42,6 +43,8 @@ pub struct Settings {
     pub window_positions: crate::winpos::WindowPositions,
     /// Device name of the monitor the main window was last saved on.
     pub window_monitor: String,
+    /// Saved Danh bạ bubble positions per monitor device (logical px).
+    pub bubble_positions: crate::winpos::BubblePositions,
 }
 
 impl Default for Settings {
@@ -59,6 +62,7 @@ impl Default for Settings {
             contacts_closed: false,
             window_positions: Default::default(),
             window_monitor: String::new(),
+            bubble_positions: Default::default(),
         }
     }
 }
@@ -170,6 +174,10 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
                     .map_err(|_| ".env có cấu hình vị trí cửa sổ không hợp lệ; không nạp hoặc ghi đè.")?
             }
             "ZRUST_NOTIFY_WINDOW_MONITOR" => settings.window_monitor = decoded,
+            "ZRUST_NOTIFY_BUBBLE_POSITIONS" => {
+                settings.bubble_positions = serde_json::from_str(&decoded)
+                    .map_err(|_| ".env có cấu hình vị trí bubble không hợp lệ; không nạp hoặc ghi đè.")?
+            }
             _ => unreachable!(),
         }
     }
@@ -225,6 +233,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
     let pins = serde_json::to_string(&settings.pinned_conversations).map_err(|_| "Không mã hóa được cấu hình ghim.")?;
     let filter = serde_json::to_string(&settings.toast_filter).map_err(|_| "Không mã hóa được cấu hình lọc.")?;
     let window_positions = serde_json::to_string(&settings.window_positions).map_err(|_| "Không mã hóa được vị trí cửa sổ.")?;
+    let bubble_positions = serde_json::to_string(&settings.bubble_positions).map_err(|_| "Không mã hóa được vị trí bubble.")?;
     for (key, value) in KEYS.iter().zip([
         settings.changelog_seen_version.as_str(),
         settings.node_url.as_str(),
@@ -238,6 +247,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         contacts_closed.as_str(),
         window_positions.as_str(),
         settings.window_monitor.as_str(),
+        bubble_positions.as_str(),
     ]) {
         output.push_str(&format!("{}={}\n", key, quoted(value)));
     }

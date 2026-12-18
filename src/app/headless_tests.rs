@@ -363,9 +363,15 @@ fn headless_rule21_inline_thumbnail_adds_only_decoded_slot() {
     for _ in 0..4 {
         h.frame();
     }
-    assert!((h.app.height - before - 56.0).abs() < 0.1);
+    // Owner-approved behaviour since e1b943d ("Ảnh thu nhỏ thay cả [Ảnh] và nút
+    // tải"): the decoded 56px thumbnail replaces the 22px "[Ảnh] … ↓" line, so
+    // card height goes 22 -> 56, not 22 + 56. The 2x1 decoded bitmap differs
+    // from the 800x600 media on purpose: decoded dimensions may not resize the
+    // slot (same contract as img_c_native_bitmap_replaces_placeholder_with_thumbnail).
+    assert!((h.app.height - 56.0).abs() < 0.1);
+    assert!(h.find(ToastRole::Button, "↓").is_none());
     let image = h.get(ToastRole::Image, "Ảnh — bấm để xem lớn").rect();
-    assert!(image.w > 0.0 && image.h > 0.0 && image.h == 56.0 && image.y >= arrow.y + arrow.h);
+    assert!(image.w > 0.0 && image.h == 56.0 && image.y >= 0.0 && (image.y - arrow.y).abs() < 0.1);
     TOAST_IMAGES.with(|images| {
         images.borrow_mut().bitmaps.remove(&media.thumb);
     });

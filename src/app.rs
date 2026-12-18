@@ -429,8 +429,14 @@ fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media, owner: S
         ((right - left) as f32 / scale, (bottom - top) as f32 / scale)
     }).unwrap_or((1280.0, 960.0));
     let size = zrust_notify_cpui::image_viewer::window_size(dimensions, viewport);
-    ui.open_window(image_window(), Options::new("Xem ảnh — Esc để đóng")
-        .size(size.0, size.1).min_size(120.0, 90.0).appearance(Appearance::Dark));
+    ui.open_window(image_window(), image_viewer_options(size));
+}
+
+fn image_viewer_options(size: (f32, f32)) -> Options {
+    Options::new("Xem ảnh — Esc để đóng")
+        .size(size.0, size.1).min_size(120.0, 90.0)
+        .skip_taskbar(true)
+        .appearance(Appearance::Dark)
 }
 
 fn image_viewer_ui(ui: &mut Ui<'_>) {
@@ -486,6 +492,7 @@ fn changelog_options() -> Options {
     Options::new("Nhật ký thay đổi — Zalo Toast")
         .size(720.0, 760.0)
         .min_size(430.0, 420.0)
+        .skip_taskbar(true)
         .appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme())
 }
@@ -917,6 +924,12 @@ pub struct NotifyApp {
     /// Saved main-window placements per monitor device + last monitor.
     window_positions: winpos::WindowPositions,
     window_monitor: String,
+    /// Saved Danh bạ bubble positions per monitor device (logical px).
+    bubble_positions: crate::contacts_bubble::BubblePositions,
+    /// Separate bubble tooltip window (S2): open flag + 400ms hover gate.
+    bubble_tip_open: bool,
+    bubble_tip_want: bool,
+    bubble_hover_since: Option<i64>,
     /// Last logical outer position/content size seen for Window::MAIN.
     main_last_rect: Option<winpos::Placement>,
     auto_connect: bool,
@@ -1098,6 +1111,7 @@ impl NotifyApp {
             changelog_seen_version: self.changelog_seen.clone(),
             window_positions: self.window_positions.clone(),
             window_monitor: self.window_monitor.clone(),
+            bubble_positions: self.bubble_positions.clone(),
         }
     }
 
@@ -1117,6 +1131,7 @@ impl NotifyApp {
         self.changelog_seen = settings.changelog_seen_version.clone();
         self.window_positions = settings.window_positions;
         self.window_monitor = settings.window_monitor;
+        self.bubble_positions = settings.bubble_positions;
     }
 
     /// Publish the panel mode + selected monitor to the edge watcher thread.
@@ -1246,7 +1261,7 @@ impl NotifyApp {
         match transition.effect {
             Effect::ShowBubble => {
                 // Bubble hiện ngay (startup persist bật / bật tray); panel không mở.
-                app.open_window(bubble_window(), bubble_options(&self.monitor));
+                app.open_window(bubble_window(), bubble_options(&self.monitor, &self.bubble_positions));
                 self.contacts_open_check = false;
                 self.contacts_deferred_window = None;
                 self.contacts_slide.snap(0.0);
@@ -1254,6 +1269,10 @@ impl NotifyApp {
             Effect::Open => {
                 // Bấm bubble: bubble ẩn, panel slide-in + load.
                 app.close_window(bubble_window());
+                app.close_window(bubble_tip_window());
+                self.bubble_tip_open = false;
+                self.bubble_tip_want = false;
+                self.bubble_hover_since = None;
                 app.open_window(contacts_window(), contacts_options(&self.monitor));
                 self.contacts_open_check = true;
                 self.bus.push(AppMsg::ContactsOpenCheck);
@@ -1269,8 +1288,9 @@ impl NotifyApp {
                 }
             }
             Effect::Collapse => {
-                // Thu gọn / Esc / rời chuột 1s: panel ẩn dần, bubble hiện lại.
-                app.open_window(bubble_window(), bubble_options(&self.monitor));
+                // Thu gọn / Esc / rời chuột 1s: panel ẩn dần, bubble hiện lại
+                // đúng vị trí đã kéo (persisted per monitor).
+                app.open_window(bubble_window(), bubble_options(&self.monitor, &self.bubble_positions));
                 self.contacts_open_check = false;
                 if animate {
                     self.contacts_slide.request(0.0);
@@ -1284,6 +1304,9 @@ impl NotifyApp {
             Effect::Close => {
                 // × / tắt tray: tắt hẳn panel + bubble, ✓ mất, persist closed.
                 app.close_window(bubble_window());
+                app.close_window(bubble_tip_window());
+                self.bubble_tip_open = false;
+                self.bubble_tip_want = false;
                 self.contacts_open_check = false;
                 if animate {
                     self.contacts_slide.request(0.0);
@@ -1680,11 +1703,10 @@ impl NotifyApp {
             let generation = self.epoch;
             let started = {
                 let mut dir = self.contacts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if keep_rows {
-                    dir.start_reload_first_page(generation, &self.account)
-                } else {
-                    dir.start_load(generation, &self.account)
-                }
+                // No session means no page fetch can refill rows; keep
+                // existing node rows visible with the NotConnected error
+                // instead of wiping them on every panel open (drag-j).
+                dir.start_reload_first_page(generation, &self.account)
             };
             if !started {
                 // A load is already in flight: leave its state intact.
@@ -2283,6 +2305,10 @@ impl App for NotifyApp {
             self.contacts_ui(ui);
             return;
         }
+        if ui.window() == bubble_tip_window() {
+            self.bubble_tip_ui(ui);
+            return;
+        }
         if ui.window() == bubble_window() {
             self.bubble_ui_at(ui, wall_now_ms());
             return;
@@ -2303,17 +2329,54 @@ fn contacts_window() -> Window { Window::named("contacts-cpui") }
 
 fn bubble_window() -> Window { Window::named("contacts-bubble") }
 
+fn bubble_tip_window() -> Window { Window::named("contacts-bubble-tip") }
+
+/// Saved bubble position per monitor (logical px), clamped to that monitor's
+/// work area; missing entry keeps the default left-dock position. A saved
+/// monitor that disappeared falls back to the primary work area.
+fn bubble_saved_position(monitor: &str, positions: &crate::contacts_bubble::BubblePositions) -> (f32, f32) {
+    use crate::contacts_bubble::{bubble_position_for, clamp_bubble};
+    let scale = winutil::system_scale_factor();
+    let fallback_area = winutil::monitors().into_iter().next().map(|m| m.work_area).unwrap_or((0, 0, 1920, 1080));
+    let area = winutil::work_area(monitor).unwrap_or(fallback_area);
+    let work = winpos::logical_work_area(area, scale);
+    match positions.get(monitor) {
+        Some(saved) => clamp_bubble(work, saved.x as f32, saved.y as f32),
+        None => bubble_position_for(area, scale),
+    }
+}
+
 /// Danh bạ bubble: CPUI window 44x44 (phương án A, vuông r=8), mép trái giữa
 /// dọc work area của monitor đang chọn (logical px, clamp trong work area).
-fn bubble_options(monitor: &str) -> Options {
-    use crate::contacts_bubble::{BUBBLE_SIZE, bubble_position_for};
-    let area = winutil::work_area(monitor).unwrap_or((0, 0, 1920, 1080));
-    let (x, y) = bubble_position_for(area, winutil::system_scale_factor());
+/// `skip_taskbar(true)` keeps it out of the taskbar (S5).
+fn bubble_options(monitor: &str, positions: &crate::contacts_bubble::BubblePositions) -> Options {
+    use crate::contacts_bubble::BUBBLE_SIZE;
+    let (x, y) = bubble_saved_position(monitor, positions);
     Options::new("Danh bạ")
         .size(BUBBLE_SIZE, BUBBLE_SIZE)
         .position(x, y)
         .resizable(false)
         .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .appearance(Appearance::Dark)
+        .themes(dark_theme(), dark_theme())
+        .visible(true)
+}
+
+/// Separate bubble tooltip window (S2): transparent, click-through, no focus,
+/// no taskbar button, no decorations; positioned by `bubble_tip_position`.
+fn bubble_tip_options(x: f32, y: f32) -> Options {
+    use crate::contacts_bubble::{BUBBLE_TIP_H, BUBBLE_TIP_W};
+    Options::new("Danh bạ — trợ giúp")
+        .size(BUBBLE_TIP_W, BUBBLE_TIP_H)
+        .position(x, y)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .click_through(true)
+        .focused(false)
+        .skip_taskbar(true)
         .always_on_top(true)
         .appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme())
@@ -2338,17 +2401,119 @@ fn contacts_options_with(monitor: &str, visible: bool) -> Options {
     let work = winpos::logical_work_area(area, winutil::system_scale_factor());
     Options::new("Danh bạ").size(360, 720)
         .position(work.0 as f32, work.1 as f32).resizable(false).decorations(false)
-        .always_on_top(true).appearance(Appearance::Dark)
+        .always_on_top(true).skip_taskbar(true).appearance(Appearance::Dark)
         .themes(dark_theme(), dark_theme())
         .visible(visible)
 }
 
 impl NotifyApp {
+    fn bubble_work_area(&self) -> Option<(i32, i32, i32, i32)> {
+        winutil::work_area(&self.monitor)
+            .map(|area| winpos::logical_work_area(area, winutil::system_scale_factor()))
+    }
+
+    fn bubble_tip_pos_for(&self, ui: &Ui<'_>) -> Option<(f32, f32)> {
+        let bubble = ui.window_position().or_else(|| {
+            self.bubble_positions.get(&self.monitor).map(|s| (s.x as f32, s.y as f32))
+        })?;
+        let work = ui.window_monitor().map(|m| (
+            m.work_area.x.round() as i32,
+            m.work_area.y.round() as i32,
+            (m.work_area.x + m.work_area.w).round() as i32,
+            (m.work_area.y + m.work_area.h).round() as i32,
+        )).or_else(|| self.bubble_work_area())?;
+        Some(crate::contacts_bubble::bubble_tip_position(bubble, work))
+    }
+
+    fn persist_bubble_position(&mut self, x: f32, y: f32) {
+        let monitors = winutil::monitors();
+        let scale = winutil::system_scale_factor();
+        let cx = x.round() as i32 + (crate::contacts_bubble::BUBBLE_SIZE as i32) / 2;
+        let cy = y.round() as i32 + (crate::contacts_bubble::BUBBLE_SIZE as i32) / 2;
+        let device = monitors.iter()
+            .find(|m| winpos::work_area_contains(winpos::logical_work_area(m.work_area, scale), cx, cy))
+            .map(|m| m.device.clone())
+            .or_else(|| (!self.monitor.is_empty()).then(|| self.monitor.clone()));
+        let Some(device) = device else { return; };
+        let saved = crate::contacts_bubble::SavedBubble { x: x.round() as i32, y: y.round() as i32 };
+        if self.bubble_positions.get(&device) == Some(&saved) { return; }
+        self.bubble_positions.insert(device, saved);
+        let Some(path) = self.env_path.clone() else { return; };
+        let result = (|| -> Result<(), &'static str> {
+            let mut stored = settings::load(&path)?.unwrap_or_default();
+            stored.bubble_positions = self.bubble_positions.clone();
+            settings::save(&path, &stored)
+        })();
+        if let Err(error) = result {
+            let message = format!("Không lưu được vị trí bubble: {error}");
+            self.settings_status = message.clone();
+            self.status = message;
+        }
+    }
+
     fn bubble_ui_at(&mut self, ui: &mut Ui<'_>, now: i64) {
-        if self.contacts_bubble_view.ui(ui, now) {
+        use crate::contacts_bubble::{TOOLTIP_DELAY_MS, clamp_bubble};
+        let clicked = self.contacts_bubble_view.ui(ui, now);
+        if clicked {
             self.bus.push(AppMsg::ContactsBubbleClick);
         }
+        if self.contacts_bubble_view.take_dropped() {
+            if let Some((wx, wy)) = ui.window_position() {
+                let work = ui.window_monitor().map(|m| (
+                    m.work_area.x.round() as i32,
+                    m.work_area.y.round() as i32,
+                    (m.work_area.x + m.work_area.w).round() as i32,
+                    (m.work_area.y + m.work_area.h).round() as i32,
+                )).or_else(|| self.bubble_work_area());
+                if let Some(work) = work {
+                    let (x, y) = clamp_bubble(work, wx, wy);
+                    if (x - wx).abs() > 0.5 || (y - wy).abs() > 0.5 {
+                        ui.set_window_position(x, y);
+                    }
+                    self.persist_bubble_position(x, y);
+                }
+            }
+        }
+        let escape = ui.input().keys.contains(&cpui::Key::Escape);
+        let hover_ready = self.contacts_bubble_view.hovering()
+            && !self.contacts_bubble_view.busy()
+            && !ui.input().down
+            && !clicked
+            && self.contacts_panel_state.mode() != crate::contacts_panel_state::Mode::Open;
+        if !hover_ready || escape {
+            self.bubble_hover_since = None;
+            self.bubble_tip_want = false;
+        } else {
+            let since = *self.bubble_hover_since.get_or_insert(now);
+            let elapsed = now.saturating_sub(since);
+            if elapsed >= TOOLTIP_DELAY_MS {
+                self.bubble_tip_want = true;
+                if !self.bubble_tip_open {
+                    if let Some((x, y)) = self.bubble_tip_pos_for(ui) {
+                        ui.open_window(bubble_tip_window(), bubble_tip_options(x, y));
+                        self.bubble_tip_open = true;
+                    }
+                }
+            } else {
+                self.bubble_tip_want = false;
+                ui.request_repaint_after(Duration::from_millis((TOOLTIP_DELAY_MS - elapsed).max(16) as u64));
+            }
+        }
+        if self.bubble_tip_open && !self.bubble_tip_want {
+            ui.request_repaint_after(Duration::from_millis(16));
+        }
         ui.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn bubble_tip_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.bubble_tip_want || ui.input().keys.contains(&cpui::Key::Escape) || ui.input().pressed {
+            self.bubble_tip_want = false;
+            self.bubble_tip_open = false;
+            ui.close_window();
+            return;
+        }
+        crate::contacts_bubble::bubble_tip_ui(ui);
+        ui.request_repaint_after(Duration::from_millis(40));
     }
 
     fn contacts_ui(&mut self, ui: &mut Ui<'_>) {
@@ -2453,9 +2618,9 @@ impl NotifyApp {
             cpui::Style::column()
                 .w(360)
                 .h(720)
-                .opacity(if motion { slide_progress } else { 1.0 })
-                .offset(slide_x, 0.0),
+                .opacity(if motion { slide_progress } else { 1.0 }),
         )
+        .translate(slide_x, 0.0)
         .children(|ui| {
             self.contacts_view.ui(ui, &view, total, now);
         });
@@ -4986,7 +5151,11 @@ fn grow_icon_button(
 fn header_metadata(ui: &mut Ui<'_>, text: &str) {
     let theme = ui.theme();
     let font = cpui::Font::ui(theme.font_size * theme.text_scale);
-    let width = ui.font_system().measure(font, text).ceil() + 1.0;
+    // ceil() already leaves sub-pixel slack. At narrow popup widths the header
+    // budget (title ellipsis 12 + two metadata labels + four 20px controls +
+    // gaps) otherwise overflows the row and pushes ✕ past the card: the extra
+    // +1 per label cost 2px at width 190.
+    let width = ui.font_system().measure(font, text).ceil();
     ui.text(text).muted().w(width).truncate();
 }
 
@@ -5072,6 +5241,7 @@ mod tests {
     include!("app/rd_b_tests.rs");
     #[cfg(not(windows))]
     include!("app/headless_tests.rs");
+    include!("app/drag_b_tests.rs");
 }
 
 // ---------------------------------------------------------------------------
@@ -5227,6 +5397,10 @@ pub fn run() {
         monitor: String::new(),
         window_positions: Default::default(),
         window_monitor: String::new(),
+        bubble_positions: Default::default(),
+        bubble_tip_open: false,
+        bubble_tip_want: false,
+        bubble_hover_since: None,
         main_last_rect: None,
         auto_connect: false,
         auto_connect_epoch: None,

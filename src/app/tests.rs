@@ -1732,6 +1732,10 @@ fn popup() -> Popup {
         contacts: Arc::default(),
         contacts_view: Default::default(),
         contacts_bubble_view: Default::default(),
+        bubble_positions: Default::default(),
+        bubble_tip_open: false,
+        bubble_tip_want: false,
+        bubble_hover_since: None,
         contacts_panel_state: Default::default(),
         contacts_slide: Default::default(),
         contacts_motion_enabled: true,
@@ -2636,6 +2640,13 @@ fn popup_creation_options_already_anchor_the_hidden_window() {
 fn first_popup_paint_waits_for_native_position_and_size() {
     for (scale, motion) in [(1.0, false), (1.25, true), (2.0, false)] {
         let mut app = popup();
+        // The offscreen harness resolves a work area only for the opt-in fake
+        // display; the real Windows helper falls back to the primary monitor.
+        // This test checks native placement/click-through before the first paint.
+        #[cfg(not(windows))]
+        {
+            app.0.monitor = winutil::OFFSCREEN_MONITOR.into();
+        }
         app.0.popup_mgr.show_demo();
         let mut theme = dark_theme();
         theme.motion = if motion { 1.0 } else { 0.0 };
@@ -5876,6 +5887,13 @@ fn dismiss_all_hover_paints_every_toast_bright_then_restores_and_does_not_busy_l
             now: start,
             motion,
         };
+        // The offscreen harness resolves a work area only for the opt-in
+        // fake display; the real Windows helper falls back to the primary
+        // monitor. This test checks the dimmed/hover width resize.
+        #[cfg(not(windows))]
+        {
+            app.app.monitor = winutil::OFFSCREEN_MONITOR.into();
+        }
         app.app.popup_mgr.add(message("bulk body"));
         app.app.popup_mgr.add(message("second bulk body"));
         let mut context = Context::new(dark_theme());
