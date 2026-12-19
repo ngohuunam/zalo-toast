@@ -1412,6 +1412,94 @@ fn fetch_conversations_paginates_and_maps_404_to_endpoint_missing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn fetch_conversations_falls_back_to_legacy_route_on_404_and_501() {
+    for status in [404u16, 501u16] {
+        let handler: Handler = Arc::new(move |rec: &Recorded, s: &mut TcpStream| {
+            if rec.target.contains("/v1/accounts/") {
+                respond_json(
+                    s,
+                    status,
+                    r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"route không tồn tại"}}"#,
+                );
+            } else if rec.target.contains("/v1/conversations?account=work") {
+                respond_json(
+                    s,
+                    200,
+                    r#"{"ok":true,"data":{"conversations":[
+                        {"conv_id":"g1","is_group":true,"last_text":"Xin chào","last_ts":1797656504874,"num_msg":12,"title":"Nhóm Dự án"},
+                        {"conv_id":"u1","is_group":false,"last_text":"","last_ts":1797656000000,"num_msg":3,"title":"Lan Ngọc"}
+                    ]}}"#,
+                );
+            } else {
+                respond_json(s, 500, r#"{"ok":false,"error":{"code":"BAD","message":"unexpected"}}"#);
+            }
+        });
+        let server = start_server(handler);
+        let s = test_session_opts(
+            Options {
+                node_url: server.url.clone(),
+                token: TOKEN.to_string(),
+                account: "work".into(),
+                thread: String::new(),
+                trust_private_http: false,
+            },
+            &temp_dir("contacts-fallback"),
+        );
+        let p = s.fetch_conversations(None).expect("legacy fallback page");
+        assert_eq!(p.next_cursor, None);
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.items[0].name, "Nhóm Dự án");
+        assert!(p.items[0].is_group);
+        assert_eq!(p.items[0].last_text.as_deref(), Some("Xin chào"));
+        assert_eq!(p.items[0].last_ts, Some(1797656504874));
+        assert_eq!(p.items[0].can_reply, None);
+        assert_eq!(p.items[0].avatar_url, None);
+        assert_eq!(p.items[0].unread_count, None);
+        assert_eq!(p.items[1].conv_id, "u1");
+        assert_eq!(p.items[1].name, "Lan Ngọc");
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "new route tried first, then legacy once");
+        assert!(reqs[0].target.contains("/v1/accounts/work/conversations"), "{}", reqs[0].target);
+        assert!(
+            reqs[1].target.contains("/v1/conversations?account=work"),
+            "legacy target: {}",
+            reqs[1].target
+        );
+        assert!(reqs
+            .iter()
+            .all(|r| r.header("Authorization") == Some(format!("Bearer {TOKEN}").as_str())));
+    }
+    // Both routes missing -> the error still surfaces as 404 (EndpointMissing).
+    let both_missing: Handler = Arc::new(|_rec: &Recorded, s: &mut TcpStream| {
+        respond_json(
+            s,
+            404,
+            r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"route không tồn tại"}}"#,
+        );
+    });
+    let server = start_server(both_missing);
+    let s = test_session_opts(
+        Options {
+            node_url: server.url.clone(),
+            token: TOKEN.to_string(),
+            account: "work".into(),
+            thread: String::new(),
+            trust_private_http: false,
+        },
+        &temp_dir("contacts-fallback-404"),
+    );
+    let err = s.fetch_conversations(None).expect_err("both routes 404 must error");
+    assert_eq!(err.status, 404);
+    assert_eq!(
+        crate::contacts::classify_fetch_error(err.status, &err.code, err.transient),
+        crate::contacts::LoadErrorKind::EndpointMissing
+    );
+    let reqs = server.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "new route, then legacy fallback");
+    drop(reqs);
+}
+
 fn test_session(node_url: &str, dir: &Path) -> Session {
     test_session_opts(
         Options {

@@ -305,6 +305,62 @@ impl NodePage {
             next_cursor,
         })
     }
+
+    /// Parse the legacy directory route `GET /v1/conversations?account={account}`
+    /// (pre-pagination shape, one un-paginated page):
+    /// `data.conversations[] = {conv_id, is_group, last_text, last_ts, title}`.
+    /// Maps onto the same [`NodeConversation`] model: `title -> name`,
+    /// `is_group -> is_group`, `last_text/last_ts -> last_message`;
+    /// `can_reply`/`avatar_url`/`unread_count` stay `None` (never invented).
+    /// `next_cursor = None` because the legacy route has no pagination.
+    pub fn parse_legacy(data: &Value) -> Result<NodePage, String> {
+        let rows = data
+            .get("conversations")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "legacy conversations list has no conversations array".to_string())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for item in rows {
+            let Some(conv_id) = item.get("conv_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if conv_id.trim().is_empty() {
+                continue;
+            }
+            let is_group = item.get("is_group").and_then(|v| v.as_bool()).unwrap_or(false);
+            let name = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(conv_id)
+                .to_string();
+            let last_text = item
+                .get("last_text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let last_ts = item.get("last_ts").and_then(|v| match v {
+                Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            });
+            out.push(NodeConversation {
+                conv_id: conv_id.to_string(),
+                is_group,
+                name,
+                // Legacy rows carry no advisory/avatar/unread: unknown stays None.
+                avatar_url: None,
+                can_reply: None,
+                last_text,
+                last_ts,
+                unread_count: None,
+            });
+        }
+        Ok(NodePage {
+            items: out,
+            next_cursor: None,
+        })
+    }
 }
 
 /// Why a node-directory fetch failed. `EndpointMissing` (HTTP 404/501)
@@ -516,15 +572,27 @@ impl Directory {
             LoadState::Loading => "Đang tải danh bạ…".into(),
             LoadState::Loaded => String::new(),
             LoadState::Empty => "Danh bạ trống".into(),
-            LoadState::Failed(LoadErrorKind::EndpointMissing) => {
-                "Node chưa có danh bạ — bấm Thử lại để tải lại".into()
-            }
-            LoadState::Failed(LoadErrorKind::NotConnected) => "Chưa kết nối node".into(),
-            LoadState::Failed(LoadErrorKind::Network) => {
-                "Không tới được node — bấm Thử lại để tải lại".into()
-            }
-            LoadState::Failed(LoadErrorKind::Other { .. }) => {
-                "Lỗi tải danh bạ — bấm Thử lại để tải lại".into()
+            LoadState::Failed(kind) => {
+                // Rows already on screen (SSE recent or node pages): never tell
+                // the user the node has no directory while a list is visible.
+                let shown = self.search("").len();
+                if shown > 0 {
+                    return format!(
+                        "{shown} hội thoại — chưa tải đủ · Thử lại"
+                    );
+                }
+                match kind {
+                    LoadErrorKind::EndpointMissing => {
+                        "Node chưa có danh bạ — bấm Thử lại để tải lại".into()
+                    }
+                    LoadErrorKind::NotConnected => "Chưa kết nối node".into(),
+                    LoadErrorKind::Network => {
+                        "Không tới được node — bấm Thử lại để tải lại".into()
+                    }
+                    LoadErrorKind::Other { .. } => {
+                        "Lỗi tải danh bạ — bấm Thử lại để tải lại".into()
+                    }
+                }
             }
         }
     }
@@ -1100,7 +1168,11 @@ mod tests {
             dir.load_state(),
             &LoadState::Failed(LoadErrorKind::EndpointMissing)
         );
-        assert!(dir.load_status_line().contains("chưa có"));
+        // page-a: a visible SSE row keeps the footer honest — it must NOT say
+        // the node has no directory while a row is on screen.
+        let line = dir.load_status_line();
+        assert!(!line.contains("chưa có"), "line: {line}");
+        assert!(line.contains('1') && line.contains("chưa tải đủ"), "line: {line}");
         assert_eq!(dir.search("").len(), 1);
 
         // Retry starts over from the first page.
@@ -1323,5 +1395,127 @@ mod tests {
         assert_eq!(dir.load_state(), &LoadState::Failed(LoadErrorKind::Network));
         assert!(dir.page_failed());
         assert_eq!(dir.search("").len(), 1, "failed reload keeps the SSE row");
+    }
+
+    #[test]
+    fn legacy_shape_maps_to_directory_model_without_inventing_fields() {
+        let legacy = serde_json::json!({
+            "conversations": [
+                {"conv_id": "g1", "is_group": true, "last_text": "Xin chào", "last_ts": 1797656504874i64, "num_msg": 12, "title": "Nhóm Dự án"},
+                {"conv_id": "u1", "is_group": false, "last_text": "", "last_ts": 1797656000000i64, "num_msg": 3, "title": "Lan Ngọc"},
+                {"conv_id": "  ", "is_group": false, "title": "bỏ"},
+                {"is_group": false, "title": "thiếu id"}
+            ]
+        });
+        let p = NodePage::parse_legacy(&legacy).expect("legacy page");
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.next_cursor, None);
+        assert_eq!(p.items[0].conv_id, "g1");
+        assert_eq!(p.items[0].name, "Nhóm Dự án");
+        assert!(p.items[0].is_group);
+        assert_eq!(p.items[0].last_text.as_deref(), Some("Xin chào"));
+        assert_eq!(p.items[0].last_ts, Some(1797656504874));
+        assert_eq!(p.items[0].can_reply, None, "legacy never grants reply");
+        assert_eq!(p.items[0].avatar_url, None);
+        assert_eq!(p.items[0].unread_count, None);
+        assert_eq!(p.items[1].name, "Lan Ngọc");
+        assert!(!p.items[1].is_group);
+        assert_eq!(p.items[1].last_text, None, "empty last_text stays unknown");
+        assert!(NodePage::parse_legacy(&serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn legacy_fallback_page_dedupes_against_sse_and_applies_like_main_route() {
+        let mut dir = Directory::default();
+        let mut sse = message("huunam", "g1", "Tên SSE", true);
+        sse.text = "tin mới".into();
+        dir.observe(&sse);
+        dir.observe(&message("huunam", "g2", "Nhóm khác", true));
+        assert!(dir.start_load(4, "huunam"));
+        let legacy = serde_json::json!({
+            "conversations": [
+                {"conv_id": "g1", "is_group": true, "last_text": "cũ", "last_ts": 1i64, "title": "Tên node"},
+                {"conv_id": "u9", "is_group": false, "last_text": "hi", "last_ts": 5i64, "title": "Người mới"},
+                {"conv_id": "u9", "is_group": false, "last_text": "trùng", "last_ts": 6i64, "title": "Trùng trong trang"}
+            ]
+        });
+        let p = NodePage::parse_legacy(&legacy).unwrap();
+        assert!(dir.apply_page(4, "huunam", p.clone()));
+        // Re-applying the same page never duplicates (dedupe in apply_page).
+        assert!(dir.start_reload_first_page(4, "huunam"));
+        assert!(dir.apply_page(4, "huunam", p));
+        let rows = dir.search("");
+        assert_eq!(rows.len(), 3, "g1, g2 (SSE) + u9 (one, deduped)");
+        assert!(!dir.has_more(), "legacy is one page, no next cursor");
+        assert_eq!(dir.load_state(), &LoadState::Loaded);
+        let g1 = rows.iter().find(|c| c.conversation_id == "g1").unwrap();
+        assert_eq!(g1.name, "Tên SSE", "SSE metadata wins on collision");
+        assert_eq!(g1.last_text.as_deref(), Some("tin mới"));
+        let u9 = rows.iter().find(|c| c.conversation_id == "u9").unwrap();
+        assert_eq!(u9.name, "Người mới");
+        assert_eq!(u9.can_reply, None);
+        assert_eq!(u9.avatar_url, None);
+        assert_eq!(u9.unread_count, None);
+        assert_eq!(u9.account, "huunam");
+    }
+
+    #[test]
+    fn footer_is_honest_for_rows_plus_error_empty_loading_and_last_page() {
+        // 9 SSE rows + failed page: footer must not say the node has no directory.
+        let mut dir = Directory::default();
+        for i in 0..9 {
+            dir.observe(&message("huunam", &format!("c{i}"), &format!("Bạn {i}"), false));
+        }
+        assert!(dir.start_load(1, "huunam"));
+        assert!(dir.fail_load(1, "huunam", LoadErrorKind::EndpointMissing));
+        let line = dir.load_status_line();
+        assert!(!line.contains("Node chưa có danh bạ"), "line: {line}");
+        assert!(line.contains('9'), "shows visible count: {line}");
+        assert!(line.contains("chưa tải đủ"), "says partial: {line}");
+        assert!(line.contains("Thử lại"), "offers retry: {line}");
+        assert!(dir.page_failed());
+        assert_eq!(dir.search("").len(), 9);
+        // 0 rows + EndpointMissing keeps the explicit message (real empty+error).
+        let mut empty_failed = Directory::default();
+        assert!(empty_failed.start_load(1, "huunam"));
+        assert!(empty_failed.fail_load(1, "huunam", LoadErrorKind::EndpointMissing));
+        assert!(empty_failed.load_status_line().contains("Node chưa có danh bạ"));
+        assert_eq!(empty_failed.empty_kind(), Some(EmptyKind::Failed(LoadErrorKind::EndpointMissing)));
+        // Loading / loaded / last page / loaded-empty.
+        let mut loading = Directory::default();
+        assert!(loading.start_load(1, "huunam"));
+        assert_eq!(loading.load_status_line(), "Đang tải danh bạ…");
+        assert!(loading.apply_page(1, "huunam", page(serde_json::json!({
+            "items": [{"conv_id": "a", "thread": "user", "name": "A"}],
+            "next_cursor": null
+        }))));
+        assert!(!loading.has_more(), "last page reached");
+        assert_eq!(loading.load_state(), &LoadState::Loaded);
+        assert_eq!(loading.load_status_line(), "");
+        let mut empty = Directory::default();
+        assert!(empty.start_load(1, "huunam"));
+        assert!(empty.apply_page(1, "huunam", page(serde_json::json!({"items": [], "next_cursor": null}))));
+        assert_eq!(empty.load_status_line(), "Danh bạ trống");
+    }
+
+    #[test]
+    fn pagination_two_cursor_pages_stop_at_last_and_keep_order() {
+        let mut dir = Directory::default();
+        assert!(dir.start_load(2, "huunam"));
+        assert!(dir.apply_page(2, "huunam", page(serde_json::json!({
+            "items": [{"conv_id": "a", "thread": "user", "name": "A"}, {"conv_id": "b", "thread": "group", "name": "B"}],
+            "next_cursor": "cur2"
+        }))));
+        assert!(dir.has_more());
+        assert!(dir.start_next_page(2, "huunam"));
+        assert!(dir.apply_page(2, "huunam", page(serde_json::json!({
+            "items": [{"conv_id": "b", "thread": "group", "name": "B trùng"}, {"conv_id": "c", "thread": "user", "name": "C"}],
+            "next_cursor": null
+        }))));
+        assert!(!dir.has_more());
+        assert!(!dir.start_next_page(2, "huunam"));
+        let ids: Vec<_> = dir.search("").into_iter().map(|c| c.conversation_id).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(dir.load_state(), &LoadState::Loaded);
     }
 }

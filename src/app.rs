@@ -2699,7 +2699,7 @@ impl NotifyApp {
             self.bus.push(AppMsg::ContactsBubbleClick);
         }
         if self.contacts_bubble_view.take_dropped() {
-            if let Some((wx, wy)) = ui.window_position() {
+            if let Some((wx, wy)) = self.contacts_bubble_view.dropped_at().or_else(|| ui.window_position()) {
                 let work = ui.window_monitor().map(|m| (
                     m.work_area.x.round() as i32,
                     m.work_area.y.round() as i32,

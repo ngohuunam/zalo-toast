@@ -142,19 +142,53 @@ pub struct BubbleView {
     dragging: bool,
     hovered: bool,
     dropped: bool,
+    /// Drag handed to CPUI's native move loop; position tracking stays active
+    /// until the final settled drop is emitted (click flushes it too).
+    drag_tracking: bool,
+    drag_start: Option<(f32, f32)>,
+    drag_seen: Option<(f32, f32)>,
+    drag_changed_at: i64,
+    drag_emitted: Option<(f32, f32)>,
+    dropped_at: Option<(f32, f32)>,
 }
+
+/// How long the window position must stay unchanged after CPUI 0.4.0 forces
+/// `input.down=false` (right after posting the async OS drag) before the
+/// position is considered the final drop. Later moves re-arm the timer.
+pub const DRAG_SETTLE_MS: i64 = 200;
 
 impl BubbleView {
     /// Draw the 44x44 bubble and drive CPUI drag/click. Returns true only for
     /// a full click (press+release inside without dragging). A press calls
     /// `ui.drag_window()`; CPUI waits for its own 4px click-vs-drag distance
     /// and swallows the release when a drag starts, so no click is emitted.
-    pub fn ui(&mut self, ui: &mut Ui<'_>, _now: i64) -> bool {
+    fn emit_drop_at(&mut self, position: Option<(f32, f32)>) {
+        self.dropped = true;
+        self.dropped_at = position;
+        if let Some(p) = position {
+            self.drag_emitted = Some(p);
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui<'_>, now: i64) -> bool {
         let pointer = ui.pointer();
         let down = ui.input().down;
+        let released = ui.input().released;
+        let window_pos = ui.window_position();
         let inside = pointer.is_some_and(|(x, y)| x >= 0. && x < BUBBLE_SIZE && y >= 0. && y < BUBBLE_SIZE);
         self.hovered = inside;
         if ui.input().pressed {
+            if self.drag_tracking {
+                // A click right after a drag must see the final position even
+                // before the settle timer fired: flush it on the new press.
+                if window_pos.is_some() && window_pos != self.drag_emitted {
+                    self.emit_drop_at(window_pos);
+                }
+                self.drag_tracking = false;
+                self.drag_start = None;
+                self.drag_seen = None;
+                self.drag_emitted = None;
+            }
             if inside {
                 self.press = true;
                 self.press_at = pointer;
@@ -177,11 +211,54 @@ impl BubbleView {
                 self.press = false;
                 self.press_at = None;
                 self.dragging = true;
+                self.drag_tracking = true;
+                self.drag_start = window_pos;
+                self.drag_seen = window_pos;
+                self.drag_changed_at = now;
+                self.drag_emitted = None;
+                self.dropped_at = None;
             }
         }
-        if self.dragging && !down {
-            self.dragging = false;
-            self.dropped = true;
+        if self.drag_tracking {
+            if let Some(p) = window_pos {
+                if self.drag_seen != Some(p) {
+                    self.drag_seen = Some(p);
+                    self.drag_changed_at = now;
+                }
+            }
+            if self.dragging {
+                if released {
+                    // Real release delivered (harness / OS did not swallow it).
+                    self.dragging = false;
+                    self.drag_tracking = false;
+                    self.emit_drop_at(window_pos);
+                } else if !down {
+                    // CPUI 0.4.0 forces input.down=false immediately after
+                    // posting the async OS drag. Do not emit/persist yet.
+                    self.dragging = false;
+                }
+            }
+            if self.drag_tracking && !self.dragging && released {
+                if window_pos.is_some() {
+                    if window_pos != self.drag_emitted {
+                        self.emit_drop_at(window_pos);
+                    }
+                } else if self.drag_emitted.is_none() {
+                    self.emit_drop_at(None);
+                }
+                self.drag_tracking = false;
+            } else if self.drag_tracking && !self.dragging && !down {
+                if let Some(p) = window_pos {
+                    let moved_from_start = self.drag_start != Some(p);
+                    let new_position = self.drag_emitted != Some(p);
+                    if moved_from_start
+                        && new_position
+                        && now.saturating_sub(self.drag_changed_at) >= DRAG_SETTLE_MS
+                    {
+                        self.emit_drop_at(Some(p));
+                    }
+                }
+            }
         }
         let visual_drag = drag_frame || (self.dragging && down);
         let visual_press = (self.press && down) || visual_drag;
@@ -228,13 +305,22 @@ impl BubbleView {
 
     /// Pressed or dragging: the separate tooltip must stay hidden.
     pub fn busy(&self) -> bool {
-        self.press || self.dragging
+        self.press
+            || self.dragging
+            || (self.drag_tracking
+                && (self.drag_seen != self.drag_start || self.drag_emitted != self.drag_seen))
     }
 
-    /// True once on the first frame after a drag was dropped; host clamps
-    /// and persists the bubble position on that frame.
+    /// True once on the frame a drag's final settled position is ready; host
+    /// clamps and persists the bubble position on that frame.
     pub fn take_dropped(&mut self) -> bool {
         std::mem::take(&mut self.dropped)
+    }
+
+    /// Final position observed for the last emitted drop, if the platform
+    /// reported one. Host prefers this over a possibly stale window read.
+    pub fn dropped_at(&self) -> Option<(f32, f32)> {
+        self.dropped_at
     }
 }
 
@@ -343,5 +429,98 @@ mod tests {
         // Tiny work area: hard clamp to top-left.
         let t = bubble_tip_position((0.0, 0.0), (0, 0, 100, 20));
         assert_eq!(t, (0.0, 0.0));
+    }
+
+    struct BubProbe {
+        view: BubbleView,
+        now: i64,
+        drops: Vec<Option<(f32, f32)>>,
+        clicks: usize,
+    }
+    impl cpui::App for BubProbe {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if self.view.ui(ui, self.now) {
+                self.clicks += 1;
+            }
+            if self.view.take_dropped() {
+                self.drops.push(ui.window_position());
+            }
+            self.now += 16;
+        }
+    }
+    fn bub_harness() -> cpui_test::Harness<BubProbe> {
+        let mut theme = cpui::Theme::dark();
+        theme.motion = 0.0;
+        let probe = BubProbe { view: BubbleView::default(), now: 0, drops: Vec::new(), clicks: 0 };
+        cpui_test::Harness::with(cpui_test::Setup::new().size(44, 44).theme(theme), probe)
+    }
+
+    /// CPUI 0.4.0 view.rs:663-667 forces input.down=false right after posting
+    /// an asynchronous OS drag; a frame drawn during the native move loop
+    /// still reads the drag-start window_position. That must neither emit
+    /// dropped nor persist the start/intermediate position; only the settled
+    /// final drop position is emitted.
+    #[test]
+    fn bub_b_cpui_forced_down_false_waits_for_final_drop_position() {
+        let mut h = bub_harness();
+        h.ctx.set_window_position(Some((0.0, 498.0)));
+        for _ in 0..2 { h.frame(); }
+        h.press_at((10.0, 10.0));
+        let out = h.move_to((22.0, 10.0));
+        assert!(out.drag_window, "CPUI native drag requested once past 4px");
+        // CPUI forces down=false immediately after posting the async OS drag.
+        h.ctx.input.down = false;
+        h.ctx.set_window_position(Some((0.0, 498.0)));
+        h.frame();
+        assert!(h.app.drops.is_empty(), "must not persist the drag-start position");
+        // Intermediate position while the native move loop is still running.
+        h.ctx.set_window_position(Some((320.0, 300.0)));
+        for _ in 0..3 { h.frame(); }
+        assert!(h.app.drops.is_empty(), "must not persist an intermediate drag position");
+        // Final position after the native loop settles.
+        h.ctx.set_window_position(Some((700.0, 300.0)));
+        for _ in 0..20 { h.frame(); }
+        assert_eq!(h.app.drops.last().copied(), Some(Some((700.0, 300.0))));
+        assert_eq!(h.app.clicks, 0, "drag must never become a click");
+    }
+
+    #[test]
+    fn bub_b_click_under_4px_is_click_without_drop() {
+        let mut h = bub_harness();
+        h.ctx.set_window_position(Some((0.0, 498.0)));
+        for _ in 0..2 { h.frame(); }
+        h.press_at((10.0, 10.0));
+        h.move_to((12.0, 12.0)); // 2px: under the 4px drag threshold
+        h.release_at((12.0, 12.0));
+        for _ in 0..5 { h.frame(); }
+        assert_eq!(h.app.clicks, 1, "short press inside bubble is a click");
+        assert!(h.app.drops.is_empty(), "click must not persist a position");
+    }
+
+    #[test]
+    fn bub_b_click_right_after_drag_flushes_final_position() {
+        let mut h = bub_harness();
+        h.ctx.set_window_position(Some((0.0, 498.0)));
+        for _ in 0..2 { h.frame(); }
+        h.press_at((10.0, 10.0));
+        let out = h.move_to((22.0, 10.0));
+        assert!(out.drag_window);
+        h.ctx.input.down = false;
+        h.ctx.set_window_position(Some((700.0, 300.0)));
+        h.frame(); // not yet settled (needs settle window)
+        assert!(h.app.drops.is_empty());
+        // Immediate click after release: final position must be flushed before
+        // the click opens the panel.
+        h.ctx.input.pointer = Some((10.0, 10.0));
+        h.ctx.input.pressed = true;
+        h.ctx.input.down = true;
+        h.frame();
+        assert_eq!(h.app.drops.last().copied(), Some(Some((700.0, 300.0))),
+            "new press flushes the final drag position");
+        h.ctx.input.pressed = false;
+        h.ctx.input.released = true;
+        h.ctx.input.down = false;
+        h.frame();
+        assert_eq!(h.app.clicks, 1, "click after drag opens the panel");
     }
 }

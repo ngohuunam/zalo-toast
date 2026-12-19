@@ -1454,7 +1454,29 @@ impl Session {
             Some(c) if !c.is_empty() => encode_query(&[("cursor", c), ("limit", "100")]),
             _ => encode_query(&[("limit", "100")]),
         };
-        let data = self.request_json(&self.client, "GET", &relative, Some(&query), &[])?;
+        let data = match self.request_json(&self.client, "GET", &relative, Some(&query), &[]) {
+            Ok(data) => data,
+            // Self-healing fallback (page-a): a node that predates the paginated
+            // route answers 404/501 to it. The legacy route returns the whole
+            // directory in one page; map it onto the same NodePage model so the
+            // rest of the pipeline (apply_page dedupe, SSE merge, retry, no
+            // toast) is identical. The new route remains primary whenever the
+            // node serves it.
+            Err(error) if error.status == 404 || error.status == 501 => {
+                let legacy_relative = "v1/conversations";
+                let legacy_query = encode_query(&[("account", self.opts.account.as_str())]);
+                let data = self.request_json(
+                    &self.client,
+                    "GET",
+                    legacy_relative,
+                    Some(&legacy_query),
+                    &[],
+                )?;
+                return crate::contacts::NodePage::parse_legacy(&data)
+                    .map_err(|e| failure("PROTOCOL", &e));
+            }
+            Err(error) => return Err(error),
+        };
         crate::contacts::NodePage::parse(&data).map_err(|e| failure("PROTOCOL", &e))
     }
 

@@ -338,3 +338,122 @@ fn contacts_b2a_bubble_window_renders_44_square_hover_animates_and_click_opens_p
         "bubble click emits ContactsBubbleClick"
     );
 }
+
+// ---- bub-b: bubble persist drag contract + host chain + restart/toggle ----
+
+fn bub_run_update(app: &mut NotifyApp) {
+    cpui::doctest::update(|control| app.update(control));
+}
+
+fn bub_bubble_frame(p: &mut BubblePanel, c: &mut Context, t: &mut Offscreen, dt: i64) -> cpui::FrameOutput {
+    p.1 += dt;
+    c.frame(t, p)
+}
+
+fn bub_drag_to_dest(p: &mut BubblePanel, c: &mut Context, t: &mut Offscreen, dest: (f32, f32)) {
+    c.set_window_position(Some((0.0, 498.0)));
+    c.input.pointer = Some((10.0, 10.0));
+    c.input.pressed = true;
+    c.input.down = true;
+    bub_bubble_frame(p, c, t, 16);
+    c.input.pressed = false;
+    c.input.pointer = Some((22.0, 10.0));
+    let out = bub_bubble_frame(p, c, t, 16);
+    assert!(out.drag_window, "bubble requests CPUI native drag past 4px");
+    // CPUI 0.4.0 view.rs:663-667: down forced false right after posting the
+    // async OS move; window position is still the drag start.
+    c.input.down = false;
+    c.set_window_position(Some((0.0, 498.0)));
+    bub_bubble_frame(p, c, t, 16);
+    // Intermediate position during the native move loop.
+    c.set_window_position(Some((320.0, 300.0)));
+    for _ in 0..3 { bub_bubble_frame(p, c, t, 16); }
+    // Final drop destination, then settle.
+    c.set_window_position(Some(dest));
+    for _ in 0..20 { bub_bubble_frame(p, c, t, 16); }
+}
+
+#[test]
+fn bub_b_host_drag_click_collapse_persists_dropped_position() {
+    use crate::contacts_panel_state::Mode;
+    use crate::contacts_persist::{self, LastBubble};
+    use crate::contacts_bubble::SavedBubble;
+    let (Panel(mut app, _), mut c, _t, env) = setup(false);
+    app.monitor = "offscreen".into();
+    let state_path = env.with_file_name("contacts-state.json");
+    app.contacts_state_path = Some(state_path.clone());
+    let mut p = BubblePanel(app, 0);
+    p.0.bus.push(AppMsg::Contacts); // tray ON -> bubble visible (Hidden)
+    bub_run_update(&mut p.0);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Hidden);
+    let mut bt = bubble_target();
+    bub_drag_to_dest(&mut p, &mut c, &mut bt, (700.0, 300.0));
+    let st = contacts_persist::load(&state_path).unwrap().unwrap();
+    assert_eq!(
+        st.last_bubble,
+        Some(LastBubble { device: "headless-main".into(), x: 700, y: 300 }),
+        "final drop position persisted (not start/intermediate)"
+    );
+    assert_eq!(
+        st.bubble_positions.get("headless-main"),
+        Some(&SavedBubble { x: 700, y: 300 }),
+        "per-monitor map mirrors final drop"
+    );
+    // Click bubble (short <4px) opens the panel and keeps the position.
+    c.input.pointer = Some((10.0, 10.0));
+    c.input.pressed = true;
+    c.input.down = true;
+    bub_bubble_frame(&mut p, &mut c, &mut bt, 16);
+    c.input.pressed = false;
+    c.input.released = true;
+    c.input.down = false;
+    bub_bubble_frame(&mut p, &mut c, &mut bt, 16);
+    let queued = p.0.bus.drain();
+    assert!(queued.iter().any(|m| matches!(m, AppMsg::ContactsBubbleClick)));
+    for m in queued { p.0.bus.push(m); }
+    bub_run_update(&mut p.0);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open, "click opens panel");
+    let st = contacts_persist::load(&state_path).unwrap().unwrap();
+    assert_eq!(st.mode, crate::contacts_panel_state::PersistMode::Panel);
+    assert_eq!(st.last_bubble, Some(LastBubble { device: "headless-main".into(), x: 700, y: 300 }));
+    // Collapse (hide_panel / Esc) reopens bubble at the dropped position.
+    p.0.bus.push(AppMsg::ContactsHideTemp);
+    bub_run_update(&mut p.0);
+    assert_eq!(p.0.contacts_panel_state.mode(), Mode::Hidden);
+    let opts = bubble_options_for_state(&p.0.contacts_state, &p.0.monitor);
+    assert_eq!(opts.position, Some((700.0, 300.0)), "collapse bubble position = dropped");
+    let st = contacts_persist::load(&state_path).unwrap().unwrap();
+    assert_eq!(st.mode, crate::contacts_panel_state::PersistMode::Bubble);
+    assert_eq!(st.last_bubble, Some(LastBubble { device: "headless-main".into(), x: 700, y: 300 }));
+    // Restart restores bubble at the dropped position.
+    let mut app2 = traycrash_app(7);
+    app2.monitor = "offscreen".into();
+    app2.env_path = Some(env.clone());
+    app2.contacts_state_path = Some(state_path.clone());
+    app2.apply_settings(settings::load(&env).unwrap().unwrap());
+    let loaded = contacts_persist::load(&state_path).unwrap().unwrap();
+    let mut ps = crate::contacts_panel_state::PanelState::from_persisted_mode(loaded.mode);
+    let start = ps.startup().unwrap();
+    assert_eq!(start.effect, crate::contacts_panel_state::Effect::ShowBubble);
+    let opts = bubble_options_for_state(&app2.contacts_state, &app2.monitor);
+    assert_eq!(opts.position, Some((700.0, 300.0)), "restart restores dropped position");
+    // Enable toggle off->on and panel open->collapse keep the position.
+    app2.contacts_panel_state = crate::contacts_panel_state::PanelState::from_persisted_mode(loaded.mode);
+    app2.contacts_panel_state.startup();
+    let mut panel2 = Panel(app2, 122_400_000);
+    toggle_tray(&mut panel2); // Hidden -> Closed
+    let st = contacts_persist::load(&state_path).unwrap().unwrap();
+    assert_eq!(st.mode, crate::contacts_panel_state::PersistMode::Closed);
+    assert_eq!(st.last_bubble, Some(LastBubble { device: "headless-main".into(), x: 700, y: 300 }));
+    toggle_tray(&mut panel2); // Closed -> Hidden
+    let st = contacts_persist::load(&state_path).unwrap().unwrap();
+    assert_eq!(st.mode, crate::contacts_panel_state::PersistMode::Bubble);
+    assert_eq!(st.last_bubble, Some(LastBubble { device: "headless-main".into(), x: 700, y: 300 }));
+    panel2.0.contacts_panel_state =
+        crate::contacts_panel_state::PanelState::from_persisted_mode(crate::contacts_panel_state::PersistMode::Panel);
+    assert_eq!(panel2.0.contacts_panel_state.startup().unwrap().effect, crate::contacts_panel_state::Effect::Open);
+    assert_eq!(panel2.0.contacts_panel_state.hide_panel().unwrap().effect, crate::contacts_panel_state::Effect::Collapse);
+    let opts = bubble_options_for_state(&panel2.0.contacts_state, &panel2.0.monitor);
+    assert_eq!(opts.position, Some((700.0, 300.0)));
+    std::fs::remove_dir_all(env.parent().unwrap()).unwrap();
+}

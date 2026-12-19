@@ -60,20 +60,116 @@ pub const SCROLLBAR_W: f32 = 6.;
 pub const SCROLLBAR_TOP: f32 = 41.;
 pub const SCROLLBAR_H: f32 = 118.;
 pub const SCROLLBAR_TRAVEL: f32 = 180.;
+/// Body viewport and the dedicated status band below it (page-a). The row
+/// viewport ends at `top + body_height(..)`; the error strip / "loading
+/// more" line gets its own reserved band between the viewport and the footer
+/// divider (y=680), so it never paints over a row.
+/// These legacy constants describe the layout WITH the pinned section
+/// present (cards 173..238, Gần đây header 264, rows from 294).
+pub const BODY_TOP: f32 = 294.;
+pub const BODY_H: f32 = 386.;
+pub const BAND_H: f32 = 38.;
+pub const FOOTER_Y: f32 = 680.;
+/// Pinempty A: when `view.pinned` is empty the whole ĐÃ GHIM section is
+/// hidden (no header/chevron/gap, section height 0px) and Gần đây moves up
+/// directly under the search box (mockup frame b: header 129, row top 169).
+pub const PIN_EMPTY_BODY_TOP: f32 = 169.;
+pub const PIN_EMPTY_BODY_H: f32 = 511.;
+pub const RECENT_HEADER_Y: f32 = 264.;
+pub const PIN_EMPTY_RECENT_HEADER_Y: f32 = 129.;
+pub const PINNED_CARD_Y: f32 = 173.;
+pub const PINNED_CARD_W: f32 = 154.;
+pub const PINNED_CARD_H: f32 = 65.;
+pub const PINNED_CARD_STEP: f32 = 164.;
+pub fn recent_top(pinned_empty: bool) -> f32 {
+    if pinned_empty {
+        PIN_EMPTY_BODY_TOP
+    } else {
+        BODY_TOP
+    }
+}
+pub fn recent_full_height(pinned_empty: bool) -> f32 {
+    if pinned_empty {
+        PIN_EMPTY_BODY_H
+    } else {
+        BODY_H
+    }
+}
+pub fn recent_header_y(pinned_empty: bool) -> f32 {
+    if pinned_empty {
+        PIN_EMPTY_RECENT_HEADER_Y
+    } else {
+        RECENT_HEADER_Y
+    }
+}
+pub fn bands_shown(has_rows: bool, failed: bool, loading: bool) -> bool {
+    has_rows && (failed || loading)
+}
+/// Height of the scrolling row viewport for the pinned-present layout.
+pub fn body_height(has_rows: bool, failed: bool, loading: bool) -> f32 {
+    body_height_for(false, has_rows, failed, loading)
+}
+/// Height of the scrolling row viewport: full body, minus the reserved band
+/// whenever the strip or the loading-more line is shown under the rows.
+pub fn body_height_for(
+    pinned_empty: bool,
+    has_rows: bool,
+    failed: bool,
+    loading: bool,
+) -> f32 {
+    let full = recent_full_height(pinned_empty);
+    if bands_shown(has_rows, failed, loading) {
+        full - BAND_H
+    } else {
+        full
+    }
+}
+/// Absolute panel rect of the reserved status band (pinned-present layout).
+pub fn band_rect(has_rows: bool, failed: bool, loading: bool) -> Option<Rect> {
+    band_rect_for(false, has_rows, failed, loading)
+}
+pub fn band_rect_for(
+    pinned_empty: bool,
+    has_rows: bool,
+    failed: bool,
+    loading: bool,
+) -> Option<Rect> {
+    bands_shown(has_rows, failed, loading).then(|| {
+        Rect::new(
+            21.,
+            recent_top(pinned_empty)
+                + body_height_for(pinned_empty, has_rows, failed, loading)
+                + 4.,
+            318.,
+            30.,
+        )
+    })
+}
 pub fn scrollbar_visible(rows: usize) -> bool {
-    rows as f32 * 76. > 386.
+    scrollbar_visible_for(rows, BODY_H)
+}
+pub fn scrollbar_visible_for(rows: usize, viewport_h: f32) -> bool {
+    rows as f32 * 76. > viewport_h
 }
 pub fn scrollbar_offset(scroll: f32, rows: usize) -> f32 {
-    let max_scroll = (rows as f32 * 76. - 386.).max(1.);
-    (scroll / max_scroll).clamp(0., 1.) * SCROLLBAR_TRAVEL
+    scrollbar_offset_for(scroll, rows, BODY_H)
+}
+/// Scrollbar thumb offset for a body viewport of height `viewport_h`; the
+/// travel shrinks with the viewport so the thumb stays inside its track.
+pub fn scrollbar_offset_for(scroll: f32, rows: usize, viewport_h: f32) -> f32 {
+    let max_scroll = (rows as f32 * 76. - viewport_h).max(1.);
+    let travel = SCROLLBAR_TRAVEL * (viewport_h / BODY_H).clamp(0.4, 1.0);
+    (scroll / max_scroll).clamp(0., 1.) * travel
 }
 fn inside(r: Rect, p: Option<(f32, f32)>) -> bool {
     p.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
 }
 /// Intersection shared by painted recent viewport and pointer hit regions.
-fn recent_hit(r: Rect) -> Option<Rect> {
-    let top = r.y.max(294.);
-    let bottom = (r.y + r.h).min(680.);
+/// Clipped to the REAL row viewport (`vp_top..vp_top+viewport_h`) so hit
+/// rects never extend into the reserved band/footer (page-c F2).
+fn recent_hit(r: Rect, vp_top: f32, viewport_h: f32) -> Option<Rect> {
+    let top = r.y.max(vp_top);
+    let bottom = (r.y + r.h).min(vp_top + viewport_h);
     (bottom > top).then(|| Rect::new(r.x, top, r.w, bottom - top))
 }
 fn box_fill(p: &mut Painter<'_>, r: Rect, radius: f32, color: u32) {
@@ -349,20 +445,30 @@ impl PanelView {
                 }
             })
             .collect();
+        let pinned_empty = view.pinned.is_empty();
+        let recent_top_y = recent_top(pinned_empty);
+        let header_y = recent_header_y(pinned_empty);
+        let no_rows = pinned_empty && recent.is_empty();
+        // Reserve the status band BEFORE clamping/hit-testing: rows scroll in
+        // the shortened viewport, the strip lives below it and never overlaps.
+        let strip = self.failed && !no_rows;
+        let viewport_h =
+            body_height_for(pinned_empty, !no_rows, self.failed, self.loading);
         self.scroll = self
             .scroll
-            .clamp(0., (recent.len() as f32 * 76. - 386.).max(0.));
-        if inside(Rect::new(12., 294., 336., 386.), pointer) {
+            .clamp(0., (recent.len() as f32 * 76. - viewport_h).max(0.));
+        let body_rect = Rect::new(12., recent_top_y, 336., viewport_h);
+        if inside(body_rect, pointer) {
             self.scroll = (self.scroll + ui.input().scroll)
-                .clamp(0., (recent.len() as f32 * 76. - 386.).max(0.));
+                .clamp(0., (recent.len() as f32 * 76. - viewport_h).max(0.));
         }
-        let body_pointer = pointer.filter(|_| inside(Rect::new(12., 294., 336., 386.), pointer));
+        let body_pointer = pointer.filter(|_| inside(body_rect, pointer));
         let hover_row = recent
             .iter()
             .enumerate()
             .find(|(i, _)| {
                 inside(
-                    Rect::new(12., 294. + *i as f32 * 76. - self.scroll, 336., 76.),
+                    Rect::new(12., recent_top_y + *i as f32 * 76. - self.scroll, 336., 76.),
                     body_pointer,
                 )
             })
@@ -377,7 +483,6 @@ impl PanelView {
                 )
             })
             .collect();
-        let no_rows = view.pinned.is_empty() && recent.is_empty();
         let filtered_out = no_rows
             && !self.loading
             && !self.failed
@@ -385,11 +490,11 @@ impl PanelView {
             && total > 0
             && (!self.query.trim().is_empty() || self.unread_only);
         let empty_failed = no_rows && self.failed;
-        let strip = self.failed && !no_rows;
+        let band = band_rect_for(pinned_empty, !no_rows, self.failed, self.loading);
         let retry_hit = if empty_failed {
-            Some(Rect::new(138., 482., 84., 32.))
-        } else if strip {
-            Some(Rect::new(21., 646., 318., 30.))
+            Some(Rect::new(138., recent_top_y + 208., 84., 32.))
+        } else if let Some(r) = band {
+            strip.then_some(r)
         } else {
             None
         };
@@ -406,13 +511,20 @@ impl PanelView {
         }
         for (i, row) in view.pinned.iter().take(2).enumerate() {
             hits.push((
-                Rect::new(21. + i as f32 * 164., 173., 154., 65.),
+                Rect::new(
+                    21. + i as f32 * PINNED_CARD_STEP,
+                    PINNED_CARD_Y,
+                    PINNED_CARD_W,
+                    PINNED_CARD_H,
+                ),
                 Action::Select(pin_identity(&row.contact)),
             ));
         }
         for (i, row) in recent.iter().enumerate() {
-            let y = 294. + i as f32 * 76. - self.scroll;
-            let Some(row_hit) = recent_hit(Rect::new(12., y, 236., 76.)) else {
+            let y = recent_top_y + i as f32 * 76. - self.scroll;
+            let Some(row_hit) =
+                recent_hit(Rect::new(12., y, 236., 76.), recent_top_y, viewport_h)
+            else {
                 continue;
             };
             let key = pin_identity(&row.contact);
@@ -422,8 +534,11 @@ impl PanelView {
                     .into_iter()
                     .enumerate()
                 {
-                    if let Some(r) = recent_hit(Rect::new(250. + j as f32 * 31., y + 41., 28., 28.))
-                    {
+                    if let Some(r) = recent_hit(
+                        Rect::new(250. + j as f32 * 31., y + 41., 28., 28.),
+                        recent_top_y,
+                        viewport_h,
+                    ) {
                         hits.push((r, Action::Toggle(key.clone(), icon)));
                     }
                 }
@@ -506,38 +621,40 @@ impl PanelView {
                 Color::hex(0xffffff).alpha(0.065),
             );
             draw_icon(p, Icon::Search, 34.5, 93.5, 17., Color::hex(0xaab4bf));
-            text(p, (24., 144.), 12., true, "ĐÃ GHIM", 0xb7c0c9);
-            draw_icon(p, Icon::Chevron, 318., 143., 18., Color::hex(0xaab5bf));
-            for (i, row) in view.pinned.iter().take(2).enumerate() {
-                let x = 21. + i as f32 * 164.;
-                bordered(
-                    p,
-                    Rect::new(x, 173., 154., 65.),
-                    12.,
-                    0x171719,
-                    Color::hex(0xffffff).alpha(0.04),
-                );
-                avatar(p, row, x + 10., 189., 34.);
-                text(p, (x + 51., 188.), 12., false, &row.contact.name, TEXT);
-                text(
-                    p,
-                    (x + 51., 209.),
-                    11.5,
-                    false,
-                    &format!("{} tin nhắn mới", row.contact.unread_count.unwrap_or(0)),
-                    0xb2bcc6,
-                );
+            if !pinned_empty {
+                text(p, (24., 144.), 12., true, "ĐÃ GHIM", 0xb7c0c9);
+                draw_icon(p, Icon::Chevron, 318., 143., 18., Color::hex(0xaab5bf));
+                for (i, row) in view.pinned.iter().take(2).enumerate() {
+                    let x = 21. + i as f32 * PINNED_CARD_STEP;
+                    bordered(
+                        p,
+                        Rect::new(x, PINNED_CARD_Y, PINNED_CARD_W, PINNED_CARD_H),
+                        12.,
+                        0x171719,
+                        Color::hex(0xffffff).alpha(0.04),
+                    );
+                    avatar(p, row, x + 10., 189., 34.);
+                    text(p, (x + 51., 188.), 12., false, &row.contact.name, TEXT);
+                    text(
+                        p,
+                        (x + 51., 209.),
+                        11.5,
+                        false,
+                        &format!("{} tin nhắn mới", row.contact.unread_count.unwrap_or(0)),
+                        0xb2bcc6,
+                    );
+                }
             }
-            text(p, (24., 264.), 12., true, "GẦN ĐÂY", 0xb7c0c9);
+            text(p, (24., header_y), 12., true, "GẦN ĐÂY", 0xb7c0c9);
             let label = format!("{total} hội thoại");
             let w = p.measure(Font::ui(12.), &label);
-            text(p, (335. - w, 264.), 12., false, &label, 0xaab5bf);
+            text(p, (335. - w, header_y), 12., false, &label, 0xaab5bf);
             // Row backgrounds extend two pixels above content without moving text
             // or changing the content viewport used by partial-row scroll clipping.
             for (i, row) in recent.iter().enumerate() {
-                let y = 294. + i as f32 * 76. - self.scroll;
-                let top = (y - 2.).max(292.);
-                let bottom = (y + 74.).min(680.);
+                let y = recent_top_y + i as f32 * 76. - self.scroll;
+                let top = (y - 2.).max(recent_top_y - 2.);
+                let bottom = (y + 74.).min(recent_top_y + viewport_h);
                 if bottom <= top {
                     continue;
                 }
@@ -554,7 +671,7 @@ impl PanelView {
                 }
             }
             p.rect(
-                Rect::new(1., 680., 358., 1.),
+                Rect::new(1., FOOTER_Y, 358., 1.),
                 Color::hex(0xffffff).alpha(0.04),
             );
             if let Some(warn) = self.node_warning.as_deref() {
@@ -578,17 +695,17 @@ impl PanelView {
             cpui::Style::column()
                 .absolute()
                 .left(0)
-                .top(294)
+                .top(recent_top_y as i32)
                 .w(348)
-                .h(386)
+                .h(viewport_h as i32)
                 .overflow_hidden(),
         )
         .children(|ui| {
-            ui.canvas(348, 386).paint(|p| {
-                let local_pointer = pointer.map(|(x, y)| (x, y - 294.));
+            ui.canvas(348, viewport_h as i32).paint(|p| {
+                let local_pointer = pointer.map(|(x, y)| (x, y - recent_top_y));
                 for (i, row) in recent.iter().enumerate() {
                     let y = i as f32 * 76. - self.scroll;
-                    if y + 76. <= 0. || y >= 386. {
+                    if y + 76. <= 0. || y >= viewport_h {
                         continue;
                     }
                     let selected =
@@ -660,9 +777,8 @@ impl PanelView {
                         }
                     }
                 }
-                // Host state body: loading / empty / failed copy and the retry
-                // control. Painted over the body viewport only; rows stay put
-                // when a later page fails (strip above footer).
+                // Empty-body host state (0 rows): loading / empty / failed copy
+                // and the retry control.
                 if no_rows {
                     let msg = if filtered_out {
                         "Không có hội thoại khớp bộ lọc"
@@ -682,7 +798,9 @@ impl PanelView {
                         Color::hex(MUTED),
                     );
                     if empty_failed {
-                        let r = Rect::new(138., 188., 84., 32.);
+                        // page-a: sit below the message with a clear gap
+                        // (was 188, whose top edge overlapped the copy).
+                        let r = Rect::new(138., 208., 84., 32.);
                         retry_button(
                             p,
                             r,
@@ -690,57 +808,78 @@ impl PanelView {
                             down && inside(r, local_pointer),
                         );
                     }
-                } else if strip {
-                    let r = Rect::new(21., 352., 318., 30.);
-                    bordered(
-                        p,
-                        r,
-                        10.,
-                        0x1b1719,
-                        Color::hex(0xdf6876).alpha(0.35),
-                    );
-                    text(p, (33., 357.), 11.5, false, "Lỗi tải trang", 0xe6b6c9);
-                    let b = Rect::new(271., 355., 60., 24.);
-                    retry_button(
-                        p,
-                        b,
-                        inside(b, local_pointer),
-                        down && inside(b, local_pointer),
-                    );
-                } else if self.loading {
-                    let msg = "Đang tải thêm…";
-                    let font = Font::ui(11.5);
-                    let w = p.measure(font, msg);
-                    p.text(
-                        font,
-                        ((348. - w) / 2., 356.),
-                        msg,
-                        Color::hex(MUTED),
-                    );
                 }
             });
         });
-        // Scrollbar overlay: painted in its own top-layer container over the
-        // body viewport so showing/hiding it never changes row layout width
-        // (content stays 348px wide; the bar floats at x=350..356).
-        if scrollbar_visible(recent.len()) {
+        // Reserved status band under the row viewport (page-a): the error
+        // strip / "loading more" line lives between the viewport and the
+        // footer divider, never over a row. Rows keep their own geometry.
+        if let Some(r) = band {
+            let band_top = r.y - 4.;
             ui.container(
                 cpui::Style::column()
                     .absolute()
                     .left(0)
-                    .top(294)
-                    .w(360)
-                    .h(386),
+                    .top(band_top)
+                    .w(348)
+                    .h(BAND_H),
             )
             .children(|ui| {
-                ui.canvas(360, 386)
+                ui.canvas(348, BAND_H).paint(|p| {
+                    let local_pointer = pointer.map(|(x, y)| (x, y - band_top));
+                    if strip {
+                        let strip_r = Rect::new(21., 4., 318., 30.);
+                        bordered(
+                            p,
+                            strip_r,
+                            10.,
+                            0x1b1719,
+                            Color::hex(0xdf6876).alpha(0.35),
+                        );
+                        text(p, (33., 9.), 11.5, false, "Lỗi tải trang", 0xe6b6c9);
+                        let b = Rect::new(271., 7., 60., 24.);
+                        retry_button(
+                            p,
+                            b,
+                            inside(b, local_pointer),
+                            down && inside(b, local_pointer),
+                        );
+                    } else if self.loading {
+                        let msg = "Đang tải thêm…";
+                        let font = Font::ui(11.5);
+                        let w = p.measure(font, msg);
+                        p.text(
+                            font,
+                            ((348. - w) / 2., 16.),
+                            msg,
+                            Color::hex(MUTED),
+                        );
+                    }
+                });
+            });
+        }
+        // Scrollbar overlay: painted in its own top-layer container over the
+        // body viewport so showing/hiding it never changes row layout width
+        // (content stays 348px wide; the bar floats at x=350..356).
+        if scrollbar_visible_for(recent.len(), viewport_h) {
+            ui.container(
+                cpui::Style::column()
+                    .absolute()
+                    .left(0)
+                    .top(recent_top_y as i32)
+                    .w(360)
+                    .h(viewport_h as i32),
+            )
+            .children(|ui| {
+                ui.canvas(360, viewport_h as i32)
                     .pointer_events_none()
                     .paint(|p| {
                         box_fill(
                             p,
                             Rect::new(
                                 SCROLLBAR_X,
-                                SCROLLBAR_TOP + scrollbar_offset(self.scroll, recent.len()),
+                                SCROLLBAR_TOP
+                                    + scrollbar_offset_for(self.scroll, recent.len(), viewport_h),
                                 SCROLLBAR_W,
                                 SCROLLBAR_H,
                             ),
@@ -851,5 +990,112 @@ mod tests {
         assert_eq!(scrollbar_offset(100_000., 24), SCROLLBAR_TRAVEL);
         assert_eq!(SCROLLBAR_TOP, 41.);
         assert_eq!(SCROLLBAR_TOP + SCROLLBAR_TRAVEL, 221.);
+    }
+
+    #[test]
+    fn page_a_status_band_is_reserved_below_rows_never_over_them() {
+        // Rows + page error (the owner screenshot: 9 rows + error): the band
+        // shrinks the scrolling viewport instead of painting over rows.
+        let h = body_height(true, true, false);
+        assert_eq!(h, BODY_H - BAND_H);
+        let viewport_bottom = BODY_TOP + h;
+        let band = band_rect(true, true, false).expect("strip band");
+        assert!(band.y >= viewport_bottom, "band {} over viewport bottom {}", band.y, viewport_bottom);
+        assert!(band.y + band.h <= 680., "band must stay above the footer divider");
+        assert_eq!(band.y, 646.);
+        assert_eq!(band.h, 30.);
+        // Last visible row of 9 sits at 294 + 6*76 .. clipped at viewport bottom.
+        assert!(viewport_bottom <= band.y);
+        // Loading more with rows also reserves the band (no overlay on rows).
+        let band_loading = band_rect(true, false, true).expect("loading band");
+        assert!(band_loading.y >= BODY_TOP + body_height(true, false, true));
+        assert_eq!(body_height(true, false, true), BODY_H - BAND_H);
+        // No band when rows are absent (empty/loading/error copy lives in body)
+        // or when there is no error/loading state.
+        assert_eq!(band_rect(false, true, false), None);
+        assert_eq!(band_rect(false, false, true), None);
+        assert_eq!(body_height(false, true, false), BODY_H);
+        assert_eq!(band_rect(true, false, false), None);
+        assert_eq!(body_height(true, false, false), BODY_H);
+        // Scrollbar travel stays inside the shortened viewport.
+        let off = scrollbar_offset_for(100_000., 24, h);
+        assert!(SCROLLBAR_TOP + off + SCROLLBAR_H <= BODY_TOP + h);
+    }
+
+    #[test]
+    fn pin_empty_hides_pinned_section_and_recent_rises_under_search() {
+        // Mockup frame b (owner chose A): no pinned -> whole ĐÃ GHIM section
+        // hidden (0px, no header/chevron/gap); Gần đây header 129, row top 169.
+        assert_eq!(recent_top(true), 169.);
+        assert_eq!(recent_top(false), 294.);
+        assert_eq!(recent_header_y(true), 129.);
+        assert_eq!(recent_header_y(false), 264.);
+        assert_eq!(recent_full_height(true), 511.);
+        assert_eq!(recent_full_height(false), 386.);
+        // Recent viewport grows to the footer (169 + 511 = 680).
+        assert_eq!(recent_top(true) + recent_full_height(true), FOOTER_Y);
+        assert_eq!(body_height_for(true, true, false, false), 511.);
+        // Scroll clamp follows the new taller viewport: 6 rows (456px) fit
+        // when pinned is empty, whereas pinned-present scrolls at 6 rows.
+        assert!(!scrollbar_visible_for(6, 511.));
+        assert!(scrollbar_visible_for(7, 511.));
+        assert!(!scrollbar_visible(5) && scrollbar_visible(6));
+        // Empty-error retry moves with the new viewport top (169 + 208).
+        assert_eq!(recent_top(true) + 208., 377.);
+    }
+
+    #[test]
+    fn pin_present_keeps_two_column_card_geometry() {
+        // With pinned conversations: header 32px + 2-column cards 154x65 at
+        // y=173 (take 2), Gần đây header 264, recent top 294/height 386.
+        assert_eq!(PINNED_CARD_Y, 173.);
+        assert_eq!(PINNED_CARD_W, 154.);
+        assert_eq!(PINNED_CARD_H, 65.);
+        assert_eq!(PINNED_CARD_STEP, 164.);
+        let first = Rect::new(21., PINNED_CARD_Y, PINNED_CARD_W, PINNED_CARD_H);
+        let second = Rect::new(
+            21. + PINNED_CARD_STEP,
+            PINNED_CARD_Y,
+            PINNED_CARD_W,
+            PINNED_CARD_H,
+        );
+        assert_eq!(second.x, 185.);
+        assert!(first.x + first.w <= second.x, "two columns side by side");
+        assert!(second.x + second.w <= 360., "second card stays inside panel");
+        assert_eq!(first.y + first.h, 238.);
+        assert!(first.y + first.h < recent_header_y(false));
+        assert_eq!(recent_top(false), 294.);
+        assert_eq!(body_height_for(false, true, false, false), 386.);
+        // Not the rejected 1-column 76px row geometry.
+        assert_ne!(PINNED_CARD_H, 76.);
+    }
+
+    #[test]
+    fn pin_empty_with_error_band_keeps_band_clear_of_rows() {
+        // 0 pinned + rows + page error: viewport 169..642, band stays
+        // 646..676, footer 680 (page-a band never painted over rows).
+        let vh = body_height_for(true, true, true, false);
+        assert_eq!(vh, 473.);
+        let vp_bottom = recent_top(true) + vh;
+        assert_eq!(vp_bottom, 642.);
+        let band = band_rect_for(true, true, true, false).expect("reserved band");
+        assert_eq!(band.y, 646.);
+        assert_eq!(band.h, 30.);
+        assert!(band.y >= vp_bottom, "band {} over rows ending {}", band.y, vp_bottom);
+        assert!(band.y + band.h <= FOOTER_Y);
+        // Hit-rects clip to viewport_h (page-c F2): a row at 600..676 is
+        // clipped at 642 and a row starting below 642 yields no hit at all.
+        let clipped = recent_hit(Rect::new(12., 600., 236., 76.), recent_top(true), vh)
+            .expect("partially visible row");
+        assert_eq!(clipped.y + clipped.h, 642.);
+        assert!(recent_hit(Rect::new(12., 642., 236., 76.), recent_top(true), vh).is_none());
+        // 0 pinned + 0 rows + error: no band; empty copy at local 180 (abs 349)
+        // and retry at local 208 (abs 377) inside the taller viewport.
+        assert_eq!(band_rect_for(true, false, true, false), None);
+        assert_eq!(body_height_for(true, false, true, false), 511.);
+        assert!(377. + 32. <= FOOTER_Y);
+        // Scrollbar travel stays inside the pin-empty viewport when band shown.
+        let off = scrollbar_offset_for(100_000., 24, vh);
+        assert!(recent_top(true) + SCROLLBAR_TOP + off + SCROLLBAR_H <= vp_bottom);
     }
 }
