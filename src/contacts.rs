@@ -440,6 +440,18 @@ pub enum LoadState {
     Failed(LoadErrorKind),
 }
 
+/// cache-b TTL: a successfully loaded directory stays fresh for 7 minutes.
+/// SSE already pushes new traffic live, so reopening within this window must
+/// not refetch the node directory at all.
+pub const CONTACTS_STALE_TTL_MS: i64 = 420_000;
+
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Default)]
 pub struct Directory {
     recent: VecDeque<(ConversationKey, Contact)>,
@@ -451,6 +463,13 @@ pub struct Directory {
     generation: u64,
     load_account: String,
     next_cursor: Option<String>,
+    /// Wall-clock ms of the last successful `apply_page` (Loaded or Empty).
+    /// `None` until the first page ever succeeds.
+    last_success_ms: Option<i64>,
+    /// True when the current/last load was a keep-rows first-page reload
+    /// (background refresh or retry with rows): UI labels it "Đang làm mới…"
+    /// / "Lỗi làm mới" instead of "Đang tải thêm…" / "Lỗi tải trang".
+    refreshing: bool,
 }
 
 impl Default for LoadState {
@@ -557,6 +576,31 @@ impl Directory {
         self.loading
     }
 
+    /// Wall-clock ms of the last successful page apply (None = never loaded).
+    pub fn last_success_ms(&self) -> Option<i64> {
+        self.last_success_ms
+    }
+
+    /// Test/host seam: override the success timestamp so staleness can be
+    /// exercised with an injected clock without waiting 7 minutes.
+    pub fn set_last_success_ms(&mut self, ms: Option<i64>) {
+        self.last_success_ms = ms;
+    }
+
+    /// True when the directory has no successful load or is at/over TTL.
+    pub fn is_stale(&self, now_ms: i64, ttl_ms: i64) -> bool {
+        match self.last_success_ms {
+            Some(ts) => now_ms.saturating_sub(ts) >= ttl_ms,
+            None => true,
+        }
+    }
+
+    /// True while the current or last first-page reload kept rows
+    /// (background refresh, retry with rows).
+    pub fn refreshing(&self) -> bool {
+        self.refreshing
+    }
+
     pub fn has_more(&self) -> bool {
         self.next_cursor.is_some()
     }
@@ -612,6 +656,7 @@ impl Directory {
         }
         self.node_rows.clear();
         self.next_cursor = None;
+        self.refreshing = false;
         self.begin(generation, account);
         true
     }
@@ -628,6 +673,7 @@ impl Directory {
             return false;
         }
         self.next_cursor = None;
+        self.refreshing = true;
         self.begin(generation, account);
         true
     }
@@ -638,6 +684,7 @@ impl Directory {
         if self.loading || !self.has_more() {
             return false;
         }
+        self.refreshing = false;
         self.begin(generation, account);
         true
     }
@@ -672,6 +719,18 @@ impl Directory {
     /// Duplicate keys across/within pages keep the first row, so
     /// re-applied pages never duplicate a conversation.
     pub fn apply_page(&mut self, generation: u64, account: &str, page: NodePage) -> bool {
+        self.apply_page_at(generation, account, page, wall_now_ms())
+    }
+
+    /// Apply a fetched page with an explicit wall clock (ms since epoch) so
+    /// tests can inject time. Same freshness/dedupe contract as `apply_page`.
+    pub fn apply_page_at(
+        &mut self,
+        generation: u64,
+        account: &str,
+        page: NodePage,
+        now_ms: i64,
+    ) -> bool {
         if !self.fresh(generation, account) {
             return false;
         }
@@ -697,6 +756,8 @@ impl Directory {
         }
         self.next_cursor = page.next_cursor;
         self.loading = false;
+        self.refreshing = false;
+        self.last_success_ms = Some(now_ms);
         self.load_state = if self.node_rows.is_empty() && self.next_cursor.is_none() {
             LoadState::Empty
         } else {

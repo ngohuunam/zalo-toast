@@ -29,6 +29,8 @@ pub enum Action {
     Toggle(String, Icon),
     Search(String),
     Retry,
+    /// Footer "Tải lại": explicit first-page reload keeping rows regardless TTL.
+    ReloadFirstPage,
 }
 
 #[derive(Default)]
@@ -47,6 +49,11 @@ pub struct PanelView {
     pub loading: bool,
     pub failed: bool,
     pub empty: bool,
+    /// True when the in-flight/failed first-page reload kept rows
+    /// (background refresh): band says "Đang làm mới…", strip "Lỗi làm mới".
+    pub refreshing: bool,
+    /// True when the directory is loaded and idle: footer shows "Tải lại".
+    pub loaded: bool,
     press: Option<Action>,
     /// Presence comes from the host; directory contacts do not carry online metadata.
     pub online_keys: std::collections::HashSet<String>,
@@ -425,6 +432,29 @@ fn retry_button(p: &mut Painter<'_>, r: Rect, hover: bool, down: bool) {
         Color::hex(0x79f1d9),
     );
 }
+
+/// Footer "Tải lại" (cache-b): small loaded-state reload button, same
+/// teal states as the retry button; drawn inside the fixed 40px footer so
+/// it never reflows the layout. Hit-rect: (242, 686, 40, 22).
+fn reload_button(p: &mut Painter<'_>, r: Rect, hover: bool, down: bool) {
+    let fill = if down {
+        0x28685d
+    } else if hover {
+        0x214b44
+    } else {
+        0x1d3631
+    };
+    bordered(p, r, 8., fill, Color::hex(TEAL).alpha(0.45));
+    let label = "Tải lại";
+    let font = Font::ui(10.5).bold();
+    let w = p.measure(font, label);
+    p.text(
+        font,
+        (r.x + (r.w - w) / 2., r.y + (r.h - 15.) / 2. + 1.),
+        label,
+        Color::hex(0x79f1d9),
+    );
+}
 impl PanelView {
     pub fn drain_actions(&mut self) -> impl Iterator<Item = Action> + '_ {
         self.actions.drain(..)
@@ -490,6 +520,8 @@ impl PanelView {
             && total > 0
             && (!self.query.trim().is_empty() || self.unread_only);
         let empty_failed = no_rows && self.failed;
+        let show_reload = self.loaded && !self.loading && !self.failed;
+        let reload_rect = Rect::new(242., 686., 40., 22.);
         let band = band_rect_for(pinned_empty, !no_rows, self.failed, self.loading);
         let retry_hit = if empty_failed {
             Some(Rect::new(138., recent_top_y + 208., 84., 32.))
@@ -508,6 +540,9 @@ impl PanelView {
         ];
         if let Some(r) = retry_hit {
             hits.push((r, Action::Retry));
+        }
+        if show_reload {
+            hits.push((reload_rect, Action::ReloadFirstPage));
         }
         for (i, row) in view.pinned.iter().take(2).enumerate() {
             hits.push((
@@ -684,9 +719,17 @@ impl PanelView {
                     (35., 692.),
                     11.,
                     self.sync_status.as_deref().unwrap_or("Đã đồng bộ"),
-                    240.,
+                    if show_reload { 200. } else { 240. },
                     0xb0bbc4,
                 );
+                if show_reload {
+                    reload_button(
+                        p,
+                        reload_rect,
+                        inside(reload_rect, pointer),
+                        down && inside(reload_rect, pointer),
+                    );
+                }
             }
             text(p, (286., 692.), 10.8, false, "Vừa xong", 0xb0bbc4);
         });
@@ -836,7 +879,12 @@ impl PanelView {
                             0x1b1719,
                             Color::hex(0xdf6876).alpha(0.35),
                         );
-                        text(p, (33., 9.), 11.5, false, "Lỗi tải trang", 0xe6b6c9);
+                        let strip_label = if self.refreshing {
+                            "Lỗi làm mới"
+                        } else {
+                            "Lỗi tải trang"
+                        };
+                        text(p, (33., 9.), 11.5, false, strip_label, 0xe6b6c9);
                         let b = Rect::new(271., 7., 60., 24.);
                         retry_button(
                             p,
@@ -845,7 +893,11 @@ impl PanelView {
                             down && inside(b, local_pointer),
                         );
                     } else if self.loading {
-                        let msg = "Đang tải thêm…";
+                        let msg = if self.refreshing {
+                            "Đang làm mới…"
+                        } else {
+                            "Đang tải thêm…"
+                        };
                         let font = Font::ui(11.5);
                         let w = p.measure(font, msg);
                         p.text(

@@ -158,11 +158,15 @@ fn contacts_b2a_tray_toggles_background_run_shows_bubble_and_persists() {
     let queued = p.0.bus.drain();
     assert!(!queued.iter().any(|m| matches!(m, AppMsg::LoadContacts)), "bubble does not load");
     for m in queued { p.0.bus.push(m); }
-    // Bấm bubble → panel Open + load/focus.
+    // Bấm bubble → panel Open + focus; cache tươi (< TTL) = 0 fetch.
     bubble_click(&mut p);
     assert_eq!(p.0.contacts_panel_state.mode(), Mode::Open);
     let queued = p.0.bus.drain();
-    assert!(queued.iter().any(|m| matches!(m, AppMsg::LoadContacts)), "bubble click loads");
+    assert!(
+        !queued.iter().any(|m| matches!(m, AppMsg::LoadContacts)),
+        "fresh cached directory: bubble click does not refetch"
+    );
+    assert!(p.0.contacts.lock().unwrap().loaded_any(), "cached rows stay");
     for m in queued { p.0.bus.push(m); }
     // Tray OFF → Closed, ✓ clears, persist true, bubble biến mất.
     toggle_tray(&mut p);

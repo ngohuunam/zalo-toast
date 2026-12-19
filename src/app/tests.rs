@@ -7200,6 +7200,9 @@ mod contacts_b2a_tests;
 #[cfg(not(windows))]
 #[path = "contacts_b2b_tests.rs"]
 mod contacts_b2b_tests;
+#[cfg(not(windows))]
+#[path = "contacts_cache_tests.rs"]
+mod contacts_cache_tests;
 
 // ---- click-b: dead panel buttons (LB_GETITEMRECT + retry + M1) ----
 // Pure zone/gate decisions are pinned in src/contacts_click.rs tests;

@@ -91,6 +91,8 @@ pub enum AppMsg {
     ContactsNextPage,
     /// Panel retry button after a failed page load.
     ContactsRetry,
+    /// Footer "Tải lại": explicit first-page reload keeping rows, regardless TTL.
+    ContactsReloadFirstPage,
     /// A node-directory page (or its failure) arrived from the loader
     /// thread. The generation guards against stale account/session.
     ContactsPage(u64, Result<crate::contacts::NodePage, crate::contacts::LoadFailure>),
@@ -1398,7 +1400,11 @@ impl NotifyApp {
         let _ = transition.persist;
         self.persist_contacts_state(transition.persist_mode);
         if transition.load {
-            self.bus.push(AppMsg::LoadContacts);
+            // cache-b: open intent is TTL-gated on the host. Fresh cached
+            // directory → zero fetch (list/scroll/search/pin/filter intact);
+            // stale/never-loaded → first-page load or keep-rows background
+            // refresh (ISSUE-1: start_load only when 0 rows).
+            self.maybe_load_contacts_directory();
         }
         if matches!(transition.effect, Effect::Open | Effect::ShowBubble) {
             self.contacts_pointer_seen = false;
@@ -1855,6 +1861,27 @@ impl NotifyApp {
         self.load_contacts_directory_inner(false);
     }
 
+    /// cache-b open decision (TTL = 7 minutes from last_success_ms):
+    /// - fresh (< TTL) → 0 fetch, no state change;
+    /// - stale/first open, 0 rows → full first-page `start_load`;
+    /// - stale, rows present (including Failed with rows, ISSUE-1) →
+    ///   keep-rows background refresh via `start_reload_first_page`.
+    fn maybe_load_contacts_directory(&self) {
+        let now = wall_now_ms();
+        let (stale, keep_rows, loading) = {
+            let dir = self.contacts.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                dir.is_stale(now, crate::contacts::CONTACTS_STALE_TTL_MS),
+                dir.loaded_any(),
+                dir.is_loading(),
+            )
+        };
+        if loading || !stale {
+            return;
+        }
+        self.load_contacts_directory_inner(keep_rows);
+    }
+
     /// First-page load. `keep_rows` retries (click-b): rows already on
     /// screen (SSE `recent` + node rows) survive the reload start
     /// instead of being cleared by `start_load`; `apply_page` dedupes
@@ -2057,7 +2084,7 @@ impl NotifyApp {
                 self.contacts
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .apply_page(generation, &account, page);
+                    .apply_page_at(generation, &account, page, wall_now_ms());
             }
             Err(failure) => {
                 self.contacts
@@ -2251,6 +2278,7 @@ impl App for NotifyApp {
                 AppMsg::LoadContacts => self.load_contacts_directory(),
                 AppMsg::ContactsNextPage => self.load_next_contacts_page(),
                 AppMsg::ContactsRetry => self.retry_contacts_directory(),
+                AppMsg::ContactsReloadFirstPage => self.load_contacts_directory_inner(true),
                 AppMsg::ContactsPage(generation, result) => {
                     self.apply_contacts_page(generation, result);
                 }
@@ -2833,10 +2861,20 @@ impl NotifyApp {
             directory.empty_kind(),
             Some(crate::contacts::EmptyKind::TrulyEmpty)
         );
+        let refreshing = directory.refreshing();
+        let loaded = !loading
+            && !failed
+            && (directory.loaded_any()
+                || matches!(
+                    directory.load_state(),
+                    crate::contacts::LoadState::Loaded | crate::contacts::LoadState::Empty
+                ));
         let has_next_page = directory.next_cursor().is_some();
         self.contacts_view.loading = loading;
         self.contacts_view.failed = failed;
         self.contacts_view.empty = empty;
+        self.contacts_view.refreshing = refreshing;
+        self.contacts_view.loaded = loaded;
         let epoch = self.epoch;
         let contacts: HashMap<_, _> = view.pinned.iter().chain(&view.recent)
             .map(|r| (crate::contacts::pin_identity(&r.contact), r.contact.clone())).collect();
@@ -2899,6 +2937,7 @@ impl NotifyApp {
                     self.bus.push(AppMsg::ContactToggle(epoch, c.clone(), kind));
                 },
                 Action::Retry => self.bus.push(AppMsg::ContactsRetry),
+                Action::ReloadFirstPage => self.bus.push(AppMsg::ContactsReloadFirstPage),
                 Action::Search(_) | Action::UnreadFilter(_) => self.contacts_view.scroll = 0.,
             }
         }

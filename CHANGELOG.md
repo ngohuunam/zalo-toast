@@ -4,6 +4,10 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Contacts cache TTL 7 phút (cache-b, 2026-12-19)
+
+- **Danh bạ không tải lại khi thu gọn/mở lại trong 7 phút:** `Directory` (`src/contacts.rs`) thêm `last_success_ms` đặt trong `apply_page` (cả Loaded lẫn Empty, qua `apply_page_at(..., wall_now_ms())`), hằng `CONTACTS_STALE_TTL_MS = 420_000` (7 phút), `is_stale(now, ttl)`, `refreshing()`. Mở lại panel còn tươi (< 7 phút) = **0 fetch**, giữ nguyên list/scroll/query/unread/pin/filter; collapse không xóa gì. Hết TTL → refresh nền qua `start_reload_first_page` (giữ rows, `apply_page` dedupe), dải 38px hiện "Đang làm mới…", lỗi giữ rows + dải "Lỗi làm mới · Thử lại". ISSUE-1: chỉ `start_load` khi 0 rows/chưa từng tải; `loaded_any() && Failed` giữ rows, không blank. Retry tường minh và nút footer "Tải lại" (rect 242,686,40×22, chỉ khi đã loaded, không reflow) luôn fetch bất kể TTL (nút → reload trang đầu giữ rows; `AppMsg::ContactsReloadFirstPage`). SSE `observe` giữ nguyên. Test mới `src/app/contacts_cache_tests.rs` (đếm HTTP thật bằng TcpListener cục bộ + `bind_session`, 6 ca a–f) và cập nhật `contacts_b2a_tests.rs:162-165`. Mockup/spec: `results/cache-b-mockup-spec.md` (contrast MUTED/BG 9.09:1, strip 10.06:1, nút 9.48:1). Không bump version. **GUI Windows thật + render PNG: NOT_VERIFIED** (render giao cache-c).
+
 ## [0.1.39] — 2026-12-19
 
 ### PINEMPTY A — ẩn hẳn khu ĐÃ GHIM khi trống (merge-a, gộp 3 delta, 2026-12-19)
