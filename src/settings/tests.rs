@@ -257,3 +257,19 @@ fn bubble_positions_roundtrip_preserve_other_keys_and_corrupt_not_overwritten() 
     assert!(save(&temp.path(), &original).is_err());
     assert_eq!(fs::read_to_string(temp.path()).unwrap(), "ZRUST_NOTIFY_BUBBLE_POSITIONS=\"not-json\"\n");
 }
+
+#[test]
+fn chat_save_local_toggles_roundtrip_through_env() {
+    let temp = Temp::new();
+    let mut original = Settings::default();
+    original.chat_save_local.set("acc", "conv1", true);
+    original.chat_save_local.set("acc", "conv2", true);
+    original.chat_save_local.set("acc", "conv1", false);
+    save(&temp.path(), &original).unwrap();
+    let loaded = load(&temp.path()).unwrap().unwrap();
+    assert_eq!(loaded.chat_save_local, original.chat_save_local);
+    assert!(!loaded.chat_save_local.is_enabled("acc", "conv1"));
+    assert!(loaded.chat_save_local.is_enabled("acc", "conv2"));
+    let raw = fs::read_to_string(temp.path()).unwrap();
+    assert!(raw.contains("ZRUST_NOTIFY_CHAT_SAVE_LOCAL="));
+}

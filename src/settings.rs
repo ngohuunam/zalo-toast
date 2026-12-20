@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cards::ToastFilter;
 
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 15] = [
     "ZRUST_NOTIFY_CHANGELOG_SEEN_VERSION",
     "ZRUST_NOTIFY_NODE_URL",
     "ZRUST_NOTIFY_TOKEN",
@@ -20,6 +20,8 @@ const KEYS: [&str; 13] = [
     "ZRUST_NOTIFY_WINDOW_POSITIONS",
     "ZRUST_NOTIFY_WINDOW_MONITOR",
     "ZRUST_NOTIFY_BUBBLE_POSITIONS",
+    "ZRUST_NOTIFY_CHAT_POSITIONS",
+    "ZRUST_NOTIFY_CHAT_SAVE_LOCAL",
 ];
 
 // Deliberately no Debug: credentials must not end up in diagnostics.
@@ -45,6 +47,10 @@ pub struct Settings {
     pub window_monitor: String,
     /// Saved Danh bạ bubble positions per monitor device (logical px).
     pub bubble_positions: crate::winpos::BubblePositions,
+    /// Saved chat-window rects per monitor device (logical px, atom b1).
+    pub chat_positions: crate::chatwindow::ChatPositions,
+    /// Toggle Lưu local opt-in từng hội thoại (chặng C), nhớ qua restart/update.
+    pub chat_save_local: crate::chat_persist::SaveLocalToggles,
 }
 
 impl Default for Settings {
@@ -63,6 +69,8 @@ impl Default for Settings {
             window_positions: Default::default(),
             window_monitor: String::new(),
             bubble_positions: Default::default(),
+            chat_positions: Default::default(),
+            chat_save_local: Default::default(),
         }
     }
 }
@@ -178,6 +186,14 @@ fn parse(input: &str) -> Result<Settings, &'static str> {
                 settings.bubble_positions = serde_json::from_str(&decoded)
                     .map_err(|_| ".env có cấu hình vị trí bubble không hợp lệ; không nạp hoặc ghi đè.")?
             }
+            "ZRUST_NOTIFY_CHAT_POSITIONS" => {
+                settings.chat_positions = serde_json::from_str(&decoded)
+                    .map_err(|_| ".env có cấu hình vị trí cửa sổ chat không hợp lệ; không nạp hoặc ghi đè.")?
+            }
+            "ZRUST_NOTIFY_CHAT_SAVE_LOCAL" => {
+                settings.chat_save_local = serde_json::from_str(&decoded)
+                    .map_err(|_| ".env có cấu hình Lưu local không hợp lệ; không nạp hoặc ghi đè.")?
+            }
             _ => unreachable!(),
         }
     }
@@ -234,6 +250,8 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
     let filter = serde_json::to_string(&settings.toast_filter).map_err(|_| "Không mã hóa được cấu hình lọc.")?;
     let window_positions = serde_json::to_string(&settings.window_positions).map_err(|_| "Không mã hóa được vị trí cửa sổ.")?;
     let bubble_positions = serde_json::to_string(&settings.bubble_positions).map_err(|_| "Không mã hóa được vị trí bubble.")?;
+    let chat_positions = serde_json::to_string(&settings.chat_positions).map_err(|_| "Không mã hóa được vị trí cửa sổ chat.")?;
+    let chat_save_local = serde_json::to_string(&settings.chat_save_local).map_err(|_| "Không mã hóa được cấu hình Lưu local.")?;
     for (key, value) in KEYS.iter().zip([
         settings.changelog_seen_version.as_str(),
         settings.node_url.as_str(),
@@ -248,6 +266,8 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), &'static str> {
         window_positions.as_str(),
         settings.window_monitor.as_str(),
         bubble_positions.as_str(),
+        chat_positions.as_str(),
+        chat_save_local.as_str(),
     ]) {
         output.push_str(&format!("{}={}\n", key, quoted(value)));
     }

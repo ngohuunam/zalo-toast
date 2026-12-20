@@ -7,6 +7,11 @@
 
 pub mod cards;
 pub mod changelog;
+pub mod chat_history;
+pub mod chat_persist;
+pub mod chatwindow;
+#[cfg(any(windows, test))]
+pub mod chatwindow_cpui;
 pub mod conn_status;
 pub mod contacts;
 pub mod contacts_click;

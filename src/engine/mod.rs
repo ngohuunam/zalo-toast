@@ -1480,6 +1480,31 @@ impl Session {
         crate::contacts::NodePage::parse(&data).map_err(|e| failure("PROTOCOL", &e))
     }
 
+    /// Lịch sử chat từ node: `GET /v1/history?account=&thread=<conv_id>&limit=[&before=ts]`
+    /// (chặng A). Dùng chung token/session/HTTP hiện có qua `request_json`;
+    /// trả nguyên `data` của envelope để `chat_history` parse/merge.
+    pub fn fetch_history(
+        &self,
+        conv_id: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Value, Error> {
+        let account = self.opts.account.clone();
+        let thread = conv_id.to_string();
+        let limit_text = limit.to_string();
+        let before_text = before.map(|ts| ts.to_string());
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("account", account.as_str()),
+            ("thread", thread.as_str()),
+            ("limit", limit_text.as_str()),
+        ];
+        if let Some(before) = before_text.as_deref() {
+            pairs.push(("before", before));
+        }
+        let query = encode_query(&pairs);
+        self.request_json(&self.client, "GET", "v1/history", Some(&query), &[])
+    }
+
     /// Perform mandatory preflight, then receive events until the
     /// session closes or a fatal error occurs. Closing the session is
     /// a clean `Ok(())` return. A message-handler error stops the run

@@ -10,6 +10,13 @@ pub use zrust_notify_cpui::{contacts, contacts_panel_state, contacts_persist, co
 #[cfg(windows)]
 mod contacts_cpui;
 #[cfg(windows)]
+mod chatwindow_cpui;
+#[cfg(windows)]
+pub use zrust_notify_cpui::chatwindow;
+#[cfg(windows)]
+pub use zrust_notify_cpui::chat_persist;
+pub use zrust_notify_cpui::chat_history;
+#[cfg(windows)]
 mod contacts_bubble;
 
 #[cfg(windows)]

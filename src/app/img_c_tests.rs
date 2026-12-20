@@ -89,7 +89,7 @@ fn img_c_two_message_long_title_header() {
             if expanded {
                 labels.push("Thu nhỏ");
             }
-            labels.extend([pin, "✕"]);
+            labels.extend([pin, zrust_notify_cpui::chatwindow::EXPAND_TOOLTIP, "✕"]);
             let rects = labels.into_iter().map(|name| {
                 node(name).unwrap_or_else(|| panic!("missing {name}")).1.bounds().unwrap()
             }).collect::<Vec<_>>();
@@ -107,11 +107,15 @@ fn img_c_two_message_long_title_header() {
             // Lock-c: a locked group header spends 16 + 4 logical px on the
             // padlock badge before this title (see toast_lock::ICON_SIZE/GAP),
             // so the 124 px unlocked long-title budget leaves 104 px here.
+            // The expand button added a 22 px cell plus one header gap to the
+            // fixed controls, taken out of that same title budget.
             assert!(
                 rects[0].width()
                     >= 124.0
                         - zrust_notify_cpui::toast_lock::ICON_SIZE as f64
-                        - zrust_notify_cpui::toast_lock::ICON_GAP as f64,
+                        - zrust_notify_cpui::toast_lock::ICON_GAP as f64
+                        - crate::chatwindow_cpui::EXPAND_CELL as f64
+                        - 3.0,
                 "{rects:?}"
             );
             let arrow = node("↓").unwrap().1.bounds().unwrap();
