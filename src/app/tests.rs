@@ -3572,6 +3572,19 @@ fn toggleui_k_compact_images_keep_sender_and_cue_on_one_line() {
         assert!(cue.height() <= 22.0 && cue.y0 >= arrows[4].y1);
         assert!(bright_pixels(&target, cue.y0 as usize, cue.y1 as usize) > 20);
         assert!(bounds("✕")[0].x1 <= width as f64 - 6.0);
+        // Regression (fix-b): the expand button joined the narrow header, so
+        // pin → expand → close must stay ordered and inside the 190 px card.
+        let header = |label: &str| tree.nodes.iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(_, n)| n.bounds().unwrap())
+            .unwrap_or_else(|| panic!("missing header {label}"));
+        let pin = header("Ghim");
+        let expand = header(zrust_notify_cpui::chatwindow::EXPAND_TOOLTIP);
+        let close = bounds("✕")[0];
+        assert!(pin.x0 >= 6.0 && pin.x1 <= expand.x0);
+        assert!(expand.x1 <= close.x0);
+        assert!(close.x1 <= width as f64 - 6.0);
+        assert!(tree.nodes.iter().all(|(_, n)| n.value() != Some("17 tin")));
         for i in 0..5 {
             assert!(names[i].width() >= 80.0 && names[i].x1 <= markers[i].x0);
             assert!(bright_pixels(&target, names[i].y0 as usize, names[i].y1 as usize) > 200);

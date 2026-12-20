@@ -4937,11 +4937,18 @@ impl NotifyApp {
                                     } else {
                                         ui.text(title.replace(['\r', '\n'], " ")).font_bold().truncate().w_fill();
                                     }
-                                    if card.message_count > 1 {
-                                        header_metadata(ui, &format!("{} tin", card.message_count));
-                                    }
-                                    if !time.is_empty() {
-                                        header_metadata(ui, &time);
+                                    // Narrow cards cannot fit count/time beside the
+                                    // five controls plus a title ellipsis: the expand
+                                    // cell pushed ✕ past the card edge at 190 px.
+                                    // The metadata yields first; the normal width
+                                    // (>= NARROW_IMAGE_WIDTH) keeps the approved layout.
+                                    if !tight {
+                                        if card.message_count > 1 {
+                                            header_metadata(ui, &format!("{} tin", card.message_count));
+                                        }
+                                        if !time.is_empty() {
+                                            header_metadata(ui, &time);
+                                        }
                                     }
                                     if expanded && header_button_dimmed(ui, "Thu nhỏ", IconName::ChevronUp, false, false, dimmed) {
                                         collapse = true;
