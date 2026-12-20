@@ -34,6 +34,8 @@ use zrust_notify_cpui::toast_lock;
 use zrust_notify_cpui::winpos;
 use zrust_notify_cpui::update::{self, UpdateEvent};
 use zrust_notify_cpui::changelog;
+use zrust_notify_cpui::chat_history::ChatHistory;
+use zrust_notify_cpui::chatwindow::{self, ChatPositions, ChatVm, ChatWindows};
 
 use crate::tray;
 use crate::winutil;
@@ -102,6 +104,14 @@ pub enum AppMsg {
     PopupChanged,
     InteractionState(u64, String, Result<Message, Error>),
     Update(UpdateEvent),
+    /// Nút phóng trên thẻ toast: mở/focus cửa sổ chat (account, conv, title, can_reply).
+    ChatExpand(String, String, String, bool),
+    /// Hành động từ cửa sổ chat (account, conv, action).
+    ChatAction(String, String, crate::chatwindow_cpui::Action),
+    /// Lịch sử RAM vừa đổi (open/load_more/retry xong) — vẽ lại cửa sổ.
+    ChatHistoryChanged(String, String),
+    /// Kết quả gửi tin từ composer cửa sổ chat (account, conv, cli_msg_id, result).
+    ChatSendResult(String, String, String, Result<(), String>),
     /// Update-only status, including attempts made while an operation is busy.
     UpdateStatus(String),
     UpdateReady(update::Release),
@@ -439,6 +449,31 @@ fn open_image(ui: &mut Ui<'_>, media: zrust_notify_cpui::engine::Media, owner: S
     }).unwrap_or((1280.0, 960.0));
     let size = zrust_notify_cpui::image_viewer::window_size(dimensions, viewport);
     ui.open_window(image_window(), image_viewer_options(size));
+}
+
+/// Mở viewer ảnh từ cửa sổ chat: dùng lại TOAST_IMAGES + image_viewer geometry
+/// và cửa sổ viewer hiện có, nhưng mở bằng AppControl (chat_action không có Ui).
+fn open_chat_image(app: &mut AppControl<'_>, media: zrust_notify_cpui::engine::Media, owner: String) {
+    let dimensions = TOAST_IMAGES.with(|images| {
+        let mut images = images.borrow_mut();
+        images.close_viewer();
+        images.cache.set_viewer(Some(&media.href));
+        images.viewer_owner = owner;
+        let dimensions = match images.cache.request_gated(
+            &media.href, MediaVariant::Full, true, &images.viewer_owner, false, true,
+        ) {
+            MediaState::Ready { width, height, .. } => (width, height),
+            _ => (media.width, media.height),
+        };
+        images.viewer = Some(media);
+        (dimensions.0 as f32, dimensions.1 as f32)
+    });
+    let viewport = winutil::work_area("").map(|(left, top, right, bottom)| {
+        let scale = winutil::system_scale_factor().max(1.0);
+        ((right - left) as f32 / scale, (bottom - top) as f32 / scale)
+    }).unwrap_or((1280.0, 960.0));
+    let size = zrust_notify_cpui::image_viewer::window_size(dimensions, viewport);
+    app.open_window(image_window(), image_viewer_options(size));
 }
 
 fn image_viewer_options(size: (f32, f32)) -> Options {
@@ -994,6 +1029,20 @@ pub struct NotifyApp {
     alert_hover_in: Option<i64>,
     alert_hover_out: Option<i64>,
     toasts: ToastStack,
+    /// Chặng B1: engine RAM lịch sử (chặng A) + registry cửa sổ chat.
+    chat_history: Arc<ChatHistory>,
+    chat_windows: ChatWindows,
+    chat_positions: ChatPositions,
+    chat_views: HashMap<(String, String), crate::chatwindow_cpui::ChatWindowView>,
+    chat_rects: HashMap<(String, String), chatwindow::ChatRect>,
+    chat_can_reply: Mutex<HashMap<(String, String), bool>>,
+    /// Tin engine::Message gần nhất mỗi hội thoại (provenance để gửi/react).
+    chat_last_msg: Mutex<HashMap<(String, String), Message>>,
+    /// Chặng C: persist JSONL opt-in từng hội thoại (None nếu thiếu %APPDATA%).
+    chat_store: Option<crate::chat_persist::ChatStore>,
+    chat_save_local: crate::chat_persist::SaveLocalToggles,
+    chat_stats: Mutex<HashMap<(String, String), crate::chat_persist::StoredStats>>,
+    chat_confirm_delete: HashSet<(String, String)>,
     popup_size: (f32, f32),
     popup_pos: (f32, f32),
     started: bool,
@@ -1145,6 +1194,8 @@ impl NotifyApp {
             window_positions: self.window_positions.clone(),
             window_monitor: self.window_monitor.clone(),
             bubble_positions: self.bubble_positions.clone(),
+            chat_positions: self.chat_positions.clone(),
+            chat_save_local: self.chat_save_local.clone(),
         }
     }
 
@@ -1180,6 +1231,8 @@ impl NotifyApp {
         self.window_positions = settings.window_positions;
         self.window_monitor = settings.window_monitor;
         self.bubble_positions = self.contacts_state.bubble_positions.clone();
+        self.chat_positions = settings.chat_positions.clone();
+        self.chat_save_local = settings.chat_save_local.clone();
     }
 
     /// Publish the panel mode + selected monitor to the edge watcher thread.
@@ -2167,10 +2220,524 @@ impl NotifyApp {
             self.popup_mgr.clear_alerts(true);
         }
         self.observe_contact(&message);
-        if self.notifications_enabled {
+        let (conversation, _) = image_identity(&message);
+        if self.chat_windows.has_window(&message.account, &conversation) {
+            // Hội thoại đang mở cửa sổ chat: tin vào thẳng cửa sổ (RAM + badge),
+            // không nhảy toast nữa (SPEC §2).
+            self.chat_can_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((message.account.clone(), conversation.clone()), message.can_reply());
+            self.chat_last_msg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((message.account.clone(), conversation.clone()), message.clone());
+            self.chat_history.apply_sse(&message.account, &conversation, &message);
+            self.bus.push(AppMsg::ChatHistoryChanged(message.account.clone(), conversation));
+        } else if self.notifications_enabled {
             self.route_popup(message);
         }
         let _ = ack.send(Ok(()));
+    }
+}
+
+impl NotifyApp {
+    fn chat_window(account: &str, conv: &str) -> Window {
+        Window::named(chatwindow::window_name(account, conv))
+    }
+
+    /// Options cửa sổ chat: CPUI riêng 720×860 mặc định, resize được, tiêu đề =
+    /// tên hội thoại, taskbar hiện bình thường (KHÔNG skip_taskbar).
+    fn chat_options(&self, title: &str, rect: chatwindow::ChatRect) -> Options {
+        let title = if title.trim().is_empty() { "Zalo Toast — Chat" } else { title };
+        Options::new(title)
+            .size(rect.w as f32, rect.h as f32)
+            .min_size(chatwindow::MIN_WIDTH, chatwindow::MIN_HEIGHT)
+            .position(rect.x as f32, rect.y as f32)
+            .resizable(true)
+            .appearance(Appearance::Dark)
+            .themes(dark_theme(), dark_theme())
+    }
+
+    fn chat_work_area(&self) -> (i32, i32, i32, i32) {
+        let scale = winutil::system_scale_factor();
+        winutil::work_area(&self.monitor)
+            .map(|physical| winpos::logical_work_area(physical, scale))
+            .unwrap_or((0, 0, 1920, 1080))
+    }
+
+    fn open_chat_window(
+        &mut self,
+        app: &mut AppControl<'_>,
+        account: &str,
+        conv: &str,
+        title: &str,
+        can_reply: bool,
+    ) {
+        let outcome = self.chat_windows.expand(account, conv, title);
+        let window = Self::chat_window(account, conv);
+        self.chat_can_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((account.to_string(), conv.to_string()), can_reply);
+        if outcome == chatwindow::ExpandOutcome::FocusExisting {
+            // Đã có cửa sổ: đưa lên trước + focus, không mở trùng, không tải lại.
+            app.focus_window(window);
+            return;
+        }
+        // Chặng C: bật Lưu local → đọc file hiện ngay (offline xem được), rồi
+        // open() bên dưới fetch bù từ node và khử trùng msg_id. Tắt = RAM-only.
+        let key = (account.to_string(), conv.to_string());
+        if let Some(store) = self.chat_store.clone() {
+            let stats = store.stats(account, conv);
+            self.chat_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), stats);
+            if self.chat_save_local.is_enabled(account, conv) {
+                let local = store.read(account, conv);
+                if !local.is_empty() {
+                    self.chat_history.preload(account, conv, local);
+                }
+            }
+        }
+        let rect = self.chat_positions.restore(&self.monitor, self.chat_work_area());
+        let title = self
+            .chat_windows
+            .get(account, conv)
+            .map(|w| w.title.clone())
+            .unwrap_or_else(|| title.to_string());
+        app.open_window(window, self.chat_options(&title, rect));
+        app.focus_window(window);
+        // Cache A: RAM có rồi thì open() no-op (mở tức thì); chưa có thì tải trang
+        // đầu 100 tin ở thread nền để không chặn UI thread.
+        if let Some(session) = self.session.clone() {
+            let history = self.chat_history.clone();
+            let bus = self.bus.clone();
+            let (a, c) = (account.to_string(), conv.to_string());
+            std::thread::spawn(move || {
+                history.open(&session, &a, &c);
+                bus.push(AppMsg::ChatHistoryChanged(a, c));
+            });
+        }
+    }
+
+    fn persist_chat_positions(&mut self, key: &(String, String)) {
+        if let Some(rect) = self.chat_rects.get(key).copied() {
+            self.chat_positions.remember(&self.monitor, rect);
+        }
+        let Some(path) = self.env_path.clone() else { return; };
+        let result = (|| -> Result<(), &'static str> {
+            let mut saved = settings::load(&path)?.unwrap_or_default();
+            saved.chat_positions = self.chat_positions.clone();
+            settings::save(&path, &saved)
+        })();
+        if let Err(error) = result {
+            self.status = format!("Không lưu được vị trí cửa sổ chat: {error}");
+        }
+    }
+
+    /// Chặng C: lưu trạng thái toggle Lưu local vào settings (.env), không đụng khóa khác.
+    fn persist_chat_save_local(&mut self) {
+        let Some(path) = self.env_path.clone() else {
+            self.status = "Không xác định được .env; trạng thái Lưu local chưa lưu.".to_string();
+            return;
+        };
+        let result = (|| -> Result<(), &'static str> {
+            let mut saved = settings::load(&path)?.unwrap_or_default();
+            saved.chat_save_local = self.chat_save_local.clone();
+            settings::save(&path, &saved)
+        })();
+        if let Err(error) = result {
+            self.status = format!("Không lưu được trạng thái Lưu local: {error}");
+        }
+    }
+
+    /// Chặng C: append snapshot RAM vào JSONL khi toggle hội thoại đang BẬT.
+    /// Toggle TẮT = không chạm đĩa (RAM-only tuyệt đối).
+    fn persist_chat_snapshot(&mut self, account: &str, conv: &str) {
+        let Some(store) = self.chat_store.clone() else { return; };
+        if !self.chat_save_local.is_enabled(account, conv) {
+            return;
+        }
+        let snap = self.chat_history.snapshot(account, conv);
+        if snap.messages.is_empty() {
+            return;
+        }
+        match crate::chat_persist::persist_messages_if_enabled(
+            &self.chat_save_local,
+            &store,
+            account,
+            conv,
+            &snap.messages,
+        ) {
+            Ok(stats) => {
+                self.chat_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((account.to_string(), conv.to_string()), stats);
+            }
+            Err(error) => {
+                self.status = format!("Không lưu được lịch sử chat local: {error}");
+            }
+        }
+    }
+
+    fn chat_action(
+        &mut self,
+        app: &mut AppControl<'_>,
+        account: &str,
+        conv: &str,
+        action: crate::chatwindow_cpui::Action,
+    ) {
+        use crate::chatwindow_cpui::Action;
+        let key = (account.to_string(), conv.to_string());
+        match action {
+            Action::Minimize => {
+                // Thu về toast: đóng cửa sổ, GIỮ RAM lịch sử + draft; thẻ toast
+                // hoạt động lại (không còn trong registry).
+                self.chat_windows.minimize(account, conv);
+                self.chat_views.remove(&key);
+                self.chat_can_reply.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                app.close_window(Self::chat_window(account, conv));
+                self.persist_chat_positions(&key);
+            }
+            Action::Close => {
+                // Tắt hẳn (✕): đóng + giải phóng RAM engine của hội thoại.
+                self.chat_windows.close_hard(&self.chat_history, account, conv);
+                self.chat_views.remove(&key);
+                self.chat_can_reply.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                app.close_window(Self::chat_window(account, conv));
+                self.persist_chat_positions(&key);
+            }
+            Action::Retry => {
+                if let Some(session) = self.session.clone() {
+                    let history = self.chat_history.clone();
+                    let bus = self.bus.clone();
+                    let (a, c) = (account.to_string(), conv.to_string());
+                    std::thread::spawn(move || {
+                        history.retry(&session, &a, &c);
+                        bus.push(AppMsg::ChatHistoryChanged(a, c));
+                    });
+                }
+            }
+            Action::LoadMore => {
+                if let Some(session) = self.session.clone() {
+                    let history = self.chat_history.clone();
+                    let bus = self.bus.clone();
+                    let (a, c) = (account.to_string(), conv.to_string());
+                    std::thread::spawn(move || {
+                        history.load_more(&session, &a, &c);
+                        bus.push(AppMsg::ChatHistoryChanged(a, c));
+                    });
+                }
+            }
+            Action::JumpToBottom => {
+                self.chat_history.mark_scrolled_to_bottom(account, conv);
+            }
+            // Chặng C: toggle Lưu local opt-in từng hội thoại, persist settings.
+            Action::ToggleMenu => {}
+            Action::ToggleSave => {
+                let on = !self.chat_save_local.is_enabled(account, conv);
+                if on && self.chat_store.is_none() {
+                    self.status = crate::chat_persist::NO_STORE_ERROR.to_string();
+                } else {
+                    self.chat_save_local.set(account, conv, on);
+                    self.persist_chat_save_local();
+                    if on {
+                        if let Some(store) = self.chat_store.clone() {
+                            let snap = self.chat_history.snapshot(account, conv);
+                            match store.append(account, conv, &snap.messages) {
+                                Ok(stats) => {
+                                    self.chat_stats
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(key.clone(), stats);
+                                    self.status = format!(
+                                        "Đã bật Lưu local cho hội thoại — {}",
+                                        crate::chat_persist::storage_summary(&stats).to_lowercase()
+                                    );
+                                }
+                                Err(error) => {
+                                    self.chat_save_local.set(account, conv, false);
+                                    self.persist_chat_save_local();
+                                    self.status = format!("Không bật được Lưu local: {error}");
+                                }
+                            }
+                        }
+                    } else {
+                        // Không xóa lén: hỏi [Xóa] [Giữ lại] nếu đã có dữ liệu.
+                        let stats = self
+                            .chat_store
+                            .as_ref()
+                            .map(|s| s.stats(account, conv))
+                            .unwrap_or_default();
+                        self.chat_stats
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key.clone(), stats);
+                        if stats.messages > 0 {
+                            self.chat_confirm_delete.insert(key.clone());
+                        }
+                        self.status = "Đã tắt Lưu local.".to_string();
+                    }
+                }
+                self.bus.push(AppMsg::ChatHistoryChanged(account.to_string(), conv.to_string()));
+            }
+            Action::DeleteStored => {
+                let stats = self
+                    .chat_store
+                    .as_ref()
+                    .map(|s| s.stats(account, conv))
+                    .unwrap_or_default();
+                self.chat_stats
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), stats);
+                if stats.messages > 0 {
+                    self.chat_confirm_delete.insert(key.clone());
+                }
+                self.bus.push(AppMsg::ChatHistoryChanged(account.to_string(), conv.to_string()));
+            }
+            Action::ConfirmDelete(choice) => {
+                if choice {
+                    if let Some(store) = &self.chat_store {
+                        match store.delete(account, conv) {
+                            Ok(()) => self.status = "Đã xóa dữ liệu đã lưu của hội thoại.".to_string(),
+                            Err(error) => self.status = error,
+                        }
+                    }
+                    self.chat_stats
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key.clone(), Default::default());
+                } else {
+                    self.status = "Đã giữ lại dữ liệu đã lưu.".to_string();
+                }
+                self.chat_confirm_delete.remove(&key);
+                self.bus.push(AppMsg::ChatHistoryChanged(account.to_string(), conv.to_string()));
+            }
+            Action::DraftChanged(text) => {
+                // Giữ draft trong engine RAM: thu về toast/mở lại vẫn còn.
+                self.chat_history.set_draft(account, conv, text);
+            }
+            Action::Send { cli_msg_id, idem, text, quote } => {
+                self.start_chat_send(account, conv, &cli_msg_id, &idem, &text, quote);
+            }
+            Action::RetrySend(cli) => {
+                let item = self
+                    .chat_views
+                    .get(&key)
+                    .and_then(|v| v.composer.get(&cli).cloned());
+                if let Some(item) = item {
+                    self.start_chat_send(
+                        account,
+                        conv,
+                        &item.cli_msg_id,
+                        &item.idem,
+                        &item.text,
+                        item.quote.as_ref().map(|q| q.index),
+                    );
+                }
+            }
+            // View đã đặt/hủy quote + trạng thái composer; không cần host làm gì thêm.
+            Action::ReplyTo(_) | Action::CancelReply => {}
+            Action::React { index, icon } => {
+                self.chat_react(account, conv, index, &icon);
+            }
+            Action::OpenImage(index) => {
+                let snap = self.chat_history.snapshot(account, conv);
+                if let Some(m) = snap.messages.get(index) {
+                    if let Some(media) = &m.media {
+                        let media = zrust_notify_cpui::engine::Media {
+                            href: media.href.clone(),
+                            thumb: media.thumb.clone(),
+                            width: media.width,
+                            height: media.height,
+                        };
+                        open_chat_image(app, media, format!("chat|{account}|{conv}"));
+                    }
+                }
+            }
+            Action::Download(index) => {
+                let snap = self.chat_history.snapshot(account, conv);
+                if let Some(m) = snap.messages.get(index) {
+                    if let Some(crate::chatwindow::MediaAction::Download { href, title }) =
+                        crate::chatwindow::download_command(m)
+                    {
+                        let dir = winutil::downloads_dir().and_then(|dir| {
+                            if dir.is_dir() { Ok(dir) } else { Err("không có thư mục Downloads".to_string()) }
+                        });
+                        let k = format!("chat|{account}|{conv}|{}|{href}", m.msg_id);
+                        match dir {
+                            Ok(dir) => self.file_downloads.start(k, href, title, dir),
+                            Err(reason) => self.file_downloads.fail(&k, &reason),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gửi tin composer qua đúng đường send hiện có (send_reply/quote/mention,
+    /// idem giữ nguyên khi Gửi lại). Lỗi/mất nối → Failed + giữ draft, KHÔNG
+    /// xếp hàng âm thầm.
+    fn start_chat_send(
+        &mut self,
+        account: &str,
+        conv: &str,
+        cli: &str,
+        idem: &str,
+        text: &str,
+        quote_index: Option<usize>,
+    ) {
+        let key = (account.to_string(), conv.to_string());
+        let fail = |this: &mut Self, reason: &str| {
+            if let Some(v) = this.chat_views.get_mut(&key) {
+                v.composer.fail(cli, reason);
+            }
+            this.status = format!("Gửi lỗi: {reason} — giữ draft, không xếp hàng ẩn. Bấm Gửi lại để thử.");
+            this.bus.push(AppMsg::ChatHistoryChanged(account.to_string(), conv.to_string()));
+        };
+        let connected = self.status_live_connected();
+        if !connected {
+            fail(self, "mất kết nối — giữ draft");
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            fail(self, "chưa kết nối node — giữ draft");
+            return;
+        };
+        let last = self
+            .chat_last_msg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let Some(msg) = last else {
+            fail(self, "chưa có tin gốc để gửi — giữ draft");
+            return;
+        };
+        let quoted = if let Some(qi) = quote_index {
+            let snap = self.chat_history.snapshot(account, conv);
+            match snap.messages.get(qi) {
+                Some(qm) if qm.msg_id == msg.msg_id => true,
+                _ => {
+                    fail(self, "tin gốc trích dẫn không còn khớp — bỏ trích dẫn rồi gửi lại");
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        let bus = self.bus.clone();
+        let (a, c) = (account.to_string(), conv.to_string());
+        let (cli_s, idem_s, text_s) = (cli.to_string(), idem.to_string(), text.to_string());
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                if msg.is_group {
+                    let mention_name = format!("@{}", msg.sender);
+                    let reply_text = format!("{} {}", mention_name, text_s);
+                    session
+                        .send_reply_quoted_with_mention(&msg, &reply_text, &idem_s, &mention_name)
+                        .map_err(|e| e.message().to_string())
+                } else if quoted {
+                    session
+                        .send_reply_quoted(&msg, &text_s, &idem_s)
+                        .map_err(|e| e.message().to_string())
+                } else {
+                    session
+                        .send_reply(&msg, &text_s, &idem_s)
+                        .map_err(|e| e.message().to_string())
+                }
+            })();
+            bus.push(AppMsg::ChatSendResult(a, c, cli_s, result));
+            bus.push(AppMsg::ChatHistoryChanged(
+                // wake để vẽ lại trạng thái Sending/Failed
+                String::new(),
+                String::new(),
+            ));
+        });
+    }
+
+    /// React trên tin trong cửa sổ chat (idem ổn định theo tin+icon).
+    fn chat_react(&mut self, account: &str, conv: &str, index: usize, icon: &str) {
+        let Some(session) = self.session.clone() else {
+            self.status = "Chưa kết nối node — không thả được react.".to_string();
+            return;
+        };
+        let snap = self.chat_history.snapshot(account, conv);
+        let Some(hm) = snap.messages.get(index) else { return; };
+        let last = self
+            .chat_last_msg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(account.to_string(), conv.to_string()))
+            .cloned();
+        let Some(msg) = last.filter(|m| m.msg_id == hm.msg_id) else {
+            self.status = "Không còn nguồn tin để thả react (cần tin mới từ node).".to_string();
+            return;
+        };
+        let idem = crate::chatwindow::stable_idem("chat-react", account, conv, &format!("{}|{icon}", hm.msg_id));
+        let bus = self.bus.clone();
+        let icon_s = icon.to_string();
+        std::thread::spawn(move || {
+            let result = session.react(&msg, &icon_s, None, &idem);
+            bus.push(AppMsg::StatusLine(match result {
+                Ok(()) => format!("Đã gửi react {icon_s}."),
+                Err(e) => format!("React lỗi: {}", e.message()),
+            }));
+        });
+    }
+
+    fn chat_ui_at(&mut self, ui: &mut Ui<'_>, account: &str, conv: &str, now_ms: i64) {
+        let key = (account.to_string(), conv.to_string());
+        let snap = self.chat_history.snapshot(account, conv);
+        let title = self
+            .chat_windows
+            .get(account, conv)
+            .map(|w| w.title.clone())
+            .unwrap_or_default();
+        let connected = self.status_live_connected();
+        let save_local = self.chat_save_local.is_enabled(account, conv);
+        let stored = self
+            .chat_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| {
+                self.chat_store
+                    .as_ref()
+                    .map(|s| s.stats(account, conv))
+                    .unwrap_or_default()
+            });
+        let show_confirm = self.chat_confirm_delete.contains(&key);
+        let can_reply = self
+            .chat_can_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(true);
+        let view = self.chat_views.entry(key.clone()).or_default();
+        let vm = ChatVm::from_history(account, conv, &title, &snap, connected, save_local, can_reply)
+            .with_storage(stored.messages, stored.bytes)
+            .with_delete_confirm(show_confirm);
+        view.ui(ui, &vm, now_ms);
+        let actions: Vec<_> = view.drain_actions().collect();
+        if let Some((wx, wy)) = ui.window_position() {
+            let (sw, sh) = ui.window_size();
+            if sw > 0.0 && sh > 0.0 {
+                self.chat_rects.insert(
+                    key,
+                    chatwindow::ChatRect::new(wx as i32, wy as i32, sw as i32, sh as i32),
+                );
+            }
+        }
+        for action in actions {
+            self.bus.push(AppMsg::ChatAction(account.to_string(), conv.to_string(), action));
+        }
     }
 }
 
@@ -2422,6 +2989,42 @@ impl App for NotifyApp {
                         }
                     }
                 }
+                AppMsg::ChatExpand(account, conv, title, can_reply) => {
+                    self.open_chat_window(app, &account, &conv, &title, can_reply);
+                }
+                AppMsg::ChatAction(account, conv, action) => {
+                    self.chat_action(app, &account, &conv, action);
+                }
+                AppMsg::ChatHistoryChanged(account, conv) => {
+                    if !account.is_empty() {
+                        self.persist_chat_snapshot(&account, &conv);
+                    }
+                }
+                AppMsg::ChatSendResult(account, conv, cli, result) => {
+                    let key = (account.clone(), conv.clone());
+                    let mut clear_sent = false;
+                    if let Some(v) = self.chat_views.get_mut(&key) {
+                        match &result {
+                            Ok(()) => {
+                                v.composer.succeed(&cli);
+                                clear_sent = v.composer.sending().is_none();
+                            }
+                            Err(reason) => {
+                                // Lỗi gửi: Failed + giữ/khôi phục draft, không xếp hàng ẩn.
+                                v.composer.fail(&cli, reason);
+                            }
+                        }
+                    }
+                    if clear_sent {
+                        if let Some(v) = self.chat_views.get_mut(&key) {
+                            v.composer.clear_sent();
+                        }
+                    }
+                    self.status = match result {
+                        Ok(()) => "Node đã nhận yêu cầu gửi; chưa xác nhận người nhận đã nhận tin.".to_string(),
+                        Err(reason) => format!("Gửi lỗi: {reason} — giữ draft, không xếp hàng ẩn."),
+                    };
+                }
                 AppMsg::PopupChanged => {}
                 AppMsg::UpdateStatus(status) => {
                     self.update_status = status;
@@ -2506,6 +3109,16 @@ impl App for NotifyApp {
         if window == image_window() {
             TOAST_IMAGES.with(|images| images.borrow_mut().close_viewer());
         }
+        for (account, conv) in self.chat_windows.keys() {
+            if window == Self::chat_window(&account, &conv) {
+                // OS close (Alt+F4) = thu về toast: giữ RAM lịch sử + draft.
+                let key = (account.clone(), conv.clone());
+                self.chat_windows.os_close(&account, &conv);
+                self.chat_views.remove(&key);
+                self.chat_can_reply.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                self.persist_chat_positions(&key);
+            }
+        }
         if window == popup_window() {
             TOAST_IMAGES.with(|images| images.borrow_mut().finish_frame());
             self.popup_open = false;
@@ -2548,6 +3161,12 @@ impl App for NotifyApp {
         if ui.window() == bubble_window() {
             self.bubble_ui_at(ui, wall_now_ms());
             return;
+        }
+        for (account, conv) in self.chat_windows.keys() {
+            if ui.window() == Self::chat_window(&account, &conv) {
+                self.chat_ui_at(ui, &account, &conv, wall_now_ms());
+                return;
+            }
         }
         if ui.window() == popup_window() {
             self.popup_ui(ui);
@@ -3447,6 +4066,17 @@ impl NotifyApp {
                     }
                 }
             }
+            for (acc, conv) in self.chat_views.keys() {
+                let snap = self.chat_history.snapshot(acc, conv);
+                for m in snap.messages {
+                    if let Some(media) = &m.media {
+                        let href = if media.href.trim().is_empty() { media.thumb.trim() } else { media.href.trim() };
+                        if !href.is_empty() {
+                            keep.insert(format!("chat|{acc}|{conv}|{}|{href}", m.msg_id));
+                        }
+                    }
+                }
+            }
             self.file_downloads.cancel_except(&keep);
         }
         let overflow = self.popup_mgr.overflow();
@@ -4068,6 +4698,7 @@ impl NotifyApp {
         let auto_images = self.image_prefs.enabled(&card.message.account, &conversation);
         let filtered = self.filter_prefs.enabled(&card.message.account, &conversation);
         let mut filter_clicked = false;
+        let mut expand_clicked = false;
         // card_ui owns its measurement contract, including direct renderers
         // which do not pass the previous frame's returned history viewport.
         let history_viewport_rect = history_viewport_rect
@@ -4317,6 +4948,7 @@ impl NotifyApp {
                                     }
                                     let pin = if card.pinned { "Bỏ ghim" } else { "Ghim" };
                                     toggle_pin = header_button_dimmed(ui, pin, IconName::Pin, card.pinned, false, dimmed);
+                                    if expand_button_dimmed(ui, dimmed, busy) { expand_clicked = true; }
                                     filter_clicked = filter_button_dimmed(ui, filtered, dimmed);
                                     let auto = if auto_images { "Tắt tự tải ảnh" } else { "Bật tự tải ảnh" };
                                     if header_button_dimmed(ui, auto, IconName::Image, auto_images, false, dimmed) {
@@ -5103,6 +5735,20 @@ impl NotifyApp {
         if dismiss && !busy {
             mgr.dismiss(card.id);
         }
+        if expand_clicked && !busy {
+            let (conversation, _) = image_identity(&card.message);
+            let title = if card.message.conversation_name.trim().is_empty() {
+                card.message.sender.clone()
+            } else {
+                card.message.conversation_name.clone()
+            };
+            self.bus.push(AppMsg::ChatExpand(
+                card.message.account.clone(),
+                conversation,
+                title,
+                card.message.can_reply(),
+            ));
+        }
         if send && !busy && !exiting && !dismiss {
             mgr.send(card.id);
             self.composer_open.remove(&card.id);
@@ -5575,6 +6221,38 @@ fn header_metadata(ui: &mut Ui<'_>, text: &str) {
     ui.text(text).muted().w(width).truncate();
 }
 
+/// Nút phóng trên header thẻ toast (SPEC §1): icon vector expand 16×16 trong
+/// cell 22×22, focus được, hover/pressed overlay như nút ghost hiện có, mờ
+/// theo thẻ faded (dimmed), tooltip "Mở cửa sổ chat". Không đổi kích thước
+/// header/wrap; click thẻ vẫn = đọc.
+fn expand_button_dimmed(ui: &mut Ui<'_>, dimmed: bool, disabled: bool) -> bool {
+    let size = crate::chatwindow_cpui::EXPAND_CELL;
+    let response = ui
+        .canvas(size, size)
+        .focusable()
+        .rounded(6)
+        .aria_label(chatwindow::EXPAND_TOOLTIP)
+        .paint(|p| {
+            let r = p.response();
+            let (hovered, pressed, focused) = (r.hovered(), r.pressed(), r.focused());
+            crate::chatwindow_cpui::draw_expand_button(
+                p,
+                cpui::Rect::new(0.0, 0.0, size, size),
+                dimmed,
+                hovered && !disabled,
+                pressed && !disabled,
+                focused,
+            );
+        });
+    if disabled {
+        return false;
+    }
+    let clicked = response.clicked();
+    ui.tooltip_with(&response, chatwindow::EXPAND_TOOLTIP)
+        .delay(Duration::from_millis(toast_lock::TOOLTIP_DELAY_MS));
+    clicked
+}
+
 fn header_button(
     ui: &mut Ui<'_>,
     label: &str,
@@ -5816,6 +6494,18 @@ pub fn run() {
         window_positions: Default::default(),
         window_monitor: String::new(),
         bubble_positions: Default::default(),
+        chat_history: Arc::new(ChatHistory::new()),
+        chat_windows: ChatWindows::new(),
+        chat_positions: ChatPositions::default(),
+        chat_views: HashMap::new(),
+        chat_rects: HashMap::new(),
+        chat_can_reply: Mutex::new(HashMap::new()),
+        chat_last_msg: Mutex::new(HashMap::new()),
+        chat_store: crate::chat_persist::ChatStore::default_root()
+            .map(crate::chat_persist::ChatStore::new),
+        chat_save_local: Default::default(),
+        chat_stats: Mutex::new(HashMap::new()),
+        chat_confirm_delete: HashSet::new(),
         bubble_tip_open: false,
         bubble_tip_want: false,
         bubble_hover_since: None,

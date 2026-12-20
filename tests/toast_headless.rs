@@ -12,6 +12,11 @@ pub use zrust_notify_cpui::contacts_slide;
 mod contacts_cpui;
 #[path = "../src/contacts_bubble.rs"]
 mod contacts_bubble;
+pub use zrust_notify_cpui::chat_history;
+pub use zrust_notify_cpui::chat_persist;
+pub use zrust_notify_cpui::chatwindow;
+#[path = "../src/chatwindow_cpui.rs"]
+mod chatwindow_cpui;
 pub use zrust_notify_cpui::winpos;
 
 const APP_TITLE: &str = "Zalo Toast headless regression";
