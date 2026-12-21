@@ -1,16 +1,18 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.44** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.45** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Sửa 4 lỗi chatwindow theo gốc rễ w1/w2 (tdh-w3)
+## [0.1.45] — 2026-12-21
+
+### Sửa 4 lỗi chatwindow theo gốc rễ w1/w2 (v0.1.45)
 
 - **Tải ảnh/file trong nhóm khóa:** giữ nguyên handler click+href đã xanh; chip tải (`src/chatwindow_cpui.rs`) có hover `#214B44`, press `#28685D`, focus ring teal, disabled `#1F2023/#9AA2AB` khi thiếu liên kết, loading `Đang tải…` khóa click lặp (host map `FileDownloadState` → `ChatVm::with_media_downloads` + repaint 100ms), lỗi `Thử lại`; icon tải vector (mũi tên xuống khay) thay glyph `⬇`.
 - **Hover/focus/press toàn bộ nút cửa sổ chat:** canvas chat gọi `.track_pointer()` để CPUI xin frame khi con trỏ đi giữa các hit rect; Tab/Shift+Tab đi vòng qua các nút theo thứ tự thị giác + Enter/Space kích hoạt; focus ring teal 2px cho header/menu delete/confirm/retry/retry-send/cancel-quote/Gửi/chip; press state cho menu delete/confirm/retry/cancel/send; không đổi geometry/hit rect.
 - **Icon Thu về toast:** thay glyph `⌄` (`src/chatwindow_cpui.rs`) bằng vector chevron + khay toast viewBox 24×24, nét 1.75px round cap/join, căn giữa quang học (bbox nét 1x 8×6 tại tâm ~(491.5,31.5) trong cell 24 tại (480,20)), giữ hit rect 132×32 và label x+26.
 - **Trạng thái kết nối trung thực:** `NotifyApp::status_live_connected()` và `chat_ui_at` đọc `ConnectionTracker::stream_link()` structured thay vì `self.status` dùng chung; `AppMsg::StatusLine` (tải file/phím tắt) không còn đè link; reconnect về `STATUS_CONNECTED` cập nhật cửa sổ đang mở; không tạo SSE/client_id thứ hai. Test đỏ w1/w2 → xanh; w1 hover test sửa lỗi chỉ số pixel (`*4` trên `Vec<u32>`) không nới assertion.
-- **Kiểm chứng/render/docs:** `results/tdh-w3-test.log` (EXIT + pass/fail), render thật `results/tdh-render-2400.png` (production `ChatWindowView::ui`, 2400×1380: đã nối + mất nối, button default/hover/focus/press/disabled, chip states, icon phóng 5×); docs SPEC/README/CHANGELOG cập nhật; **GUI Windows thật + owner duyệt render trước release: NOT_VERIFIED**.
+- **Kiểm chứng/render/docs:** `results/tdh-w3-test.log` ghi 7 lệnh, 47/47 test đạt (mỗi lệnh EXIT=0); render thật `results/tdh-render-2400.png` (production `ChatWindowView::ui`, 2400×1380: đã nối + mất nối, button default/hover/focus/press/disabled, chip states, icon phóng 5×); owner duyệt render 2026-12-21 17:04+07; **GUI Windows thật: NOT_VERIFIED**.
 
 ## [0.1.44] — 2026-12-21
 
