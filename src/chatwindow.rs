@@ -495,6 +495,12 @@ impl ChatVm {
         }
     }
 
+    /// Danh sách đã có tin RAM (seed) nhưng trang history vẫn đang tải:
+    /// giữ tin đang có và hiện chỉ báo tải riêng, không rơi về "Chưa có tin nhắn".
+    pub fn loading_with_messages(&self) -> bool {
+        !self.messages.is_empty() && self.status == HistoryStatus::Loading
+    }
+
     pub fn ui_state(&self) -> ChatUiState {
         if !self.messages.is_empty() {
             return ChatUiState::Ready;

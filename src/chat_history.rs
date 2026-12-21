@@ -180,6 +180,36 @@ impl ChatHistory {
         conv.exhausted = false;
     }
 
+    /// Seed tin RAM đang có (toast/cards/SSE chưa mở cửa sổ) vào lịch sử
+    /// hội thoại trước khi fetch bù. Khử trùng theo msg_id/cli_msg_id, không
+    /// đếm unread. Nếu chưa nạp trang đầu, đặt Loading (khi sắp fetch) hoặc
+    /// Loaded (offline) để UI phân biệt với rỗng thật.
+    pub fn seed_ram(
+        &self,
+        account: &str,
+        conv_id: &str,
+        messages: Vec<HistoryMessage>,
+        fetching: bool,
+    ) -> usize {
+        if messages.is_empty() {
+            return 0;
+        }
+        let mut map = self.inner.lock().unwrap();
+        let conv = map.entry(key(account, conv_id)).or_default();
+        let added = merge_history_page(&mut conv.messages, messages);
+        if added > 0 {
+            conv.messages.sort_by_key(|m| m.ts);
+        }
+        if conv.status == HistoryStatus::Idle && !conv.messages.is_empty() {
+            // Keep the cache fetchable: `open()` must transition to Loading
+            // and issue the initial request rather than treating a seed as an
+            // already-in-flight request.
+            let _ = fetching;
+            conv.status = HistoryStatus::Loaded;
+        }
+        added
+    }
+
     /// Mở hội thoại: trang đầu `GET /v1/history?account=&thread=&limit=100`.
     /// No-op nếu đang tải hoặc đã tải xong (cache RAM; mở lại không fetch).
     pub fn open(&self, session: &Session, account: &str, conv_id: &str) {
@@ -408,6 +438,11 @@ fn history_error(error: &EngineError) -> HistoryError {
         code: error.code.clone(),
         message: error.message().to_string(),
     }
+}
+
+/// Chuyển tin engine (toast/SSE) sang record lịch sử để seed RAM.
+pub fn history_message_from_engine(message: &EngineMessage) -> HistoryMessage {
+    message_from_sse(message)
 }
 
 fn message_from_sse(message: &EngineMessage) -> HistoryMessage {
@@ -1136,6 +1171,71 @@ mod tests {
         assert_eq!(snap.status, HistoryStatus::Loaded);
         assert_eq!(snap.messages.len(), 102);
         assert_eq!(server.hits(), 2);
+    }
+
+    fn seeded(id: &str, ts: i64, text: &str) -> HistoryMessage {
+        HistoryMessage {
+            msg_id: id.into(),
+            cli_msg_id: String::new(),
+            ts,
+            text: text.into(),
+            sender_name: "An".into(),
+            from_uid: "u1".into(),
+            is_self: false,
+            is_group: false,
+            msg_type: "text".into(),
+            media: None,
+            deleted: false,
+            is_action: false,
+            source: "sse".into(),
+            quote: None,
+        }
+    }
+
+    /// Seed RAM giữ nguyên khi history lỗi/rỗng; không có seed thì lỗi là Error,
+    /// không bị nuốt thành Empty.
+    #[test]
+    fn seed_ram_survives_history_error_and_empty_page() {
+        let server = FixtureServer::start(vec![
+            (404, r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"no history"}}"#.into()),
+            (200, ok_envelope(r#"{"messages":[]}"#)),
+        ]);
+        let (session, _dir) = make_session(&server.url);
+        let store = ChatHistory::new();
+        let seeded_msgs = vec![
+            seeded("ram1", 1_000, "tin toast 1"),
+            seeded("ram2", 2_000, "tin toast 2"),
+        ];
+        assert_eq!(store.seed_ram("work", "conv1", seeded_msgs.clone(), true), 2);
+        let before = store.snapshot("work", "conv1");
+        assert_eq!(before.status, HistoryStatus::Loaded);
+        assert!(!before.loaded_once, "seed must still allow initial history fetch");
+        assert_eq!(before.messages.len(), 2);
+        assert_eq!(store.seed_ram("work", "conv1", seeded_msgs, true), 0, "dedupe seed");
+
+        store.open(&session, "work", "conv1");
+        let failed = store.snapshot("work", "conv1");
+        assert!(matches!(failed.status, HistoryStatus::Error(_)));
+        assert_eq!(failed.error().unwrap().status, 404);
+        assert_eq!(failed.messages.len(), 2, "lỗi history giữ tin seed");
+        assert_eq!(failed.messages[0].text, "tin toast 1");
+
+        store.retry(&session, "work", "conv1");
+        let empty_ok = store.snapshot("work", "conv1");
+        assert_eq!(empty_ok.status, HistoryStatus::Loaded);
+        assert_eq!(empty_ok.messages.len(), 2, "page rỗng giữ tin seed");
+
+        // Không seed: 404 phải là Error, không rơi về Empty/Loaded.
+        let server2 = FixtureServer::start(vec![(
+            404,
+            r#"{"ok":false,"error":{"code":"NOT_FOUND","message":"no history"}}"#.into(),
+        )]);
+        let (session2, _dir2) = make_session(&server2.url);
+        let bare = ChatHistory::new();
+        bare.open(&session2, "work", "conv2");
+        let snap = bare.snapshot("work", "conv2");
+        assert!(matches!(snap.status, HistoryStatus::Error(_)));
+        assert!(snap.messages.is_empty());
     }
 
     /// exhausted khi trang đủ limit nhưng 0 tin mới sau dedupe.

@@ -133,10 +133,11 @@ impl ToastFilter {
         format!("Chỉ hội thoại: {primary} ({detail} — {account})")
     }
 
-    /// Clear the "chỉ hội thoại này" selector: the conversation and
-    /// account fields are emptied and the filter falls back to
-    /// substring mode (keyword only).
+    /// Xoá hẳn bộ lọc đã lưu: tắt `enabled` và xoá selector + các trường
+    /// conversation/account/keyword liên quan để mở lại app không tự bật lọc.
     pub fn clear_selected(mut self) -> Self {
+        self.enabled = false;
+        self.keyword.clear();
         self.selected = false;
         self.selected_group = None;
         self.selected_name.clear();
@@ -1381,6 +1382,21 @@ impl Manager {
     /// The newest eligible regular cards occupy the stack; older retained cards
     /// reappear when a slot opens. Arrival count and latest reply provenance stay
     /// unprojected so filter changes do not masquerade as new arrivals.
+    /// Mọi tin RAM đã nhận của một hội thoại (kể cả tin đang bị bộ lọc ẩn),
+    /// dùng để seed cửa sổ chat khi mở.
+    pub fn conversation_messages(&self, account: &str, conversation: &str) -> Vec<Message> {
+        let g = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        for card in &g.cards {
+            for m in card.messages.iter() {
+                if m.account == account && m.conversation_id == conversation {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn snapshot(&self) -> Vec<Card> {
         let g = self.inner.lock().unwrap();
         let regular_count = g.cards.iter()

@@ -2221,6 +2221,13 @@ impl NotifyApp {
         }
         self.observe_contact(&message);
         let (conversation, _) = image_identity(&message);
+        // Luôn ghi tin vào ChatHistory + chat_last_msg TRƯỚC nhánh cửa sổ, để
+        // mở cửa sổ sau vẫn có tin RAM để seed (không hiện "Chưa có tin nhắn").
+        self.chat_last_msg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((message.account.clone(), conversation.clone()), message.clone());
+        self.chat_history.apply_sse(&message.account, &conversation, &message);
         if self.chat_windows.has_window(&message.account, &conversation) {
             // Hội thoại đang mở cửa sổ chat: tin vào thẳng cửa sổ (RAM + badge),
             // không nhảy toast nữa (SPEC §2).
@@ -2228,11 +2235,6 @@ impl NotifyApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert((message.account.clone(), conversation.clone()), message.can_reply());
-            self.chat_last_msg
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((message.account.clone(), conversation.clone()), message.clone());
-            self.chat_history.apply_sse(&message.account, &conversation, &message);
             self.bus.push(AppMsg::ChatHistoryChanged(message.account.clone(), conversation));
         } else if self.notifications_enabled {
             self.route_popup(message);
@@ -2300,6 +2302,26 @@ impl NotifyApp {
                     self.chat_history.preload(account, conv, local);
                 }
             }
+        }
+        // Seed ngay tin RAM của hội thoại (cards/toast + tin cuối) trước khi
+        // fetch bù /v1/history; fetch rỗng/lỗi sẽ giữ nguyên tin seed.
+        let mut seed = self.popup_mgr.conversation_messages(account, conv);
+        if let Some(last) = self
+            .chat_last_msg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(account.to_string(), conv.to_string()))
+            .cloned()
+        {
+            seed.push(last);
+        }
+        if !seed.is_empty() {
+            let messages: Vec<_> = seed
+                .iter()
+                .map(zrust_notify_cpui::chat_history::history_message_from_engine)
+                .collect();
+            self.chat_history
+                .seed_ram(account, conv, messages, self.session.is_some());
         }
         let rect = self.chat_positions.restore(&self.monitor, self.chat_work_area());
         let title = self
@@ -3690,6 +3712,7 @@ impl NotifyApp {
         let settings_status = self.settings_status.clone();
         let mut toast_filter = self.popup_mgr.filter();
         let previous_filter = toast_filter.clone();
+        let mut filter_saved_now = false;
         let env_label = self
             .env_path
             .as_ref()
@@ -3725,6 +3748,11 @@ impl NotifyApp {
                             if ui.button("Xoá").ghost().clicked() {
                                 toast_filter =
                                     std::mem::take(&mut toast_filter).clear_selected();
+                                // Xoá hẳn + ghi .env ngay trong thao tác, không chờ
+                                // frame sau/đường thoát mới persist.
+                                self.popup_mgr.set_filter(toast_filter.clone());
+                                self.save_toast_preferences();
+                                filter_saved_now = true;
                             }
                         });
                     }
@@ -3966,7 +3994,9 @@ impl NotifyApp {
         }
         if toast_filter != previous_filter {
             self.popup_mgr.set_filter(toast_filter);
-            self.save_toast_preferences();
+            if !filter_saved_now {
+                self.save_toast_preferences();
+            }
         }
         if qr_login {
             self.start_qr_login();

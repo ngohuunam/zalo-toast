@@ -4,6 +4,13 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Sửa 3 lỗi chatwindow & bộ lọc (tcf-w2)
+
+- **Composer nhận click/focus/gõ:** thêm hit-test `Hit::FocusComposer` cho ô nhập + state `composer_focused` (blur khi click ngoài/Esc); chỉ nhận text/Backspace/Enter khi focus; viền focus teal 2px đạt contrast ≥3:1 trên nền tối (giữ nguyên layout/token mockup).
+- **Seed RAM vào cửa sổ chat:** tin toast luôn vào `ChatHistory` + `chat_last_msg` trước nhánh cửa sổ; mở cửa sổ seed ngay tin RAM của hội thoại (`ChatHistory::seed_ram`, khử trùng theo `msg_id`/`cli_msg_id`) trước khi fetch bù `/v1/history`. Fetch lỗi/rỗng giữ nguyên tin seed, lỗi hiện dải lỗi + Thử lại, đang tải có tin hiện pill `Đang tải lịch sử…`, `Chưa có tin nhắn` chỉ khi thật sự rỗng.
+- **Xoá bộ lọc xoá hẳn trạng thái đã lưu:** `clear_selected` tắt `enabled` + xoá selector/account/conversation/keyword; nút `Xoá` gọi `set_filter` + `save_toast_preferences` ngay trong frame thao tác; restart nạp `.env` không tự bật lọc, chỉ bật khi owner chọn hội thoại.
+- **Test/docs:** `tests/tcf_w1_regression.rs` (3/3 xanh, bỏ `#[ignore]`/BLOCKED, thay bằng roundtrip persist/restart executable) + `tests/tcf_w2_regression.rs` (composer focus/type, RAM seed khi history lỗi/rỗng, filter clear qua restart) + unit test `chat_history::seed_ram_survives_history_error_and_empty_page`; render thật `results/tcf-render-2400.png`. **GUI Windows thật + owner duyệt render: NOT_VERIFIED.**
+
 ## [0.1.41] — 2026-12-20
 
 ### Chatwindow — nút phóng toast, cửa sổ chat đầy đủ và lưu local opt-in (v0.1.41)

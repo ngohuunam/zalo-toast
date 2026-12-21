@@ -199,6 +199,17 @@ fn outgoing(cli: &str, text: &str, state: SendState, quote: Option<ReplyTarget>)
     }
 }
 
+struct PairToastFx;
+impl App for PairToastFx {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.canvas(720, 440).paint(|p| {
+            p.rect(Rect::new(0., 0., 720., 440.), Color::hex(0x0b0d0f));
+            draw_toast_card_preview(p, Rect::new(20., 24., 680., 104.), "Hỗ Trợ API.TRUNGGDUNGTH.TOP", "1 tin", "Nhung: Tin hội thoại đã chọn vẫn hiện", false, false, false, false);
+            draw_toast_card_preview(p, Rect::new(20., 144., 680., 104.), "Nhóm gia đình", "1 tin", "Minh: Hội thoại khác cũng hiện — không lọc", false, false, false, false);
+        });
+    }
+}
+
 struct ToastFx {
     hover: bool,
     pressed: bool,
@@ -329,7 +340,7 @@ fn d_render_proof() {
     };
     let dir = Path::new(&dir);
     let cw = 2400u32;
-    let ch = 2600u32;
+    let ch = 3560u32;
     let mut board = vec![0x0b0d0fu32; (cw * ch) as usize];
     let title = "Chatwindow — nút phóng toast · cửa sổ chat 720×860 đầy đủ · trạng thái · lưu local opt-in — render thật headless";
     put(&mut board, cw, ch, strip(title, 2360, 36, 20., 0x79f1d9, true), 20, 10);
@@ -574,10 +585,59 @@ fn d_render_proof() {
     put(&mut board, cw, ch, strip("Khóa 720×460: icon khóa cạnh tên + composer ẩn + \"Hội thoại bị khóa — chỉ xem lịch sử và tải file\"", 780, 22, 11., 0xb0b7bf, false), cx3, y3 + 460);
     println!("col ends: c1~{}, c2~{}, c3~{}", 1826+32+520+52, y2+520+52, y3+490);
 
-    let foot = "Đối chiếu mockup: cùng ngôn ngữ dark/teal, bố cục 3 cột; trạng thái/khóa/hộp hỏi xóa bổ sung theo SPEC · thumbnail ảnh thật = placeholder chữ + chip tải (Painter không có lệnh bitmap) · GUI Windows thật NOT_VERIFIED · chưa commit/push/bump/tag/release.";
-    put(&mut board, cw, ch, strip(foot, 2360, 24, 11., 0xb0b7bf, false), 20, ch - 30);
+    // tcf-w2 target states: production chat painter for focused text, RAM seed,
+    // and cleared-filter restart (no filter banner; banner belongs to main toast UI).
+    let y4 = 2530;
+    let ready = conv(HistoryStatus::Loaded, messages());
+    put(&mut board, cw, ch, strip("tcf-w2 — focus/type · RAM seed · cleared-filter restart (no filter banner)", 2360, 28, 14., 0x79f1d9, true), 20, y4);
+    let mut focus_view = ChatWindowView::default();
+    focus_view.composer_focused = true;
+    focus_view.composer.draft = "Xin chào, mình đang nhập tin nhắn".into();
+    let focus_vm = vm("Hỗ Trợ API.TRUNGGDUNGTH.TOP", &ready, true, false, true);
+    let mut focus_fx = ChatFx { view: focus_view, vm: focus_vm, now_ms: NOW };
+    let focus_img = render_chat(&mut focus_fx, 720., 440., Input::default(), 3);
+    put(&mut board, cw, ch, focus_img, 20, y4 + 34);
+    put(&mut board, cw, ch, strip("FOCUS + typed draft — focus ring teal 2px; layout giữ 720×440", 720, 22, 11., 0xb0b7bf, false), 20, y4 + 476);
 
-    let out = dir.join("chatwindow-render-2400.png");
+    let mut seeded_conv = conv(HistoryStatus::Loaded, vec![msg("ram-seed-1", NOW, "u1", "Nhung", "Tin vừa nhận trong RAM toast", false)]);
+    seeded_conv.loaded_once = false;
+    let seed_fx_vm = vm("Hỗ Trợ API.TRUNGGDUNGTH.TOP", &seeded_conv, true, false, true);
+    let mut seed_fx = ChatFx { view: ChatWindowView::default(), vm: seed_fx_vm, now_ms: NOW };
+    let seed_img = render_chat(&mut seed_fx, 720., 440., Input::default(), 3);
+    put(&mut board, cw, ch, seed_img, 800, y4 + 34);
+    put(&mut board, cw, ch, strip("RAM seed — tin hiện ngay, không rỗng dù fetch lỗi/rỗng", 720, 22, 11., 0xb0b7bf, false), 800, y4 + 476);
+
+    let (mut ct, mut cc) = offscreen(720., 440.);
+    for _ in 0..3 { cc.frame(&mut ct, &mut PairToastFx); }
+    let cs = ct.snapshot();
+    put(&mut board, cw, ch, (cs.pixels.to_vec(), cs.width, cs.height), 1580, y4 + 34);
+    put(&mut board, cw, ch, strip("FILTER CLEARED + restart — 2 hội thoại hiện, không banner/chip lọc", 720, 22, 11., 0xb0b7bf, false), 1580, y4 + 476);
+
+    let y5 = 3070;
+    let mut load_conv = seeded_conv.clone();
+    load_conv.status = HistoryStatus::Loading;
+    let mut load_fx = ChatFx { view: ChatWindowView::default(), vm: vm("Hỗ Trợ API.TRUNGGDUNGTH.TOP", &load_conv, true, false, true), now_ms: NOW };
+    let load_img = render_chat(&mut load_fx, 720., 400., Input::default(), 3);
+    put(&mut board, cw, ch, load_img, 20, y5);
+    put(&mut board, cw, ch, strip("LOADING + seed — pill 'Đang tải lịch sử…', tin seed giữ nguyên", 720, 22, 11., 0xb0b7bf, false), 20, y5 + 404);
+
+    let mut err_conv = seeded_conv.clone();
+    err_conv.status = HistoryStatus::Error(HistoryError { status: 404, code: "NOT_FOUND".into(), message: "no history".into() });
+    let mut err_fx2 = ChatFx { view: ChatWindowView::default(), vm: vm("Hỗ Trợ API.TRUNGGDUNGTH.TOP", &err_conv, true, false, true), now_ms: NOW };
+    let err_img = render_chat(&mut err_fx2, 720., 400., Input::default(), 3);
+    put(&mut board, cw, ch, err_img, 800, y5);
+    put(&mut board, cw, ch, strip("ERROR + seed — dải lỗi 404 + Thử lại, giữ tin seed", 720, 22, 11., 0xb0b7bf, false), 800, y5 + 404);
+
+    let empty_conv = conv(HistoryStatus::Loaded, vec![]);
+    let mut empty_fx2 = ChatFx { view: ChatWindowView::default(), vm: vm("Hỗ Trợ API.TRUNGGDUNGTH.TOP", &empty_conv, true, false, true), now_ms: NOW };
+    let empty_img = render_chat(&mut empty_fx2, 720., 400., Input::default(), 3);
+    put(&mut board, cw, ch, empty_img, 1580, y5);
+    put(&mut board, cw, ch, strip("EMPTY thật — Loaded + 0 tin: 'Chưa có tin nhắn'", 720, 22, 11., 0xb0b7bf, false), 1580, y5 + 404);
+
+    let foot = "Fixture: Hỗ Trợ API.TRUNGGDUNGTH.TOP / huunam; draft Xin chào…; RAM msg ram-seed-1; cleared state from settings roundtrip. Production painter ChatWindowView::ui + draw_toast_card_preview, Noto Sans 1×. Mockup layout/token giữ nguyên; GUI Windows thật NOT_VERIFIED; owner visual approval NOT_VERIFIED.";
+    put(&mut board, cw, ch, strip(foot, 2360, 24, 10.5, 0xb0b7bf, false), 20, ch - 30);
+
+    let out = dir.join("tcf-render-2400.png");
     save_png(&out, &board, cw, ch);
     println!("PASS: D render 2400×{ch}: toast nút phóng 5 trạng thái, chat 720×860 đầy đủ (quote/ảnh/file/link/hover/composer), picker, reply-quote, lưu local BẬT/TẮT + menu, hộp hỏi xóa, loading/rỗng/lỗi/mất nối/khóa");
 }

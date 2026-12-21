@@ -109,6 +109,8 @@ pub struct ChatWindowView {
     pub msg_hover: MessageHover,
     /// Vị trí focus bàn phím (viền teal) cho test hover/focus/pressed.
     pub focus: Option<Action>,
+    /// Composer nhận text chỉ sau khi người dùng click vào vùng nhập.
+    pub composer_focused: bool,
     /// Hover đang vẽ (đọc được sau frame cho test).
     pub hover: Option<Action>,
     press: Option<Hit>,
@@ -127,6 +129,7 @@ enum Hit {
     Act(Action),
     OpenPicker(usize),
     PickIcon { index: usize, icon: usize },
+    FocusComposer,
     SubmitComposer,
     Noop,
 }
@@ -395,6 +398,8 @@ impl ChatWindowView {
                 self.menu_open = false;
             } else if self.msg_hover.picker_for.is_some() {
                 self.msg_hover.close_picker();
+            } else if self.composer_focused {
+                self.composer_focused = false;
             } else if self.composer.reply.is_some() {
                 self.composer.reply = None;
                 self.actions.push(Action::CancelReply);
@@ -403,7 +408,7 @@ impl ChatWindowView {
             }
         }
         // Bàn phím composer: gõ text, Backspace, Enter gửi / Shift+Enter xuống dòng.
-        if vm.can_reply && self.composer.composer_visible(vm.can_reply) {
+        if vm.can_reply && self.composer_focused && self.composer.composer_visible(vm.can_reply) {
             let mut draft_changed = false;
             if !typed.is_empty() {
                 crate::chatwindow::composer_push_text(&mut self.composer.draft, &typed);
@@ -684,6 +689,7 @@ impl ChatWindowView {
         );
         let cancel_quote_r = Rect::new(w - 20. - 64., composer_top + 8., 60., 20.);
         if vm.can_reply {
+            hits.push((input_r, Hit::FocusComposer));
             if reply_lane {
                 hits.push((cancel_quote_r, Hit::Act(Action::CancelReply)));
             }
@@ -767,6 +773,9 @@ impl ChatWindowView {
                 .rev()
                 .find(|(r, _)| inside(*r, pointer))
                 .map(|(_, h)| h.clone());
+            if self.press.is_none() && !inside(input_r, pointer) {
+                self.composer_focused = false;
+            }
         }
         if released {
             if let Some(start) = self.press.take() {
@@ -775,7 +784,12 @@ impl ChatWindowView {
                     .rev()
                     .find(|(r, h)| *h == start && inside(*r, pointer))
                 {
+                    let mut keep_focus = false;
                     match hit.clone() {
+                        Hit::FocusComposer => {
+                            self.composer_focused = true;
+                            keep_focus = true;
+                        }
                         Hit::Act(a) => {
                             if a == Action::ToggleMenu {
                                 self.menu_open = !self.menu_open;
@@ -811,12 +825,17 @@ impl ChatWindowView {
                         }
                         Hit::SubmitComposer => {
                             self.try_submit(vm);
+                            keep_focus = true;
                         }
                         Hit::Noop => {
                             if self.menu_open && !vm.show_delete_confirm && !inside(panel, pointer) && !inside(menu_r, pointer) {
                                 self.menu_open = false;
                             }
                         }
+                    }
+                    // Clicking anywhere outside the editor (or Esc above) blurs it.
+                    if !keep_focus {
+                        self.composer_focused = false;
                     }
                 }
             }
@@ -999,6 +1018,14 @@ impl ChatWindowView {
             // ----- Thân danh sách -----
             let clip_top = content_top;
             let clip_bottom = content_top + viewport_h;
+            if vm.loading_with_messages() {
+                // Chỉ báo nổi, không đổi chiều cao danh sách/không reflow.
+                let label = "Đang tải lịch sử…";
+                let lw = p.measure(Font::ui(11.5), label);
+                let pill = Rect::new(w - 20. - lw - 22., content_top + 8., lw + 22., 24.);
+                bordered(p, pill, 12., 0x232327, Color::hex(TEAL).alpha(0.55));
+                text(p, (pill.x + 11., pill.y + 4.), 11.5, false, label, TEAL_TEXT);
+            }
             match &state {
                 ChatUiState::Loading => {
                     for i in 0..5 {
@@ -1255,7 +1282,17 @@ impl ChatWindowView {
                 }
             }
             if vm.can_reply {
-                bordered(p, input_r, 12., SURFACE, Color::hex(0xffffff).alpha(0.09));
+                if self.composer_focused {
+                    // Focus-visible: viền teal 2px bao ngoài ô nhập (≥3:1 trên nền).
+                    p.rounded(input_r, 12., Color::hex(TEAL));
+                    p.rounded(
+                        Rect::new(input_r.x + 2., input_r.y + 2., input_r.w - 4., input_r.h - 4.),
+                        10.,
+                        Color::hex(SURFACE),
+                    );
+                } else {
+                    bordered(p, input_r, 12., SURFACE, Color::hex(0xffffff).alpha(0.09));
+                }
                 let shown: String = if composer_draft.is_empty() {
                     COMPOSER_PLACEHOLDER.to_string()
                 } else {
@@ -1662,6 +1699,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct FocusFx {
+        vm: ChatVm,
+        view: ChatWindowView,
+    }
+    impl App for FocusFx {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.view.ui(ui, &self.vm, 1_797_739_200_000);
+        }
+    }
+
+    #[test]
+    fn composer_click_focuses_and_accepts_text_and_shows_focus_ring() {
+        use crate::chat_history::{ConversationHistory, HistoryStatus};
+        let mut c = ConversationHistory::default();
+        c.status = HistoryStatus::Loaded;
+        c.loaded_once = true;
+        let cvm = ChatVm::from_history("acc", "conv", "Nhà Nhung", &c, true, false, true);
+        let mut fonts = FontSet::default();
+        fonts.ui = vec![FontSpec::Name("Noto Sans".into())];
+        let mk = || {
+            let target = Offscreen::with_fonts(720., 860., 1., &fonts).unwrap();
+            let mut theme = Theme::dark();
+            theme.motion = 0.;
+            (target, Context::new(theme))
+        };
+        // Baseline: gõ khi chưa focus bị bỏ qua, chưa có focus ring.
+        let (mut t0, mut c0) = mk();
+        let mut fx0 = FocusFx { vm: cvm.clone(), view: ChatWindowView::default() };
+        c0.input.text = "ignored".into();
+        c0.frame(&mut t0, &mut fx0);
+        assert_eq!(fx0.view.composer.draft, "");
+        let before = t0.snapshot().pixels.to_vec();
+
+        // Click vào ô nhập (input_r = 20, composer_top+16, ... với 720×860).
+        let click = (120.0_f32, 820.0_f32);
+        let (mut t1, mut c1) = mk();
+        let mut fx1 = FocusFx { vm: cvm.clone(), view: ChatWindowView::default() };
+        c1.input.pointer = Some(click);
+        c1.input.down = true;
+        c1.input.pressed = true;
+        c1.frame(&mut t1, &mut fx1);
+        c1.input.pressed = false;
+        c1.input.released = true;
+        c1.input.down = false;
+        c1.frame(&mut t1, &mut fx1);
+        assert!(fx1.view.composer_focused, "click ô nhập phải focus composer");
+        let focused_px = t1.snapshot().pixels.to_vec();
+        assert_ne!(before, focused_px, "focus ring phải đổi pixel");
+
+        // Gõ text sau focus → vào draft + phát DraftChanged.
+        c1.input.released = false;
+        c1.input.pointer = None;
+        c1.input.text = "Xin chào".into();
+        c1.frame(&mut t1, &mut fx1);
+        assert_eq!(fx1.view.composer.draft, "Xin chào");
+        assert!(fx1
+            .view
+            .drain_actions()
+            .any(|a| matches!(a, Action::DraftChanged(t) if t == "Xin chào")));
     }
 
     /// D-fix: khi danh sách dài hơn viewport (cửa sổ 720×520, cuộn đáy),
