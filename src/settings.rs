@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use sha2::{Digest, Sha256};
 use crate::cards::ToastFilter;
 
 const KEYS: [&str; 15] = [
@@ -78,6 +79,52 @@ impl Default for Settings {
 /// Stable for shortcuts and tray startup, independent of the working directory.
 pub fn path_for_executable(executable: &Path) -> Option<PathBuf> {
     executable.parent().map(|dir| dir.join(".env"))
+}
+
+/// Return a persistent, non-secret SSE identity scoped to this machine's
+/// installation and account. The random install seed is stored separately
+/// beside `.env`; only its one-way account-scoped digest is sent to the node.
+pub fn client_id_for(env_path: &Path, account: &str) -> Result<String, &'static str> {
+    let path = env_path.with_file_name(".toast-client-id");
+    let seed = match fs::read_to_string(&path) {
+        Ok(seed) if valid_client_seed(seed.trim()) => seed.trim().to_string(),
+        Ok(_) => return Err("Client identity file is invalid; refusing to replace it."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
+                .map_err(|_| "Cannot create the local client identity file.")?;
+            // RandomState gets process-local random keys from the standard library.
+            // Expand four independently keyed hashes into a persistent 256-bit seed.
+            let random = std::collections::hash_map::RandomState::new();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_nanos();
+            let mut seed = String::with_capacity(64);
+            for lane in 0u8..4 {
+                use std::hash::{BuildHasher, Hasher};
+                let mut hasher = random.build_hasher();
+                hasher.write(path.as_os_str().to_string_lossy().as_bytes());
+                hasher.write_u128(now);
+                hasher.write_u32(std::process::id());
+                hasher.write_u8(lane);
+                seed.push_str(&format!("{:016x}", hasher.finish()));
+            }
+            use std::io::Write as _;
+            file.write_all(seed.as_bytes()).map_err(|_| "Cannot persist client identity.")?;
+            file.sync_all().map_err(|_| "Cannot persist client identity.")?;
+            seed
+        }
+        Err(_) => return Err("Cannot read the local client identity file."),
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"zalo-toast-sse-client-v1\0");
+    hash.update(seed.trim().as_bytes());
+    hash.update(b"\0");
+    hash.update(account.as_bytes());
+    let digest = hash.finalize();
+    Ok(format!("toast-{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+fn valid_client_seed(seed: &str) -> bool {
+    seed.len() == 64 && seed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn assignment(line: &str) -> Option<(&str, &str)> {

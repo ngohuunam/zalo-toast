@@ -710,6 +710,7 @@ mod tests {
                 account: "work".into(),
                 thread: String::new(),
                 trust_private_http: false,
+            client_id: String::new(),
             },
             &dir,
         )

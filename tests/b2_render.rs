@@ -360,5 +360,49 @@ fn b2_render_proof() {
 
     let out = dir.join("b2-render-2400.png");
     save_png(&out, &board, cw, ch);
+
+    // Connection state visual gate (tsw-w3c): use the production
+    // ChatWindowView at the existing 720×460 logical size and assert the
+    // three requested states differ INSIDE the production UI pixels.
+    use zrust_notify_cpui::conn_status::StreamLink;
+    let rw = 2400u32;
+    let rh = 610u32;
+    let mut render = vec![0x0b0d0fu32; (rw * rh) as usize];
+    put(&mut render, rw, rh, strip("SSE — trạng thái kết nối · renderer production, layout hiện hành", 2360, 34, 20., 0x79f1d9, true), 20, 12);
+    put(&mut render, rw, rh, strip("Mỗi khung 720×460 logical px · cùng dữ liệu/lưới · GUI Windows thật NOT_VERIFIED", 2360, 24, 12., 0xb0b7bf, false), 20, 48);
+    let states = [
+        ("ĐÃ KẾT NỐI — STATUS_CONNECTED", StreamLink::Connected),
+        ("LUỒNG IM LẶNG — STATUS_STREAM_SILENT", StreamLink::StreamSilent),
+        ("ĐANG NỐI LẠI — STATUS_RECONNECTING", StreamLink::Reconnecting),
+    ];
+    let xs = [20u32, 840, 1660];
+    let mut tiles: Vec<(Vec<u32>, u32, u32)> = Vec::new();
+    for (i, x) in xs.into_iter().enumerate() {
+        let (caption, link) = states[i];
+        put(&mut render, rw, rh, strip(caption, 720, 28, 14., 0x79f1d9, true), x, 86);
+        let mut view = ChatWindowView::default();
+        view.composer.outgoing = vec![outgoing(
+            "tsw-w3c",
+            "Tin đang giữ trong bản nháp",
+            SendState::Failed("mất kết nối — giữ draft".into()),
+            None,
+        )];
+        view.composer.draft = "Tin đang giữ trong bản nháp".into();
+        let mut fx = ChatFx {
+            view,
+            vm: vm("Nhà Nhung", &small, false, false, true).with_link_state(link),
+            now_ms: NOW,
+        };
+        let frame = render_chat(&mut fx, 720., 460., Input::default(), 3);
+        assert_eq!((frame.1, frame.2), (720, 460));
+        put(&mut render, rw, rh, frame.clone(), x, 120);
+        tiles.push(frame);
+    }
+    assert_ne!(tiles[0].0, tiles[1].0, "connected vs stream-silent must differ inside UI");
+    assert_ne!(tiles[1].0, tiles[2].0, "stream-silent vs reconnecting must differ inside UI");
+    assert_ne!(tiles[0].0, tiles[2].0, "connected vs reconnecting must differ inside UI");
+    let render_out = dir.join("tsw-render-2400-v2.png");
+    save_png(&render_out, &render, rw, rh);
+    println!("PASS: TSW connection state render 2400×{rh}; connected/stream-silent/reconnecting production views are pixel-distinct");
     println!("PASS: B2FIX render 2400×{ch}: tile ≥400 — composer draft/sending/failed/retry, hover react/reply + picker, reply lane, empty, khóa, mất nối; toast avatar đĩa 30px khe 9px");
 }

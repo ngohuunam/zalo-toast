@@ -1799,6 +1799,7 @@ fn popup() -> Popup {
         auto_connect: false,
         auto_connect_epoch: None,
         env_path: None,
+        worker: None,
         filter_prefs: Default::default(),
         filter_prefs_error: None,
         image_prefs: Default::default(),
@@ -7264,6 +7265,7 @@ fn clickb_app_bound(ep: u64) -> NotifyApp {
             account: "work".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &dir,
     )
@@ -7917,6 +7919,372 @@ fn react_b_picker_flips_above_near_bottom_and_stays_clickable() {
     }
     assert!(!app.0.reaction_pickers.contains_key(&id));
     assert!(!app.0.composer_open.contains(&id));
+}
+
+#[test]
+fn ui_ack_stall_does_not_block_reader_reconnect_after_socket_close() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StallServer {
+        url: String,
+        sse_connections: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StallServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let sse_connections = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let count = sse_connections.clone();
+            let done = stop.clone();
+            let worker = std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let count = count.clone();
+                            std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut request = Vec::new();
+                                let mut byte = [0u8; 1];
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    match stream.read(&mut byte) {
+                                        Ok(1) => request.push(byte[0]),
+                                        _ => break,
+                                    }
+                                }
+                                let first = String::from_utf8_lossy(&request)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string();
+                                if first.starts_with("GET /v1/bus/status") {
+                                    let body = r#"{"ok":true,"data":{"format":"zrust-bus-manifest/1","contracts":{"envelope":1,"cursor":"packaged/1"},"verdict":"fit"}}"#;
+                                    let response = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(response.as_bytes());
+                                    let _ = stream.flush();
+                                } else if first.starts_with("GET /v1/events") {
+                                    count.fetch_add(1, Ordering::SeqCst);
+                                    let event = serde_json::json!({
+                                        "v": 1, "account": "work", "type": "message", "tier": "A",
+                                        "ts": 1700000000000i64, "origin": "live",
+                                        "thread": {"conv_id": "stall-conv", "name": "Stall"},
+                                        "payload": {"thread": "group", "is_self": false,
+                                            "msg": {"msgId": "stall-msg", "dName": "Sender", "uidFrom": "sender-id", "content": "hello"}}
+                                    })
+                                    .to_string();
+                                    let frame = format!("id: stall-red\ndata: {event}\n\n");
+                                    let response = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                                        frame.len(),
+                                        frame
+                                    );
+                                    let _ = stream.write_all(response.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { url, sse_connections, stop, worker: Some(worker) }
+        }
+    }
+
+    impl Drop for StallServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    let server = StallServer::start();
+    let mut app = popup().0;
+    app.node_url = server.url.clone();
+    app.token = "synthetic-ui-stall-token".into();
+    app.account = "work".into();
+    app.connect();
+    // Deliberately never pump the UI update loop: the first Arrived message
+    // stays unacknowledged, like a hung/slow CPUI thread.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && server.sse_connections.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reconnected = server.sse_connections.load(Ordering::SeqCst) >= 2;
+    let cursor_uncommitted = app.session.as_ref().is_some_and(|s| s.cursor().is_empty());
+    // Unblock the baseline callback before asserting so the failed red run
+    // does not strand its reader thread.
+    app.disconnect(false);
+    for msg in app.bus.drain() {
+        if let AppMsg::Arrived(_, _, ack) = msg {
+            let _ = ack.send(Ok(()));
+        }
+    }
+    assert!(
+        reconnected,
+        "reader stayed blocked on the unacknowledged UI callback; SSE connections = {}",
+        server.sse_connections.load(Ordering::SeqCst)
+    );
+    assert!(cursor_uncommitted, "timed-out UI ACK must not commit the SSE cursor");
+}
+
+#[test]
+fn ui_arrival_queue_overflow_is_bounded_and_counted() {
+    let bus = Bus::new();
+    for _ in 0..ARRIVED_QUEUE_CAPACITY {
+        bus.push_arrived(1, Message::display_only("a", "c", "C", "S", "hello", "", false, 1))
+            .expect("queue slot available");
+    }
+    let error = bus
+        .push_arrived(1, Message::display_only("a", "c", "C", "S", "overflow", "", false, 2))
+        .expect_err("full arrival queue must reject without dropping silently");
+    assert_eq!(error.code, "DELIVERY_QUEUE_FULL");
+    assert_eq!(bus.arrival_overflows.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(
+        bus.inbox.lock().unwrap().iter().filter(|msg| matches!(msg, AppMsg::Arrived(..))).count(),
+        ARRIVED_QUEUE_CAPACITY
+    );
+}
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct LifecycleServer {
+    url: String,
+    events: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LifecycleServer {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let ev = events.clone();
+        let done = stop.clone();
+        let seq = next_id.clone();
+        let worker = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let ev = ev.clone();
+                        let done = done.clone();
+                        let n = seq.fetch_add(1, Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                            let mut request = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while !request.ends_with(b"\r\n\r\n") {
+                                match stream.read(&mut byte) {
+                                    Ok(1) => request.push(byte[0]),
+                                    _ => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&request);
+                            let first = head.lines().next().unwrap_or("");
+                            if first.starts_with("GET /v1/bus/status") {
+                                let body = r#"{"ok":true,"data":{"format":"zrust-bus-manifest/1","contracts":{"envelope":1,"cursor":"packaged/1"},"verdict":"fit"}}"#;
+                                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                                return;
+                            }
+                            if !first.starts_with("GET /v1/events") {
+                                return;
+                            }
+                            let client_id = head.lines().find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("x-client-id").then(|| v.trim().to_string())
+                            }).unwrap_or_default();
+                            let tag = format!("{}#{}", client_id, n);
+                            ev.lock().unwrap().push(format!("open:{tag}"));
+                            let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n: ping\r\n\r\n";
+                            let _ = stream.write_all(response);
+                            let _ = stream.flush();
+                            let mut buf = [0u8; 32];
+                            loop {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => {
+                                        ev.lock().unwrap().push(format!("fin:{tag}"));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                        if done.load(Ordering::SeqCst) { break; }
+                                    }
+                                    Err(_) => {
+                                        ev.lock().unwrap().push(format!("fin:{tag}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { url, events, stop, worker: Some(worker) }
+    }
+
+    fn snapshot(&self) -> Vec<String> { self.events.lock().unwrap().clone() }
+
+    fn wait_for(&self, pred: impl Fn(&[String]) -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred(&self.snapshot()) { return true; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred(&self.snapshot())
+    }
+}
+
+impl Drop for LifecycleServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(w) = self.worker.take() { let _ = w.join(); }
+    }
+}
+
+fn lifecycle_app(server: &LifecycleServer, dir: &Path) -> NotifyApp {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut app = popup().0;
+    app.env_path = Some(dir.join(".env"));
+    app.node_url = server.url.clone();
+    app.token = "synthetic-lifecycle-token".into();
+    app.account = "work".into();
+    app
+}
+
+#[test]
+fn intentional_close_and_update_send_fin_within_two_seconds_and_never_reconnect() {
+    let temp = std::env::temp_dir().join(format!("tsw-w2c-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let server = LifecycleServer::start();
+    let mut app = lifecycle_app(&server, &temp);
+    app.connect();
+    assert!(server.wait_for(|e| e.iter().any(|x| x.starts_with("open:")), Duration::from_secs(3)));
+    let session = app.session.clone().expect("session");
+    let started = Instant::now();
+    app.disconnect(false);
+    assert!(started.elapsed() <= Duration::from_secs(2), "close waited {:?}", started.elapsed());
+    assert!(server.wait_for(|e| e.iter().any(|x| x.starts_with("fin:")), Duration::from_secs(2)));
+    // Idempotent double close (app path + session path).
+    app.disconnect(false);
+    session.close();
+    session.close();
+    std::thread::sleep(Duration::from_millis(450));
+    let events = server.snapshot();
+    assert_eq!(events.iter().filter(|x| x.starts_with("open:")).count(), 1, "reconnected after close: {events:?}");
+    assert_eq!(events.iter().filter(|x| x.starts_with("fin:")).count(), 1, "duplicate FIN/close: {events:?}");
+
+    // Update/restart path uses the same intentional close before process quit.
+    let server2 = LifecycleServer::start();
+    let temp2 = std::env::temp_dir().join(format!("tsw-w2c-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp2);
+    let mut app2 = lifecycle_app(&server2, &temp2);
+    app2.started = true;
+    app2.connect();
+    assert!(server2.wait_for(|e| e.iter().any(|x| x.starts_with("open:")), Duration::from_secs(3)));
+    app2.bus.push(AppMsg::Update(UpdateEvent::RestartRequired));
+    let started = Instant::now();
+    cpui::doctest::update(|control| app2.update(control));
+    assert!(started.elapsed() <= Duration::from_secs(2), "update close waited {:?}", started.elapsed());
+    assert!(server2.wait_for(|e| e.iter().any(|x| x.starts_with("fin:")), Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(server2.snapshot().iter().filter(|x| x.starts_with("open:")).count(), 1, "reconnected after update close");
+    let _ = std::fs::remove_dir_all(&temp);
+    let _ = std::fs::remove_dir_all(&temp2);
+}
+
+#[test]
+fn client_id_is_persistent_per_machine_account_and_old_stream_closes_before_new_generation() {
+    let temp = std::env::temp_dir().join(format!("tsw-w2c-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let env_path = temp.join(".env");
+    let id = zrust_notify_cpui::settings::client_id_for(&env_path, "work").unwrap();
+    assert!(id.starts_with("toast-") && id.len() > 32);
+    assert_eq!(id, zrust_notify_cpui::settings::client_id_for(&env_path, "work").unwrap());
+    assert_ne!(id, zrust_notify_cpui::settings::client_id_for(&env_path, "other").unwrap());
+
+    let server = LifecycleServer::start();
+    let mut app = lifecycle_app(&server, &temp);
+    app.connect();
+    assert!(server.wait_for(|e| e.iter().any(|x| x.starts_with("open:")), Duration::from_secs(3)));
+    let first = app.session.clone().unwrap();
+    let first_epoch = app.epoch;
+    let first_open = server.snapshot().into_iter().find(|x| x.starts_with("open:")).unwrap();
+    assert_eq!(first_open, format!("open:{id}#{}", first_open.rsplit_once('#').unwrap().1));
+
+    // Opening a replacement stream closes the old one first and bumps generation.
+    app.connect();
+    assert!(first.is_closed(), "old session must be intentionally closed");
+    assert!(app.epoch > first_epoch, "generation must advance");
+    let current_epoch = app.epoch;
+    assert!(server.wait_for(|e| e.iter().filter(|x| x.starts_with("open:")).count() >= 2, Duration::from_secs(3)));
+    let events = server.snapshot();
+    let fin_pos = events.iter().position(|x| x == &format!("fin:{id}#{}", first_open.rsplit_once('#').unwrap().1)).expect("first stream FIN");
+    let second_open_pos = events.iter().enumerate().filter(|(_, x)| x.starts_with("open:")).nth(1).unwrap().0;
+    assert!(fin_pos < second_open_pos, "old stream must close before new open: {events:?}");
+    // A stale generation cannot update UI/status. Wait for the new stream's
+    // connected status first so no legitimately queued current status races us.
+    let connected_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut saw_connected = false;
+        for msg in app.bus.drain() {
+            match msg {
+                AppMsg::Arrived(_, _, ack) => { let _ = ack.send(Ok(())); }
+                AppMsg::Status(e, s) if e == current_epoch && s.ends_with(zrust_notify_cpui::engine::STATUS_CONNECTED) => {
+                    saw_connected = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_connected || Instant::now() >= connected_deadline { break; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.status = "current".into();
+    app.bus.push(AppMsg::Status(first_epoch, "stale".into()));
+    cpui::doctest::update(|control| app.update(control));
+    assert_eq!(app.status, "current");
+    assert_eq!(app.epoch, current_epoch);
+    app.disconnect(false);
+
+    // Simulated restart: a fresh app over the same config/account sends the same id.
+    let mut restarted = lifecycle_app(&server, &temp);
+    restarted.connect();
+    assert!(server.wait_for(|e| e.iter().filter(|x| x.starts_with("open:")).count() >= 3, Duration::from_secs(3)));
+    let opens: Vec<String> = server.snapshot().into_iter().filter(|x| x.starts_with("open:")).collect();
+    assert!(opens.last().unwrap().starts_with(&format!("open:{id}#")), "restart id mismatch: {opens:?}");
+    restarted.disconnect(false);
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 #[cfg(not(windows))]

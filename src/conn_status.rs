@@ -59,6 +59,66 @@ impl ConnState {
     }
 }
 
+/// Fine-grained stream phase shown by the chat window header/banner.
+///
+/// Unlike the tray-colour [`LinkPhase`] (which keeps both retry causes yellow),
+/// this preserves the exact engine status distinction requested by the owner:
+/// `Connected` (live stream), `StreamSilent` (`STATUS_STREAM_SILENT` — 45s
+/// watchdog fired, no bytes), `Reconnecting` (`STATUS_RECONNECTING` — explicit
+/// retry/backoff), and `Offline` (startup/stopped/other non-connected status).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StreamLink {
+    #[default]
+    Offline,
+    Connected,
+    StreamSilent,
+    Reconnecting,
+}
+
+impl StreamLink {
+    /// Classify an engine status string without inventing a state: only the
+    /// existing `engine::STATUS_*` tails/values map to a live/retry variant.
+    pub fn from_engine_status(status: &str) -> Self {
+        if status.ends_with(STATUS_CONNECTED) {
+            Self::Connected
+        } else if status == STATUS_STREAM_SILENT {
+            Self::StreamSilent
+        } else if status == STATUS_RECONNECTING {
+            Self::Reconnecting
+        } else {
+            Self::Offline
+        }
+    }
+
+    /// Short header label (text, never colour-only).
+    pub fn header_label(self) -> &'static str {
+        match self {
+            Self::Connected => "đã nối",
+            Self::StreamSilent => "im lặng",
+            Self::Reconnecting => "nối lại",
+            Self::Offline => "mất nối",
+        }
+    }
+
+    /// One-line banner copy for non-live states; `None` only while live.
+    pub fn banner_text(self) -> Option<&'static str> {
+        match self {
+            Self::Connected => None,
+            Self::StreamSilent => {
+                Some("Luồng im lặng — chưa có dữ liệu từ node, vẫn xem lịch sử trong RAM")
+            }
+            Self::Reconnecting => {
+                Some("Đang kết nối lại node — thử lại theo backoff, vẫn xem lịch sử trong RAM")
+            }
+            Self::Offline => Some("Mất kết nối node — vẫn xem lịch sử trong RAM"),
+        }
+    }
+
+    pub fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
 /// App↔node session phase derived from `engine::STATUS_*` strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LinkPhase {
@@ -103,6 +163,9 @@ pub struct ConnectionTracker {
     pub link: LinkPhase,
     pub health: HealthPhase,
     pub login: LoginPhase,
+    /// Distinguishes silent stream vs explicit reconnect while `link` stays
+    /// `Retrying` (tray stays yellow for both). Derived from engine status.
+    pub stream: StreamLink,
     /// A non-blocking warning is present (degraded-bus or unfit-satellite).
     /// Owner 2026-12-18 decided: yellow even while the SSE stream is live.
     pub degraded: bool,
@@ -121,14 +184,17 @@ impl ConnectionTracker {
             // the link Live but forces the tray yellow — owner 2026-12-18.
             self.degraded = status != STATUS_CONNECTED;
             self.link = LinkPhase::Live;
+            self.stream = StreamLink::Connected;
             return true;
         }
         if status == STATUS_CONNECTING || status.ends_with(STATUS_CONNECTING) {
             self.link = LinkPhase::Connecting;
+            self.stream = StreamLink::Offline;
             return true;
         }
         if status == STATUS_RECONNECTING || status == STATUS_STREAM_SILENT {
             self.link = LinkPhase::Retrying;
+            self.stream = StreamLink::from_engine_status(status);
             return true;
         }
         false
@@ -159,6 +225,7 @@ impl ConnectionTracker {
     /// Reset link signal when a new connection attempt starts.
     pub fn begin_connect(&mut self) {
         self.link = LinkPhase::Connecting;
+        self.stream = StreamLink::Offline;
         self.health = HealthPhase::Unknown;
         self.login = LoginPhase::None;
         self.degraded = false;
@@ -179,9 +246,15 @@ impl ConnectionTracker {
     /// Terminal session end: the run stopped for good with an error.
     pub fn end_failed(&mut self) {
         self.link = LinkPhase::Failed;
+        self.stream = StreamLink::Offline;
         self.health = HealthPhase::Unknown;
         self.login = LoginPhase::None;
         self.degraded = false;
+    }
+
+    /// Fine-grained UI stream state for the current link signal.
+    pub fn stream_link(&self) -> StreamLink {
+        self.stream
     }
 
     /// Resolve the four-colour state from the recorded signals.

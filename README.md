@@ -100,7 +100,7 @@ Số đo riêng của nhánh UI, ghi trong [docs/resource-monitor.md](docs/resou
 | Thẻ toast đồng thời | 5 thẻ hội thoại + bộ đếm thẻ tràn |
 | Viewport lịch sử | tối đa `min(240 logical px, 30% chiều cao work-area)`; compact còn giới hạn theo chiều cao đo thật của 5 preview cuối |
 | Animation | vào 180 ms / ra 140 ms; fade 180 ms giữa hai mức cuối; chiều cao 180 ms cho 200 logical px, quãng ngắn kết thúc sớm |
-| Kết nối | SSE; backoff 1s → 30s, dừng sau 8 lần rớt liên tiếp |
+| Kết nối | SSE; keepalive `: ping` ~15s, watchdog im lặng 45s, backoff 1s → 30s lặp lại; đóng/update chủ động gửi FIN ≤2s và không reconnect; header `X-Client-Id` bền theo máy+account |
 | Gửi trả lời thông thường | tối đa 4 lần thử cùng khóa idempotency khi nội dung không đổi; lỗi policy/119 hoặc nondelivery không tự retry |
 
 Thời lượng animation là hằng số thiết kế, không phải số đo độ trễ desktop.
@@ -155,6 +155,12 @@ Nếu thẻ thu gọn chỉ xem trước một dòng, hãy mở rộng thẻ đ�
 Bấm biểu tượng hình ảnh trên tiêu đề hoặc bấm chuột phải vào **↓** để bật hoặc tắt **Tự tải ảnh** cho hội thoại này. Màu nút cho biết trạng thái. Di chuột lên nút để xem trạng thái và hướng dẫn dùng hai nút chuột. Khi bật, ứng dụng tải các ảnh còn thiếu trên thẻ và tự tải khi thẻ hiện lần sau. Khi tắt, ứng dụng hủy các lượt tải đang chờ của riêng hội thoại đó. Cả hai thao tác với ảnh đều dùng được trong nhóm khóa.
 
 Ứng dụng tự lưu ngay lựa chọn cho từng tài khoản và hội thoại vào `image-prefs.json` cạnh `.env`. Khi khởi động lại, ứng dụng khôi phục lựa chọn đã lưu. Nếu tệp hỏng, ứng dụng báo lỗi và tắt tự tải.
+
+### Vòng đời kết nối, đóng/update và định danh client
+
+- **Watchdog và reconnect:** node gửi keepalive dạng comment `: ping` khoảng 15 giây/lần; mọi byte đến đều tính là dấu sống và không hiện thành tin. Nếu luồng SSE im lặng quá 45 giây, hoặc EOF/lỗi mạng, app báo trạng thái tương ứng rồi tự kết nối lại với backoff 1 → 2 → 4 → 8 → 16 → 30 giây (lặp lại, trần 30 giây).
+- **Đóng/update chủ động:** đóng cửa sổ chính khi không có tray, Thoát từ tray, cài/khởi động lại bản cập nhật, Ngắt kết nối thủ công hoặc đổi account/node đều đóng kết nối SSE trước: reader bị hủy và socket được shutdown hai chiều để node nhận FIN ngay, app chờ reader tối đa 2 giây, gọi đóng nhiều lần an toàn. Sau khi đóng chủ động app không tự reconnect và luồng cũ không thể ghi trạng thái/UI nữa.
+- **Định danh máy+account:** app lưu seed ngẫu nhiên không bí mật tại `.toast-client-id` cạnh `.env` (bền qua restart/update, không chứa token), rồi gửi header `X-Client-Id: toast-<sha256 hex>` trên mọi lần subscribe SSE (cùng query `account` hiện có). Cùng máy+account luôn cùng id; đổi account hoặc cài khác có id khác. Phía node dùng `X-Client-Id` + `account` để đóng subscriber cũ khi có stream mới thay thế; stream khác id/account không bị đóng. Instance thứ hai bị chặn bởi single-instance có sẵn nên không mở thêm stream.
 
 ### Lưu/nạp credential `.env`
 

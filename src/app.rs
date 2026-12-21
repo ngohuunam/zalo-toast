@@ -22,7 +22,7 @@ use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
-use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker};
+use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker, StreamLink};
 use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
     failure, warning_summary, Attachment, Error, HealthUpdate, LoginUpdate, Message,
@@ -117,9 +117,13 @@ pub enum AppMsg {
     UpdateReady(update::Release),
 }
 
+const ARRIVED_QUEUE_CAPACITY: usize = 64;
+const ARRIVED_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct Bus {
     inbox: Mutex<VecDeque<AppMsg>>,
     waker: Mutex<Option<Waker>>,
+    arrival_overflows: std::sync::atomic::AtomicUsize,
 }
 
 impl Bus {
@@ -127,7 +131,28 @@ impl Bus {
         Bus {
             inbox: Mutex::new(VecDeque::new()),
             waker: Mutex::new(None),
+            arrival_overflows: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn push_arrived(&self, epoch: u64, message: Message) -> Result<mpsc::Receiver<Result<(), Error>>, Error> {
+        let (tx, rx) = mpsc::channel::<Result<(), Error>>();
+        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = inbox.iter().filter(|msg| matches!(msg, AppMsg::Arrived(..))).count();
+        if queued >= ARRIVED_QUEUE_CAPACITY {
+            let count = self.arrival_overflows.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("SSE UI delivery queue full; frame left unacknowledged (overflow #{count}).");
+            return Err(failure(
+                "DELIVERY_QUEUE_FULL",
+                "The UI delivery queue is full; this message remains replayable.",
+            ));
+        }
+        inbox.push_back(AppMsg::Arrived(epoch, message, tx));
+        drop(inbox);
+        if let Some(w) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            w.wake();
+        }
+        Ok(rx)
     }
 
     pub fn push(&self, msg: AppMsg) {
@@ -983,6 +1008,7 @@ pub struct NotifyApp {
     auto_connect: bool,
     auto_connect_epoch: Option<u64>,
     env_path: Option<PathBuf>,
+    worker: Option<std::thread::JoinHandle<()>>,
     filter_prefs: ImagePrefs,
     filter_prefs_error: Option<String>,
     image_prefs: ImagePrefs,
@@ -1069,15 +1095,30 @@ impl NotifyApp {
         self.contacts = Arc::default();
     }
 
-    fn disconnect(&mut self, announce: bool) {
+    fn shutdown_session(&mut self) {
         self.auto_connect_epoch = None;
         self.advance_epoch();
-        self.interaction_queries.clear();
         if let Some(s) = self.session.take() {
             s.cancel_run();
             s.close();
         }
+        if let Some(s) = self.conn.lock().unwrap().take() {
+            s.cancel_run();
+            s.close();
+        }
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() { let _ = worker.join(); }
+        }
         *self.conn.lock().unwrap() = None;
+    }
+
+    fn disconnect(&mut self, announce: bool) {
+        self.shutdown_session();
+        self.interaction_queries.clear();
         self.health = None;
         self.conn_tracker.reset_off();
         self.sync_conn_icon();
@@ -1102,12 +1143,28 @@ impl NotifyApp {
             return;
         }
         self.disconnect(false);
+        let id_path = self.env_path.clone().unwrap_or_else(|| state_dir().join(".env"));
+        if self.env_path.is_none() {
+            if let Some(parent) = id_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let client_id = match settings::client_id_for(&id_path, &self.account) {
+            Ok(id) => id,
+            Err(message) => {
+                self.status = message.to_string();
+                self.conn_tracker.reset_off();
+                self.sync_conn_icon();
+                return;
+            }
+        };
         let opts = EngineOptions {
             node_url: self.node_url.clone(),
             token: self.token.clone(),
             account: self.account.clone(),
             thread: self.thread.clone(),
             trust_private_http: self.trust_http,
+            client_id,
         };
         let session = match Session::new(opts, &state_dir()) {
             Ok(mut s) => {
@@ -1131,17 +1188,26 @@ impl NotifyApp {
         self.conn_tracker.begin_connect();
         self.sync_conn_icon();
         let bus = self.bus.clone();
-        std::thread::spawn(move || {
+        self.worker = Some(std::thread::spawn(move || {
             // The engine owns preflight and transient retries. A separate
             // one-shot preflight here would strand an offline startup.
             let bus2 = bus.clone();
             let msg_epoch = epoch;
             let mut on_msg = move |m: Message| -> Result<(), Error> {
-                let (tx, rx) = mpsc::channel::<Result<(), Error>>();
-                bus2.push(AppMsg::Arrived(msg_epoch, m, tx));
-                match rx.recv() {
-                    Ok(r) => r,
-                    Err(_) => Err(failure("DELIVERY", "The application is closing.")),
+                let rx = bus2.push_arrived(msg_epoch, m)?;
+                match rx.recv_timeout(ARRIVED_ACK_TIMEOUT) {
+                    Ok(result) => result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        eprintln!("SSE UI delivery ACK timed out after {:?}; frame left unacknowledged.", ARRIVED_ACK_TIMEOUT);
+                        Err(failure(
+                            "DELIVERY_TIMEOUT",
+                            "The UI did not acknowledge the message in time; it remains replayable.",
+                        ))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(failure(
+                        "DELIVERY_TIMEOUT",
+                        "The application closed before acknowledging the message; it remains replayable.",
+                    )),
                 }
             };
             let bus3 = bus.clone();
@@ -1163,7 +1229,7 @@ impl NotifyApp {
                 Some(&on_login),
             );
             bus.push(AppMsg::RunEnded(epoch, result.err()));
-        });
+        }));
     }
 
     fn next_monitor(&mut self) {
@@ -2721,6 +2787,11 @@ impl NotifyApp {
             .map(|w| w.title.clone())
             .unwrap_or_default();
         let connected = self.status_live_connected();
+        let stream_link = if connected {
+            StreamLink::Connected
+        } else {
+            StreamLink::from_engine_status(&self.status)
+        };
         let save_local = self.chat_save_local.is_enabled(account, conv);
         let stored = self
             .chat_stats
@@ -2744,6 +2815,7 @@ impl NotifyApp {
             .unwrap_or(true);
         let view = self.chat_views.entry(key.clone()).or_default();
         let vm = ChatVm::from_history(account, conv, &title, &snap, connected, save_local, can_reply)
+            .with_link_state(stream_link)
             .with_storage(stored.messages, stored.bytes)
             .with_delete_confirm(show_confirm);
         view.ui(ui, &vm, now_ms);
@@ -2917,12 +2989,14 @@ impl App for NotifyApp {
                 AppMsg::TrayChangelog => self.open_changelog(app),
                 AppMsg::InstallUpdate => {
                     if let Some(release) = self.pending_update.clone() {
+                        self.shutdown_session();
                         start_update_install(self.bus.clone(), release);
                     }
                 }
                 AppMsg::TrayNextMonitor => self.next_monitor(),
                 AppMsg::TrayQuit => {
                     self.persist_window_position();
+                    self.shutdown_session();
                     app.quit();
                 }
                 AppMsg::Arrived(epoch, m, ack) => {
@@ -3071,6 +3145,7 @@ impl App for NotifyApp {
                     UpdateEvent::RestartRequired => {
                         self.pending_update = None;
                         self.update_status = "Đã cài cập nhật; đang khởi động lại…".to_string();
+                        self.shutdown_session();
                         self.want_quit = true;
                     }
                     UpdateEvent::NoUpdate => {
@@ -3120,6 +3195,7 @@ impl App for NotifyApp {
             }
         }
         if self.want_quit {
+            self.shutdown_session();
             app.quit();
         }
     }
@@ -3164,6 +3240,7 @@ impl App for NotifyApp {
             if !self.tray_ready {
                 // Without a tray icon a closed main window would strand
                 // the process; quit instead (the Go build's fallback).
+                self.shutdown_session();
                 self.want_quit = true;
             }
         }
@@ -6550,6 +6627,7 @@ pub fn run() {
         auto_connect: false,
         auto_connect_epoch: None,
         env_path,
+        worker: None,
         filter_prefs,
         filter_prefs_error,
         image_prefs,

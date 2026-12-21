@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::chat_history::{ChatHistory, ConversationHistory, HistoryMessage, HistoryStatus};
+pub use crate::conn_status::StreamLink;
 use crate::winpos::WorkArea;
 
 /// Kích thước mặc định của cửa sổ chat (logical px, SPEC §2).
@@ -430,7 +431,11 @@ pub struct ChatVm {
     pub account: String,
     pub conv_id: String,
     pub title: String,
+    /// Kept for existing bool callers; stays in sync with `link.is_connected()`.
     pub connected: bool,
+    /// Fine-grained stream state from `conn_status::StreamLink` (connected vs
+    /// silent stream vs reconnecting/backoff vs generic offline).
+    pub link: StreamLink,
     pub status: HistoryStatus,
     pub messages: Vec<HistoryMessage>,
     pub loading_more: bool,
@@ -462,6 +467,7 @@ impl ChatVm {
             conv_id: conv_id.to_string(),
             title: title.to_string(),
             connected,
+            link: if connected { StreamLink::Connected } else { StreamLink::Offline },
             status: snap.status.clone(),
             messages: snap.messages.clone(),
             loading_more: snap.loading_more,
@@ -473,6 +479,14 @@ impl ChatVm {
             stored_bytes: 0,
             show_delete_confirm: false,
         }
+    }
+
+    /// Builder tsw-w3c: đặt trạng thái luồng chi tiết (đã nối / im lặng /
+    /// nối lại / mất nối) từ `conn_status::StreamLink`; đồng bộ `connected`.
+    pub fn with_link_state(mut self, link: StreamLink) -> Self {
+        self.link = link;
+        self.connected = link.is_connected();
+        self
     }
 
     /// Builder chặng C: dung lượng/số tin đã lưu cho menu cửa sổ.
@@ -1495,5 +1509,42 @@ mod tests {
         assert_eq!(ready, ChatUiState::Ready, "khóa vẫn xem lịch sử");
         assert!(vm.messages[0].quote.as_ref().unwrap().content.contains("Tin gốc"));
         assert!(!vm.can_reply);
+    }
+
+    #[test]
+    fn tsw_w3c_chat_vm_distinguishes_connected_silent_reconnecting() {
+        use crate::conn_status::StreamLink;
+        use crate::engine::{STATUS_CONNECTED, STATUS_RECONNECTING, STATUS_STREAM_SILENT};
+        let c = snap(HistoryStatus::Loaded, vec![]);
+        let connected = ChatVm::from_history("a", "c", "T", &c, true, false, true);
+        let silent = ChatVm::from_history("a", "c", "T", &c, false, false, true)
+            .with_link_state(StreamLink::from_engine_status(STATUS_STREAM_SILENT));
+        let reconnecting = ChatVm::from_history("a", "c", "T", &c, false, false, true)
+            .with_link_state(StreamLink::from_engine_status(STATUS_RECONNECTING));
+        let offline = ChatVm::from_history("a", "c", "T", &c, false, false, true);
+        assert_eq!(connected.link, StreamLink::Connected);
+        assert_eq!(silent.link, StreamLink::StreamSilent);
+        assert_eq!(reconnecting.link, StreamLink::Reconnecting);
+        assert_eq!(offline.link, StreamLink::Offline);
+        assert_ne!(connected.link, silent.link);
+        assert_ne!(silent.link, reconnecting.link);
+        assert_ne!(connected.link, reconnecting.link);
+        assert_eq!(connected.link.header_label(), "đã nối");
+        assert_eq!(silent.link.header_label(), "im lặng");
+        assert_eq!(reconnecting.link.header_label(), "nối lại");
+        assert!(connected.link.banner_text().is_none());
+        assert_ne!(silent.link.banner_text(), reconnecting.link.banner_text());
+        assert_ne!(silent.link.banner_text(), offline.link.banner_text());
+        assert!(connected.connected);
+        assert!(!silent.connected && !reconnecting.connected);
+        // Same engine status classification used by the ConnectionTracker.
+        let mut t = crate::conn_status::ConnectionTracker::new();
+        assert!(t.apply_status(STATUS_STREAM_SILENT));
+        assert_eq!(t.stream_link(), StreamLink::StreamSilent);
+        assert!(t.apply_status(STATUS_RECONNECTING));
+        assert_eq!(t.stream_link(), StreamLink::Reconnecting);
+        assert!(t.apply_status(STATUS_CONNECTED));
+        assert_eq!(t.stream_link(), StreamLink::Connected);
+        assert_eq!(StreamLink::Connected, t.stream_link());
     }
 }

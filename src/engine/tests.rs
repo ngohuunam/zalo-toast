@@ -742,6 +742,7 @@ fn fields_receive_query_reconnect_resets_grant_and_preserves_resume_namespace() 
             account: "account/a".into(),
             thread: "peer-42".into(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &temp_dir("fields-reconnect"),
     );
@@ -1347,6 +1348,7 @@ fn fetch_conversations_paginates_and_maps_404_to_endpoint_missing() {
             account: "work".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &dir,
     );
@@ -1400,6 +1402,7 @@ fn fetch_conversations_paginates_and_maps_404_to_endpoint_missing() {
             account: "work".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &temp_dir("contacts-fetch-404"),
     );
@@ -1443,6 +1446,7 @@ fn fetch_conversations_falls_back_to_legacy_route_on_404_and_501() {
                 account: "work".into(),
                 thread: String::new(),
                 trust_private_http: false,
+            client_id: String::new(),
             },
             &temp_dir("contacts-fallback"),
         );
@@ -1486,6 +1490,7 @@ fn fetch_conversations_falls_back_to_legacy_route_on_404_and_501() {
             account: "work".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &temp_dir("contacts-fallback-404"),
     );
@@ -1508,6 +1513,7 @@ fn test_session(node_url: &str, dir: &Path) -> Session {
             account: String::new(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         dir,
     )
@@ -1590,6 +1596,7 @@ fn url_trust_and_token_validation() {
                 node_url: url.to_string(),
                 token: TOKEN.to_string(),
                 trust_private_http: trust,
+            client_id: String::new(),
                 ..Default::default()
             },
             &dir,
@@ -2158,6 +2165,7 @@ fn degraded_preflight_cached_and_prefix_preserved() {
             account: "a/b".to_string(),
             thread: "name & value".to_string(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &dir,
     ));
@@ -3280,6 +3288,39 @@ fn silent_stream_propagates_as_silent() {
 }
 
 #[test]
+fn silent_sse_over_45s_emits_silent_status_then_reconnects() {
+    let server = start_server(Arc::new(|rec, stream| {
+        if rec.path() == "/v1/bus/status" {
+            respond_json(stream, 200, &manifest("fit"));
+        } else {
+            assert_eq!(rec.path(), "/v1/events");
+            sse_headers(stream, "text/event-stream");
+            // Keep a valid SSE socket open without any body bytes. The real
+            // transport watchdog must expire after its 45s production budget.
+            std::thread::sleep(Duration::from_secs(46));
+        }
+    }));
+    let s = Arc::new(test_session(&server.url, &temp_dir("silent-sse-45")));
+    let statuses = Arc::new(Mutex::new(Vec::<String>::new()));
+    let got = statuses.clone();
+    let stop = s.clone();
+    let on_status = move |line: &str| {
+        got.lock().unwrap().push(line.to_string());
+        if line == STATUS_RECONNECTING {
+            stop.cancel_run();
+        }
+    };
+    let mut on_message = |_message: Message| -> Result<(), Error> { Ok(()) };
+    s.run(&mut on_message, Some(&on_status), None, None).unwrap();
+    let statuses = statuses.lock().unwrap();
+    assert!(statuses.iter().any(|line| line == STATUS_STREAM_SILENT),
+        "missing 45s silence status: {statuses:?}");
+    assert!(statuses.iter().any(|line| line == STATUS_RECONNECTING),
+        "silent stream did not enter reconnect path: {statuses:?}");
+    s.close();
+}
+
+#[test]
 fn silent_stream_status_is_vietnamese_and_says_reconnecting() {
     assert_eq!(
         super::STATUS_STREAM_SILENT,
@@ -3343,6 +3384,7 @@ fn probe_divergence_forces_resync_until_snapshot_converges() {
             account: "a/b".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &temp_dir("probe-resync"),
     );
@@ -3483,4 +3525,76 @@ fn recheck_now_polls_manifest_immediately_and_never_opens_second_sse() {
     s.cancel_run();
     s.close();
     let _ = run.join();
+}
+
+#[test]
+fn client_id_header_sent_and_intentional_close_finishes_within_two_seconds_without_reconnect() {
+    let sse_opens = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Instant)>();
+    let opens = sse_opens.clone();
+    let server = start_server(Arc::new(move |rec: &Recorded, stream: &mut TcpStream| {
+        if rec.path() == "/v1/bus/status" {
+            respond_json(stream, 200, &manifest("fit"));
+            return;
+        }
+        opens.fetch_add(1, Ordering::SeqCst);
+        let id = rec.header("X-Client-Id").unwrap_or("").to_string();
+        sse_headers(stream, "text/event-stream");
+        write_chunk(stream, b": ping\n\n");
+        let mut buf = [0u8; 32];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send((id, Instant::now()));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => {
+                    let _ = tx.send((id, Instant::now()));
+                    break;
+                }
+            }
+        }
+    }));
+    let mut s = test_session_opts(
+        Options {
+            node_url: server.url.clone(),
+            token: TOKEN.to_string(),
+            account: "work".into(),
+            thread: String::new(),
+            trust_private_http: false,
+            client_id: "toast-engine-fixture".into(),
+        },
+        &temp_dir("client-id-close"),
+    );
+    s.probe_interval = Duration::from_secs(3600);
+    let statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let st = statuses.clone();
+    let on_status = move |v: &str| st.lock().unwrap().push(v.to_string());
+    let sc = Arc::new(s);
+    let sc2 = sc.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut on_msg = |_m: Message| -> Result<(), Error> { Ok(()) };
+        let result = sc2.run(&mut on_msg, Some(&on_status), None, None);
+        let _ = done_tx.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sse_opens.load(Ordering::SeqCst) == 0
+        || !statuses.lock().unwrap().iter().any(|v| v.ends_with(STATUS_CONNECTED))
+    {
+        assert!(Instant::now() < deadline, "SSE did not open: {:?}", statuses.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    sc.close();
+    let (id, fin_at) = rx.recv_timeout(Duration::from_secs(2)).expect("node must see FIN within 2s");
+    let run_done = done_rx.recv_timeout(Duration::from_secs(2)).expect("reader must stop within 2s");
+    assert!(run_done.is_ok(), "intentional close must end cleanly: {run_done:?}");
+    assert!(fin_at.duration_since(started) <= Duration::from_secs(2));
+    assert_eq!(id, "toast-engine-fixture");
+    sc.close(); // idempotent
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(sse_opens.load(Ordering::SeqCst), 1, "no reconnect after intentional close");
 }

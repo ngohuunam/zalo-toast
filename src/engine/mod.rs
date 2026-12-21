@@ -248,6 +248,8 @@ pub struct Options {
     pub account: String,
     pub thread: String,
     pub trust_private_http: bool,
+    /// Stable, non-secret identity for this installed machine/account.
+    pub client_id: String,
 }
 
 /// Node-supplied delivery advisory; Manager may retain false per conversation.
@@ -1067,6 +1069,12 @@ impl Session {
         ]);
         let state_path = state::state_path(state_dir, &namespace);
         let st = state::load_state(&state_path, &opts.token)?;
+        if !opts.client_id.is_empty()
+            && (opts.client_id.len() > 128
+                || !opts.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return Err(failure("CONFIG", "The SSE client identity is invalid."));
+        }
         Ok(Session {
             opts,
             base: parsed.base,
@@ -1728,6 +1736,9 @@ impl Session {
             ("Authorization", format!("Bearer {}", self.opts.token)),
             ("Accept", "text/event-stream".to_string()),
         ];
+        if !self.opts.client_id.is_empty() {
+            headers.push(("X-Client-Id", self.opts.client_id.clone()));
+        }
         if !cursor.is_empty() {
             headers.push(("Last-Event-ID", cursor));
         }
@@ -1767,10 +1778,15 @@ impl Session {
         on_connected();
         status(STATUS_CONNECTED);
         let mut dispatch_fatal = false;
+        let mut dispatch_delivery_retry = false;
         let mut dispatch = |id: &str, data: &[u8]| -> Result<(), Error> {
             let r = self.handle_frame(id, data, on_message, status, on_health, on_login);
-            if r.is_err() {
-                dispatch_fatal = true;
+            if let Err(e) = &r {
+                if matches!(e.code.as_str(), "DELIVERY_TIMEOUT" | "DELIVERY_QUEUE_FULL") {
+                    dispatch_delivery_retry = true;
+                } else {
+                    dispatch_fatal = true;
+                }
             }
             r
         };
@@ -1793,7 +1809,9 @@ impl Session {
             // those codes. Stream-level refusals (401/403, wrong content
             // type, oversized frame) are real blocks: retry with backoff.
             RecvErr::Fatal(e) => {
-                if dispatch_fatal {
+                if dispatch_delivery_retry {
+                    ReceiveOutcome::Retryable
+                } else if dispatch_fatal {
                     ReceiveOutcome::Fatal(e)
                 } else {
                     ReceiveOutcome::Blocked(e)
@@ -2225,9 +2243,12 @@ impl Session {
     /// Cancel `run` and release HTTP connections. Safe to call
     /// repeatedly.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.cancel_run();
-        self.client.close();
+        // Mark intentional termination before shutting down both halves of all
+        // sockets. The run checks this flag before every reconnect attempt.
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.cancel_run();
+            self.client.close();
+        }
     }
 
     /// Commit dedupe and cursor in one atomic file replacement. A

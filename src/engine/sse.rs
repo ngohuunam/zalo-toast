@@ -517,7 +517,10 @@ impl Session {
         message.media = parse_media(&env, &payload, &msg);
         message.attachment = parse_attachment(&env, &payload, &msg);
         message.advisory_update_only = exists;
-        if on_message(message).is_err() {
+        if let Err(err) = on_message(message) {
+            if matches!(err.code.as_str(), "DELIVERY_TIMEOUT" | "DELIVERY_QUEUE_FULL") {
+                return Err(err);
+            }
             return Err(failure(
                 "DELIVERY",
                 "The notification could not be handled. Its position was not saved and it can be replayed.",

@@ -114,6 +114,7 @@ fn bound_app(server: &FixtureServer) -> NotifyApp {
             account: "work".into(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &dir,
     )

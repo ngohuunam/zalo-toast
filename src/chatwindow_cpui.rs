@@ -7,7 +7,7 @@
 use crate::chatwindow::{
     build_rows, classify_media, picker_slots, preview_excerpt, ChatUiState,
     ChatVm, ComposerState, EnterResult, ListRow, MediaKind, MessageHover, ScrollState,
-    COMPOSER_PLACEHOLDER, EMPTY_TEXT, EXPAND_TOOLTIP, LOCK_REASON, OFFLINE_BANNER,
+    StreamLink, COMPOSER_PLACEHOLDER, EMPTY_TEXT, EXPAND_TOOLTIP, LOCK_REASON, OFFLINE_BANNER,
     PICKER_GAP, PICKER_ITEM, QUOTE_CANCEL_LABEL, QUOTE_LANE_PREFIX, REACT_ICONS,
     RETRY_SEND_LABEL, SAVE_LOCAL_TOOLTIP, SENDING_LABEL,
 };
@@ -434,7 +434,8 @@ impl ChatWindowView {
             }
         }
         let state = vm.ui_state();
-        let banner = !vm.connected && state != ChatUiState::Loading;
+        let link = vm.link;
+        let banner = !link.is_connected() && state != ChatUiState::Loading;
         let list_top = HEADER_H + if banner { BANNER_H } else { 0.0 };
         let composer_top = h - COMPOSER_BAR_H;
         let err_text = vm.error_text();
@@ -888,10 +889,10 @@ impl ChatWindowView {
                 p.line((lx + 2.6, 33.4), (lx + 9.4, 26.6), 1.5, Color::hex(WARN_TEXT));
                 dot_x += 20.;
             }
-            let (dot_c, conn_label, conn_col) = if vm.connected {
-                (GREEN, "đã nối", GREEN)
+            let (dot_c, conn_label, conn_col) = if link.is_connected() {
+                (GREEN, link.header_label(), GREEN)
             } else {
-                (AMBER, "mất nối", AMBER)
+                (AMBER, link.header_label(), AMBER)
             };
             p.circle((dot_x + 4., 29.), 4., 8., Color::hex(dot_c));
             text(p, (dot_x + 14., 21.), 12., false, conn_label, conn_col);
@@ -995,7 +996,8 @@ impl ChatWindowView {
                 p.rect(Rect::new(0., HEADER_H, w, BANNER_H), Color::hex(WARN_BG));
                 p.circle((26., HEADER_H + 18.), 5., 1.6, Color::hex(WARN_TEXT));
                 p.line((26., HEADER_H + 15.), (26., HEADER_H + 19.), 1.6, Color::hex(WARN_TEXT));
-                text(p, (40., HEADER_H + 10.), 12., false, OFFLINE_BANNER, WARN_TEXT);
+                let banner_text = link.banner_text().unwrap_or(OFFLINE_BANNER);
+                text(p, (40., HEADER_H + 10.), 12., false, banner_text, WARN_TEXT);
             }
 
             // ----- Band lỗi khi vẫn còn RAM -----

@@ -35,6 +35,7 @@ fn dummy_session() -> Arc<Session> {
                 account: String::new(),
                 thread: String::new(),
                 trust_private_http: false,
+            client_id: String::new(),
             },
             &dir,
         )
@@ -398,6 +399,7 @@ fn unfit_c_detail_toggle_escape_states_and_recheck_click() {
             account: String::new(),
             thread: String::new(),
             trust_private_http: false,
+            client_id: String::new(),
         },
         &dir,
     )

@@ -686,6 +686,7 @@ mod tests {
                 account: "acc".into(),
                 thread: String::new(),
                 trust_private_http: false,
+            client_id: String::new(),
             },
             &temp.0.join("session"),
         )
