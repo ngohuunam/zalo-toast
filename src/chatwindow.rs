@@ -426,6 +426,13 @@ pub enum ChatUiState {
     Ready,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatMediaDownloadState {
+    Loading,
+    Failed(String),
+    Disabled(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatVm {
     pub account: String,
@@ -450,6 +457,8 @@ pub struct ChatVm {
     pub stored_bytes: u64,
     /// Chặng C: đang hiện hộp hỏi "Xóa luôn dữ liệu đã lưu?".
     pub show_delete_confirm: bool,
+    /// In-flight or failed file download presentation, keyed by message index.
+    pub media_downloads: std::collections::HashMap<usize, ChatMediaDownloadState>,
 }
 
 impl ChatVm {
@@ -478,6 +487,7 @@ impl ChatVm {
             stored_messages: 0,
             stored_bytes: 0,
             show_delete_confirm: false,
+            media_downloads: std::collections::HashMap::new(),
         }
     }
 
@@ -499,6 +509,14 @@ impl ChatVm {
     /// Builder chặng C: bật hộp hỏi xóa dữ liệu đã lưu.
     pub fn with_delete_confirm(mut self, show: bool) -> Self {
         self.show_delete_confirm = show;
+        self
+    }
+
+    pub fn with_media_downloads(
+        mut self,
+        states: std::collections::HashMap<usize, ChatMediaDownloadState>,
+    ) -> Self {
+        self.media_downloads = states;
         self
     }
 

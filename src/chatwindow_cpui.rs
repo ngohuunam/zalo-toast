@@ -5,9 +5,9 @@
 #![allow(dead_code)]
 
 use crate::chatwindow::{
-    build_rows, classify_media, picker_slots, preview_excerpt, ChatUiState,
+    build_rows, classify_media, picker_slots, preview_excerpt, ChatMediaDownloadState, ChatUiState,
     ChatVm, ComposerState, EnterResult, ListRow, MediaKind, MessageHover, ScrollState,
-    StreamLink, COMPOSER_PLACEHOLDER, EMPTY_TEXT, EXPAND_TOOLTIP, LOCK_REASON, OFFLINE_BANNER,
+    COMPOSER_PLACEHOLDER, EMPTY_TEXT, EXPAND_TOOLTIP, LOCK_REASON, OFFLINE_BANNER,
     PICKER_GAP, PICKER_ITEM, QUOTE_CANCEL_LABEL, QUOTE_LANE_PREFIX, REACT_ICONS,
     RETRY_SEND_LABEL, SAVE_LOCAL_TOOLTIP, SENDING_LABEL,
 };
@@ -15,7 +15,7 @@ use crate::chat_persist::{
     storage_summary, DELETE_CONFIRM_TEXT, DELETE_LABEL, DELETE_STORED_LABEL, KEEP_LABEL,
     StoredStats,
 };
-use cpui::{Color, Font, Key, Painter, Rect, Ui};
+use cpui::{Color, Font, Key, LineCap, LineJoin, Painter, Path, Rect, StrokeStyle, Ui};
 
 pub const W: f32 = 720.0;
 pub const H: f32 = 860.0;
@@ -52,6 +52,16 @@ const ERR_BG: u32 = 0x3a1d1d;
 const ERR_TEXT: u32 = 0xfca5a5;
 const GREEN: u32 = 0x4ade80;
 const AMBER: u32 = 0xf59e0b;
+// Design tokens from results/tdh-mockup-spec.md (RGB sRGB opaque).
+const SURFACE_BTN: u32 = 0x232327;
+const SURFACE_HOVER: u32 = 0x2c2c31;
+const SURFACE_PRESS: u32 = 0x214b44;
+const SURFACE_PRESS_STRONG: u32 = 0x28685d;
+const SURFACE_DISABLED: u32 = 0x1f2023;
+const TEXT_DISABLED: u32 = 0x9aa2ab;
+const DANGER_HOVER: u32 = 0x3a1d1d;
+const DANGER_PRESS: u32 = 0x5a2222;
+const CHIP_IDLE: u32 = 0x1d3631;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -75,6 +85,12 @@ pub enum Action {
     ConfirmDelete(bool),
     /// Composer: draft đổi (host gọi ChatHistory::set_draft để giữ khi thu về toast).
     DraftChanged(String),
+    /// Keyboard focus opens the message reaction picker.
+    FocusReact(usize),
+    /// Keyboard focus on the composer input (no host side effect).
+    FocusComposer,
+    /// Keyboard focus on the composer Send button (no host side effect).
+    FocusSend,
     /// Composer: Enter/nút Gửi — gửi qua đường send hiện có với cli + idem.
     Send {
         cli_msg_id: String,
@@ -113,6 +129,8 @@ pub struct ChatWindowView {
     pub composer_focused: bool,
     /// Hover đang vẽ (đọc được sau frame cho test).
     pub hover: Option<Action>,
+    /// Composer submit hover (not an Action until click).
+    pub hover_submit: bool,
     press: Option<Hit>,
     actions: Vec<Action>,
     prev_tail: Option<String>,
@@ -249,6 +267,84 @@ pub fn draw_expand_icon(p: &mut Painter<'_>, x: f32, y: f32, size: f32, color: C
     line((3., 21.), (10., 14.));
 }
 
+/// Icon “Thu về toast”: chevron đi vào khay toast, viewBox 24×24, nét 1.75px
+/// round cap/join, căn giữa quang học trong ô 24×24 (nút 132×32 giữ nguyên).
+/// Vùng nét được giữ trong ô vẽ 16×16 để không tràn cell; không dùng glyph font.
+pub fn draw_minimize_toast_icon(p: &mut Painter<'_>, x: f32, y: f32, size: f32, color: Color) {
+    let view = 24.0;
+    // Nét 1.75px tại 1x; chiều rộng nét thực được chặn trong hộp 16×16.
+    let eff = size * 0.5;
+    let s = eff / view;
+    let cx = x + size / 2.0;
+    let cy = y + size / 2.0;
+    let tx = cx - 12.0 * s;
+    let ty = cy - 12.5 * s;
+    let pt = |vx: f32, vy: f32| (tx + vx * s, ty + vy * s);
+    let mut chevron = Path::new();
+    let (a, b, c) = (pt(7., 6.), pt(12., 11.), pt(17., 6.));
+    chevron.move_to(a.0, a.1).line_to(b.0, b.1).line_to(c.0, c.1);
+    let mut tray = Path::new();
+    let (m0, m1, q1, q2, m2, l1, q3, q4, m3) = (
+        pt(4., 13.),
+        pt(4., 16.),
+        pt(4., 19.),
+        pt(7., 19.),
+        pt(7., 19.),
+        pt(17., 19.),
+        pt(20., 19.),
+        pt(20., 16.),
+        pt(20., 13.),
+    );
+    tray.move_to(m0.0, m0.1)
+        .line_to(m1.0, m1.1)
+        .quad_to(q1.0, q1.1, q2.0, q2.1)
+        .line_to(m2.0, m2.1)
+        .line_to(l1.0, l1.1)
+        .quad_to(q3.0, q3.1, q4.0, q4.1)
+        .line_to(m3.0, m3.1);
+    let mut inner = Path::new();
+    let (ia, ib) = (pt(9., 16.), pt(15., 16.));
+    inner.move_to(ia.0, ia.1).line_to(ib.0, ib.1);
+    let style = StrokeStyle::new(1.75).cap(LineCap::Round).join(LineJoin::Round);
+    p.stroke_path(&chevron, style.clone(), color);
+    p.stroke_path(&tray, style.clone(), color);
+    p.stroke_path(&inner, style, color);
+}
+
+/// Icon tải xuống (mũi tên vào khay) viewBox 16×16 cùng hệ nét 1.75px.
+pub fn draw_download_icon(p: &mut Painter<'_>, x: f32, y: f32, size: f32, color: Color) {
+    let s = size / 16.0;
+    let pt = |vx: f32, vy: f32| (x + vx * s, y + vy * s);
+    let mut stem = Path::new();
+    let (a, b) = (pt(8., 2.5), pt(8., 9.5));
+    stem.move_to(a.0, a.1).line_to(b.0, b.1);
+    let mut head = Path::new();
+    let (h0, h1, h2) = (pt(5., 7.), pt(8., 10.), pt(11., 7.));
+    head.move_to(h0.0, h0.1).line_to(h1.0, h1.1).line_to(h2.0, h2.1);
+    let mut tray = Path::new();
+    let (t0, t1, t2, t3, t4, t5, t6, t7) = (
+        pt(3., 11.),
+        pt(3., 12.5),
+        pt(3., 14.),
+        pt(4.5, 14.),
+        pt(4.5, 14.),
+        pt(11.5, 14.),
+        pt(13., 14.),
+        pt(13., 12.5),
+    );
+    tray.move_to(t0.0, t0.1)
+        .line_to(t1.0, t1.1)
+        .quad_to(t2.0, t2.1, t3.0, t3.1)
+        .line_to(t4.0, t4.1)
+        .line_to(t5.0, t5.1)
+        .quad_to(t6.0, t6.1, t7.0, t7.1)
+        .line_to(pt(13., 11.).0, pt(13., 11.).1);
+    let style = StrokeStyle::new(1.75).cap(LineCap::Round).join(LineJoin::Round);
+    p.stroke_path(&stem, style.clone(), color);
+    p.stroke_path(&head, style.clone(), color);
+    p.stroke_path(&tray, style, color);
+}
+
 /// Hover overlay của nút phóng: cùng ngôn ngữ nút ghim/lọc/tải-ảnh hiện có
 /// (ghost 22×22, hover nền sáng nhẹ, pressed teal tối, focus viền teal).
 /// `faded` = thẻ đang mờ (faded) → icon mờ theo như các nút khác.
@@ -350,6 +446,47 @@ impl ChatWindowView {
 
     pub fn set_focus(&mut self, focus: Option<Action>) {
         self.focus = focus;
+    }
+
+    fn trigger_action(&mut self, a: Action, vm: &ChatVm) {
+        if let Action::FocusReact(index) = a {
+            self.focus = Some(Action::FocusReact(index));
+            self.msg_hover.open_picker(index);
+            return;
+        }
+        if a == Action::FocusComposer {
+            self.focus = Some(a);
+            self.composer_focused = true;
+            return;
+        }
+        if a == Action::FocusSend {
+            if vm.can_reply && !self.composer.draft.trim().is_empty() {
+                self.focus = Some(a);
+                self.try_submit(vm);
+            }
+            return;
+        }
+        if a == Action::ToggleMenu {
+            self.menu_open = !self.menu_open;
+        }
+        if a == Action::DeleteStored {
+            self.menu_open = false;
+        }
+        if a == Action::JumpToBottom {
+            self.scroll.jump_to_bottom();
+        }
+        if let Action::ReplyTo(i) = a {
+            self.composer.reply = crate::chatwindow::reply_target_for(&vm.messages, i);
+            self.msg_hover.close_picker();
+        }
+        if a == Action::CancelReply {
+            self.composer.reply = None;
+            self.msg_hover.cancel_reply();
+        }
+        if let Action::RetrySend(cli) = &a {
+            self.composer.retry(cli);
+        }
+        self.actions.push(a);
     }
 
     fn try_submit(&mut self, vm: &ChatVm) {
@@ -470,9 +607,9 @@ impl ChatWindowView {
                             "(tin đã thu hồi)".to_string()
                         } else {
                             match &media {
-                                Some(MediaKind::Image) => "[Ảnh] bấm xem lớn · ⬇ tải".to_string(),
+                                Some(MediaKind::Image) => "[Ảnh] bấm xem lớn · Tải".to_string(),
                                 Some(MediaKind::File) => {
-                                    format!("[Tệp] {} · ⬇ tải", crate::chatwindow::media_title(m))
+                                    format!("[Tệp] {} · Tải", crate::chatwindow::media_title(m))
                                 }
                                 Some(MediaKind::Missing(t)) => t.clone(),
                                 None => {
@@ -500,7 +637,7 @@ impl ChatWindowView {
                         let label_h = if group_first && !sender.is_empty() { 16.0 } else { 0.0 };
                         let quote_h = if quote.is_some() { 24.0 } else { 0.0 };
                         // Chừa dải dưới cho chip "⬇ tải" để không đè lên chữ cuối.
-                        let chip_h = if matches!(media, Some(MediaKind::Image) | Some(MediaKind::File)) {
+                        let chip_h = if matches!(media, Some(MediaKind::Image) | Some(MediaKind::File) | Some(MediaKind::Missing(_))) {
                             22.0
                         } else {
                             0.0
@@ -710,13 +847,25 @@ impl ChatWindowView {
                 match &m.media {
                     Some(MediaKind::Image) => {
                         hits.push((br, Hit::Act(Action::OpenImage(m.index))));
-                        let chip = Rect::new(m.x + m.w - 68., by + m.h - 24., 60., 18.);
-                        hits.push((chip, Hit::Act(Action::Download(m.index))));
+                        let disabled = matches!(
+                            vm.media_downloads.get(&m.index),
+                            Some(ChatMediaDownloadState::Disabled(_))
+                        );
+                        if !disabled {
+                            let chip = Rect::new(m.x + m.w - 68., by + m.h - 24., 60., 18.);
+                            hits.push((chip, Hit::Act(Action::Download(m.index))));
+                        }
                     }
                     Some(MediaKind::File) => {
-                        let chip = Rect::new(m.x + m.w - 68., by + m.h - 24., 60., 18.);
-                        hits.push((chip, Hit::Act(Action::Download(m.index))));
-                        hits.push((br, Hit::Act(Action::Download(m.index))));
+                        let disabled = matches!(
+                            vm.media_downloads.get(&m.index),
+                            Some(ChatMediaDownloadState::Disabled(_))
+                        );
+                        if !disabled {
+                            let chip = Rect::new(m.x + m.w - 68., by + m.h - 24., 60., 18.);
+                            hits.push((chip, Hit::Act(Action::Download(m.index))));
+                            hits.push((br, Hit::Act(Action::Download(m.index))));
+                        }
                     }
                     _ => {}
                 }
@@ -724,7 +873,11 @@ impl ChatWindowView {
             // Hover actions react/reply (chỉ khi can_reply — nhóm khóa vẫn xem/tải).
             if vm.can_reply {
                 for m in &msgs {
-                    if self.msg_hover.hovered != Some(m.index) && self.msg_hover.picker_for != Some(m.index) {
+                    if self.msg_hover.hovered != Some(m.index)
+                        && self.msg_hover.picker_for != Some(m.index)
+                        && self.focus != Some(Action::FocusReact(m.index))
+                        && self.focus != Some(Action::ReplyTo(m.index))
+                    {
                         continue;
                     }
                     let by = content_top + m.y - scroll;
@@ -759,14 +912,101 @@ impl ChatWindowView {
             }
         }
 
-        self.hover = hits
-            .iter()
-            .rev()
-            .find(|(r, _)| inside(*r, pointer))
-            .and_then(|(_, h)| match h {
-                Hit::Act(a) => Some(a.clone()),
-                _ => None,
-            });
+        let hit_now = hits.iter().rev().find(|(r, _)| inside(*r, pointer));
+        self.hover = hit_now.and_then(|(_, h)| match h {
+            Hit::Act(a) => Some(a.clone()),
+            _ => None,
+        });
+        self.hover_submit = hit_now.is_some_and(|(_, h)| matches!(h, Hit::SubmitComposer));
+
+        // Tab/Shift+Tab moves keyboard focus across every chat control in
+        // visual order; Enter/Space activates the focused control.
+        let mut focusables: Vec<Action> = Vec::new();
+        if modal {
+            focusables.push(Action::ConfirmDelete(true));
+            focusables.push(Action::ConfirmDelete(false));
+        } else {
+            if menu_r.w > 0. {
+                focusables.push(Action::ToggleMenu);
+            }
+            focusables.extend([
+                Action::ToggleSave,
+                Action::Minimize,
+                Action::Close,
+            ]);
+            if self.menu_open && vm.stored_messages > 0 {
+                focusables.push(Action::DeleteStored);
+            }
+            if self.scroll.show_new_badge() {
+                focusables.push(Action::JumpToBottom);
+            }
+            if (matches!(state, ChatUiState::Error(_)) || err_band) && retry_r.w > 0.0 {
+                focusables.push(Action::Retry);
+            }
+            if vm.can_reply {
+                focusables.push(Action::FocusComposer);
+            }
+            if vm.can_reply && reply_lane {
+                focusables.push(Action::CancelReply);
+            }
+            if vm.can_reply {
+                focusables.push(Action::FocusSend);
+            }
+            if state == ChatUiState::Ready {
+                for m in &msgs {
+                    let by = content_top + m.y - scroll;
+                    if by + m.h < content_top || by > content_top + viewport_h {
+                        continue;
+                    }
+                    let disabled = matches!(
+                        vm.media_downloads.get(&m.index),
+                        Some(ChatMediaDownloadState::Disabled(_))
+                    );
+                    if !disabled && matches!(m.media, Some(MediaKind::Image) | Some(MediaKind::File)) {
+                        focusables.push(Action::Download(m.index));
+                    }
+                    if vm.can_reply {
+                        focusables.push(Action::FocusReact(m.index));
+                        focusables.push(Action::ReplyTo(m.index));
+                    }
+                }
+                for o in &outs {
+                    if o.failed.is_some() {
+                        focusables.push(Action::RetrySend(o.cli.clone()));
+                    }
+                }
+            }
+        }
+        if keys.contains(&Key::Tab) && !focusables.is_empty() {
+            let dir: isize = if shift { -1 } else { 1 };
+            let n = focusables.len() as isize;
+            let next = match self
+                .focus
+                .as_ref()
+                .and_then(|f| focusables.iter().position(|a| a == f))
+            {
+                Some(i) => (i as isize + dir).rem_euclid(n) as usize,
+                None => {
+                    if dir > 0 {
+                        0
+                    } else {
+                        (n - 1) as usize
+                    }
+                }
+            };
+            self.focus = Some(focusables[next].clone());
+            self.composer_focused = focusables[next] == Action::FocusComposer;
+        }
+        if (keys.contains(&Key::Enter) || keys.contains(&Key::Space))
+            && !keys.contains(&Key::Tab)
+            && !self.composer_focused
+        {
+            if let Some(a) = self.focus.clone() {
+                if focusables.contains(&a) {
+                    self.trigger_action(a, vm);
+                }
+            }
+        }
 
         if pressed {
             self.press = hits
@@ -792,27 +1032,17 @@ impl ChatWindowView {
                             keep_focus = true;
                         }
                         Hit::Act(a) => {
-                            if a == Action::ToggleMenu {
-                                self.menu_open = !self.menu_open;
+                            let loading_dl = matches!(
+                                &a,
+                                Action::Download(i)
+                                    if matches!(
+                                        vm.media_downloads.get(i),
+                                        Some(ChatMediaDownloadState::Loading)
+                                    )
+                            );
+                            if !loading_dl {
+                                self.trigger_action(a, vm);
                             }
-                            if a == Action::DeleteStored {
-                                self.menu_open = false;
-                            }
-                            if a == Action::JumpToBottom {
-                                self.scroll.jump_to_bottom();
-                            }
-                            if let Action::ReplyTo(i) = a {
-                                self.composer.reply = crate::chatwindow::reply_target_for(&vm.messages, i);
-                                self.msg_hover.close_picker();
-                            }
-                            if a == Action::CancelReply {
-                                self.composer.reply = None;
-                                self.msg_hover.cancel_reply();
-                            }
-                            if let Action::RetrySend(cli) = &a {
-                                self.composer.retry(cli);
-                            }
-                            self.actions.push(a);
                         }
                         Hit::OpenPicker(i) => {
                             self.msg_hover.open_picker(i);
@@ -855,6 +1085,7 @@ impl ChatWindowView {
 
         let focus = self.focus.clone();
         let hover = self.hover.clone();
+        let hover_submit = self.hover_submit;
         let msg_hovered = self.msg_hover.hovered;
         let picker_for = self.msg_hover.picker_for;
         let reply_lane_on = reply_lane;
@@ -862,7 +1093,7 @@ impl ChatWindowView {
         let composer_reply = self.composer.reply.clone();
         let outgoing = self.composer.outgoing.clone();
 
-        ui.canvas(w as i32, h as i32).paint(|p| {
+        ui.canvas(w as i32, h as i32).track_pointer().paint(|p| {
             // Nền cửa sổ.
             p.rect(Rect::new(0., 0., w, h), Color::hex(BG));
 
@@ -941,7 +1172,8 @@ impl ChatWindowView {
                 min_fill,
                 if focus == Some(Action::Minimize) { Color::hex(TEAL) } else { Color::hex(0xffffff).alpha(0.10) },
             );
-            text(p, (min_r.x + 12., min_r.y + 9.), 12., false, "⌄", TEAL_TEXT);
+            let min_icon_color = if min_hover || min_down || focus == Some(Action::Minimize) { TEAL_TEXT } else { TEXT };
+            draw_minimize_toast_icon(p, min_r.x + 8., min_r.y + 8., 16., Color::hex(min_icon_color));
             text(p, (min_r.x + 26., min_r.y + 9.), 12., false, "Thu về toast", TEXT);
             let close_hover = hover == Some(Action::Close);
             let close_down = down && close_hover;
@@ -1126,11 +1358,37 @@ impl ChatWindowView {
                             }
                         }
                         // Chip tải (ảnh + file) góc dưới-phải bong bóng.
-                        if matches!(m.media, Some(MediaKind::Image) | Some(MediaKind::File)) {
+                        if matches!(m.media, Some(MediaKind::Image) | Some(MediaKind::File) | Some(MediaKind::Missing(_))) {
                             let chip = Rect::new(m.x + m.w - 68., by + m.h - 24., 60., 18.);
                             if chip.y >= clip_top && chip.y + chip.h <= clip_bottom {
-                                bordered(p, chip, 6., 0x1d3631, Color::hex(TEAL).alpha(0.55));
-                                text(p, (chip.x + 8., chip.y + 2.), 11., false, "⬇ tải", TEAL_TEXT);
+                                let chip_action = Action::Download(m.index);
+                                let chip_hover = hover.as_ref() == Some(&chip_action);
+                                let chip_down = down && chip_hover;
+                                let chip_focus = focus.as_ref() == Some(&chip_action);
+                                let chip_state = vm.media_downloads.get(&m.index);
+                                let missing = matches!(m.media, Some(MediaKind::Missing(_)));
+                                let disabled = missing || matches!(chip_state, Some(ChatMediaDownloadState::Disabled(_)));
+                                let loading = matches!(chip_state, Some(ChatMediaDownloadState::Loading));
+                                let failed = matches!(chip_state, Some(ChatMediaDownloadState::Failed(_)));
+                                let fill = if disabled { SURFACE_DISABLED } else if chip_down { SURFACE_PRESS_STRONG } else if chip_hover { SURFACE_PRESS } else { CHIP_IDLE };
+                                let border = if chip_focus { Color::hex(TEAL) } else if failed { Color::hex(ERR_TEXT) } else { Color::hex(TEAL).alpha(0.55) };
+                                if chip_focus {
+                                    p.rounded(chip, 6., Color::hex(TEAL));
+                                    let inner = Rect::new(chip.x + 1.5, chip.y + 1.5, chip.w - 3., chip.h - 3.);
+                                    bordered(p, inner, 4.5, fill, border);
+                                } else {
+                                    bordered(p, chip, 6., fill, border);
+                                }
+                                if loading {
+                                    text(p, (chip.x + 6., chip.y + 2.), 11., false, "Đang tải…", TEXT);
+                                } else if failed {
+                                    text(p, (chip.x + 6., chip.y + 2.), 11., false, "Thử lại", ERR_TEXT);
+                                } else if disabled {
+                                    text(p, (chip.x + 6., chip.y + 2.), 11., false, "Thiếu link", TEXT_DISABLED);
+                                } else {
+                                    draw_download_icon(p, chip.x + 5., chip.y + 3., 12., Color::hex(TEAL_TEXT));
+                                    text(p, (chip.x + 20., chip.y + 2.), 11., false, "Tải", TEAL_TEXT);
+                                }
                             }
                         }
                     }
@@ -1179,7 +1437,9 @@ impl ChatWindowView {
                                 let line = format!("Gửi lỗi: {reason} — giữ draft");
                                 clipped(p, (og.x + 12., sy), 11., &line, og.w - 24., ERR_TEXT);
                                 let rr = Rect::new(og.x + og.w - 80., oy + og.h - 26., 72., 20.);
-                                bordered(p, rr, 6., 0x3a1d1d, Color::hex(ERR_TEXT).alpha(0.75));
+                                let retry_action = Action::RetrySend(o.cli_msg_id.clone());
+                                let retry_hover = hover.as_ref() == Some(&retry_action);
+                                bordered(p, rr, 6., if down && retry_hover { SURFACE_PRESS_STRONG } else if retry_hover { SURFACE_HOVER } else { DANGER_HOVER }, if focus.as_ref() == Some(&retry_action) { Color::hex(TEAL) } else { Color::hex(ERR_TEXT).alpha(0.75) });
                                 let lw = p.measure(Font::ui(11.), RETRY_SEND_LABEL);
                                 text(p, (rr.x + (rr.w - lw) / 2., rr.y + 2.), 11., false, RETRY_SEND_LABEL, TEXT);
                             }
@@ -1194,7 +1454,10 @@ impl ChatWindowView {
                     // Hover action row: react (mở picker) + reply-quote.
                     if vm.can_reply {
                         for m in &msgs {
-                            let is_active = msg_hovered == Some(m.index) || picker_for == Some(m.index);
+                            let is_active = msg_hovered == Some(m.index)
+                                || picker_for == Some(m.index)
+                                || focus == Some(Action::FocusReact(m.index))
+                                || focus == Some(Action::ReplyTo(m.index));
                             if !is_active {
                                 continue;
                             }
@@ -1208,11 +1471,27 @@ impl ChatWindowView {
                                 9.,
                                 Color::hex(0x2c2c31),
                             );
-                            p.rounded(Rect::new(ax, ay, ACT_W, ACT_H), 6., Color::hex(0x214b44));
+                            let react_r = Rect::new(ax, ay, ACT_W, ACT_H);
+                            let react_hover = inside(react_r, pointer);
+                            let react_down = down && self.press == Some(Hit::OpenPicker(m.index));
+                            let react_focus = focus == Some(Action::FocusReact(m.index));
+                            p.rounded(react_r, 6., Color::hex(if react_down { SURFACE_PRESS_STRONG } else if react_hover { SURFACE_HOVER } else { SURFACE_PRESS }));
+                            if react_focus {
+                                p.rounded(react_r, 6., Color::hex(TEAL));
+                                p.rounded(Rect::new(ax + 2., ay + 2., ACT_W - 4., ACT_H - 4.), 4., Color::hex(SURFACE_PRESS));
+                            }
                             text(p, (ax + 6., ay + 3.), 13., false, "❤", TEAL_TEXT);
                             let rx = ax + ACT_W + ACT_GAP;
-                            p.rounded(Rect::new(rx, ay, ACT_W, ACT_H), 6., Color::hex(0x232327));
-                            text(p, (rx + 6., ay + 3.), 13., false, "↶", TEXT);
+                            let reply_r = Rect::new(rx, ay, ACT_W, ACT_H);
+                            let reply_hover = inside(reply_r, pointer);
+                            let reply_down = down && self.press == Some(Hit::Act(Action::ReplyTo(m.index)));
+                            let reply_focus = focus == Some(Action::ReplyTo(m.index));
+                            p.rounded(reply_r, 6., Color::hex(if reply_down { SURFACE_PRESS_STRONG } else if reply_hover { SURFACE_HOVER } else { SURFACE_BTN }));
+                            if reply_focus {
+                                p.rounded(reply_r, 6., Color::hex(TEAL));
+                                p.rounded(Rect::new(rx + 2., ay + 2., ACT_W - 4., ACT_H - 4.), 4., Color::hex(if reply_hover { SURFACE_HOVER } else { SURFACE_BTN }));
+                            }
+                            text(p, (rx + 6., ay + 3.), 13., false, "↶", if reply_hover || reply_focus { TEAL_TEXT } else { TEXT });
                         }
                     }
                     // Picker react ngang — không chồng lên nhau / action row.
@@ -1232,7 +1511,8 @@ impl ChatWindowView {
                                 for s in &slots {
                                     let r = Rect::new(s.x, s.y, s.w, s.h);
                                     if inside(r, pointer) {
-                                        p.rounded(r, 8., Color::hex(0x214b44));
+                                        let down_here = self.press == Some(Hit::PickIcon { index: pi, icon: s.icon_index });
+                                        p.rounded(r, 8., Color::hex(if down && down_here { SURFACE_PRESS_STRONG } else { SURFACE_PRESS }));
                                     }
                                     let g = REACT_ICONS[s.icon_index].0;
                                     let gw = p.measure(Font::ui(16.), g);
@@ -1279,7 +1559,8 @@ impl ChatWindowView {
                     p.rect(Rect::new(24., composer_top + 10., 2.5, 16.), Color::hex(TEAL));
                     let line = format!("{QUOTE_LANE_PREFIX} {}: {}", rep.sender, rep.excerpt);
                     clipped(p, (32., composer_top + 10.), 11.5, &line, w - 40. - 84., TEAL_TEXT);
-                    bordered(p, cancel_quote_r, 6., 0x232327, Color::hex(0xffffff).alpha(0.12));
+                    let cancel_hover = hover == Some(Action::CancelReply);
+                    bordered(p, cancel_quote_r, 6., if down && cancel_hover { SURFACE_PRESS_STRONG } else if cancel_hover { SURFACE_HOVER } else { SURFACE_BTN }, if focus == Some(Action::CancelReply) { Color::hex(TEAL) } else { Color::hex(0xffffff).alpha(0.12) });
                     text(p, (cancel_quote_r.x + 8., cancel_quote_r.y + 3.), 11., false, QUOTE_CANCEL_LABEL, TEXT);
                 }
             }
@@ -1318,19 +1599,21 @@ impl ChatWindowView {
                     if composer_draft.is_empty() { MUTED } else { TEXT },
                 );
                 let active = !composer_draft.trim().is_empty();
+                let send_hover = hover_submit;
+                let send_down = down && send_hover;
                 bordered(
                     p,
                     send_r,
                     12.,
-                    if active { TEAL } else { 0x1b2c2a },
-                    Color::hex(0xffffff).alpha(if active { 0.0 } else { 0.06 }),
+                    if !active { SURFACE_DISABLED } else if send_down { SURFACE_PRESS_STRONG } else if send_hover { SURFACE_HOVER } else { TEAL },
+                    if focus == Some(Action::FocusSend) { Color::hex(TEAL) } else { Color::hex(0xffffff).alpha(if active { 0.0 } else { 0.06 }) },
                 );
                 let lw = p.measure(Font::ui(13.).bold(), "Gửi");
                 p.text(
                     Font::ui(13.).bold(),
                     (send_r.x + (send_r.w - lw) / 2., send_r.y + (send_r.h - 20.) / 2.),
                     "Gửi",
-                    Color::hex(if active { BG } else { 0x6f8a86 }),
+                    Color::hex(if active && (send_hover || send_down) { TEXT } else if active { BG } else { TEXT_DISABLED }),
                 );
             } else {
                 let lw = p.measure(Font::ui(12.), LOCK_REASON);
@@ -1375,9 +1658,12 @@ impl ChatWindowView {
                     p,
                     panel_delete_r,
                     7.,
-                    if dh { 0x5a2222 } else { 0x2a1d1d },
+                    if !enabled { SURFACE_DISABLED }
+                    else if down && dh { DANGER_PRESS }
+                    else if dh { DANGER_HOVER }
+                    else { 0x2a1d1d },
                     if df {
-                        Color::hex(ERR_TEXT)
+                        Color::hex(TEAL)
                     } else {
                         Color::hex(ERR_TEXT).alpha(if enabled { 0.6 } else { 0.18 })
                     },
@@ -1411,12 +1697,13 @@ impl ChatWindowView {
                 clipped(p, (dialog.x + 20., dialog.y + 52.), 11.5, &sub, dialog.w - 40., MUTED);
                 let del_h = hover == Some(Action::ConfirmDelete(true));
                 let del_d = down && del_h;
+                let del_f = focus == Some(Action::ConfirmDelete(true));
                 bordered(
                     p,
                     del_btn,
                     8.,
                     if del_d { 0x7f2626 } else if del_h { 0x6a2222 } else { 0x4a1d1d },
-                    Color::hex(ERR_TEXT).alpha(0.85),
+                    if del_f { Color::hex(TEAL) } else { Color::hex(ERR_TEXT).alpha(0.85) },
                 );
                 let dw = p.measure(Font::ui(12.5).bold(), DELETE_LABEL);
                 p.text(
@@ -1427,12 +1714,13 @@ impl ChatWindowView {
                 );
                 let keep_h = hover == Some(Action::ConfirmDelete(false));
                 let keep_d = down && keep_h;
+                let keep_f = focus == Some(Action::ConfirmDelete(false));
                 bordered(
                     p,
                     keep_btn,
                     8.,
                     if keep_d { 0x28685d } else if keep_h { 0x214b44 } else { 0x232327 },
-                    Color::hex(0xffffff).alpha(0.16),
+                    if keep_f { Color::hex(TEAL) } else { Color::hex(0xffffff).alpha(0.16) },
                 );
                 let kw = p.measure(Font::ui(12.5).bold(), KEEP_LABEL);
                 p.text(

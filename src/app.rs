@@ -22,7 +22,7 @@ use zrust_notify_cpui::cards::{
     reaction_glyph, Alert, AlertKind, Card, Manager, Status as CardStatus, ALERT_RECOVERY_MS,
     REACTION_PICKER_ICONS,
 };
-use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker, StreamLink};
+use zrust_notify_cpui::conn_status::{ConnState, ConnectionTracker};
 use zrust_notify_cpui::contacts::{Contact, Directory, LoadFailure};
 use zrust_notify_cpui::engine::{
     failure, warning_summary, Attachment, Error, HealthUpdate, LoginUpdate, Message,
@@ -1695,7 +1695,7 @@ impl NotifyApp {
     }
 
     fn status_live_connected(&self) -> bool {
-        self.status.ends_with(STATUS_CONNECTED)
+        self.conn_tracker.stream_link().is_connected()
     }
 
     /// Current banner text, only while the stream is live. Uses the newest
@@ -2629,7 +2629,7 @@ impl NotifyApp {
                 }
             }
             // View đã đặt/hủy quote + trạng thái composer; không cần host làm gì thêm.
-            Action::ReplyTo(_) | Action::CancelReply => {}
+            Action::ReplyTo(_) | Action::CancelReply | Action::FocusComposer | Action::FocusSend | Action::FocusReact(_) => {}
             Action::React { index, icon } => {
                 self.chat_react(account, conv, index, &icon);
             }
@@ -2787,11 +2787,7 @@ impl NotifyApp {
             .map(|w| w.title.clone())
             .unwrap_or_default();
         let connected = self.status_live_connected();
-        let stream_link = if connected {
-            StreamLink::Connected
-        } else {
-            StreamLink::from_engine_status(&self.status)
-        };
+        let stream_link = self.conn_tracker.stream_link();
         let save_local = self.chat_save_local.is_enabled(account, conv);
         let stored = self
             .chat_stats
@@ -2814,10 +2810,33 @@ impl NotifyApp {
             .copied()
             .unwrap_or(true);
         let view = self.chat_views.entry(key.clone()).or_default();
+        let mut media_downloads = HashMap::new();
+        for (index, message) in snap.messages.iter().enumerate() {
+            let Some(media) = &message.media else { continue };
+            let href = if media.href.trim().is_empty() { media.thumb.trim() } else { media.href.trim() };
+            if href.is_empty() {
+                media_downloads.insert(index, chatwindow::ChatMediaDownloadState::Disabled("Không có liên kết tải".into()));
+                continue;
+            }
+            let key = format!("chat|{account}|{conv}|{}|{href}", message.msg_id);
+            match self.file_downloads.state(&key) {
+                FileDownloadState::Loading { .. } => {
+                    media_downloads.insert(index, chatwindow::ChatMediaDownloadState::Loading);
+                }
+                FileDownloadState::Failed { reason } => {
+                    media_downloads.insert(index, chatwindow::ChatMediaDownloadState::Failed(reason));
+                }
+                FileDownloadState::Idle | FileDownloadState::Saved { .. } => {}
+            }
+        }
+        if media_downloads.values().any(|s| matches!(s, chatwindow::ChatMediaDownloadState::Loading)) {
+            ui.request_repaint_after(Duration::from_millis(100));
+        }
         let vm = ChatVm::from_history(account, conv, &title, &snap, connected, save_local, can_reply)
             .with_link_state(stream_link)
             .with_storage(stored.messages, stored.bytes)
-            .with_delete_confirm(show_confirm);
+            .with_delete_confirm(show_confirm)
+            .with_media_downloads(media_downloads);
         view.ui(ui, &vm, now_ms);
         let actions: Vec<_> = view.drain_actions().collect();
         if let Some((wx, wy)) = ui.window_position() {
@@ -3036,6 +3055,8 @@ impl App for NotifyApp {
                     }
                 }
                 AppMsg::StatusLine(s) => {
+                    // Generic UI notices must not mutate the structured SSE
+                    // link state used by open chat windows and send guards.
                     self.status = s;
                 }
                 AppMsg::Health(epoch, h) => {

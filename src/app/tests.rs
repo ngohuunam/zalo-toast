@@ -6772,6 +6772,22 @@ fn startup_window_policy_keeps_successful_attempt_hidden_and_reveals_invalid_con
 }
 
 #[test]
+fn tdh_w1_generic_status_line_must_not_mark_live_chat_disconnected() {
+    let mut app = popup().0;
+    app.epoch = 1;
+    assert!(!app.session_status(1, zrust_notify_cpui::engine::STATUS_CONNECTED.to_string()));
+    assert!(app.status_live_connected());
+
+    // This is the current AppMsg::StatusLine branch's effect (a download or
+    // unrelated UI notice): it overwrites the same string chat_ui_at parses.
+    app.status = "Đã lưu tệp vào Downloads".to_string();
+    assert!(
+        app.status_live_connected(),
+        "a generic status line must not replace the live SSE state shown in chat"
+    );
+}
+
+#[test]
 fn startup_success_notice_waits_for_current_sse_and_fires_only_once() {
     let mut app = popup().0;
     app.tray_ready = true;
