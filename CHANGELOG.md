@@ -1,15 +1,17 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.43** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.44** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Sửa chấm tray kẹt vàng + tooltip chứa trạng thái và version (ttd-w2)
+## [0.1.44] — 2026-12-21
+
+### Sửa chấm tray kẹt vàng + tooltip chứa trạng thái và version (v0.1.44)
 
 - **Chấm tray theo 4 trạng thái thật:** `ConnectionTracker::apply_status`/`resolve` (`src/conn_status.rs`) không còn biến cảnh báo không chặn/degraded thành vàng khi luồng đang live — `STATUS_CONNECTED` (kể cả có tiền tố cảnh báo) + health không down → XANH `ConnState::Connected`; VÀNG = đang nối/reconnecting/luồng im lặng/health down/login chờ; ĐỎ = failed/needs_login/lỗi login; XÁM = tắt/ngắt sạch. `degraded` giữ làm cờ thông tin cho banner/Chi tiết, không quyết định màu tray. Icon và tooltip vẫn cập nhật runtime ở mỗi lần state đổi qua `DesktopTray::set_connection_state` → `Tray::set_icon` + `Tray::set_tooltip`.
 - **Tooltip có chữ trạng thái + version:** `conn_status::tray_tooltip` và `tray::merged_tooltip` trả `Zalo Toast v… · <nhãn>` (Đã nối/Đang nối/Mất nối/Tắt), không chỉ màu/version.
-- **Test:** 5 test đỏ của ttd-w1 chuyển xanh (`conn_status::tests::{tray_state_mapping_and_tooltip_follow_current_connection, tray_state_mapping_reaches_green_without_warning_and_red_after_failure, live_connected_with_nonblocking_warning_stays_green}`, `tray::tests::{tray_connection_icon_matches_each_conn_state, tray_tooltip_shows_state_words_and_version_for_every_state}`), thêm test chuyển trạng thái xám→vàng→xanh→vàng→xanh→đỏ→xám; toàn bộ lib 361/361, bin 18/18, các suite tích hợp xanh (4 test toast_headless fail sẵn ở baseline HEAD Linux không liên quan tray). Render thật `results/ttd-render-2400.png` (2400×760) từ code icon production + nhãn + tooltip; **GUI Windows thật: NOT_VERIFIED**, chờ owner duyệt render.
-- **Docs:** SPEC.md (mapping tray 4 trạng thái + tooltip) và README.md cập nhật. Không bump version (0.1.43).
+- **Test:** 5 test đỏ của ttd-w1 chuyển xanh (`conn_status::tests::{tray_state_mapping_and_tooltip_follow_current_connection, tray_state_mapping_reaches_green_without_warning_and_red_after_failure, live_connected_with_nonblocking_warning_stays_green}`, `tray::tests::{tray_connection_icon_matches_each_conn_state, tray_tooltip_shows_state_words_and_version_for_every_state}`), thêm test chuyển trạng thái xám→vàng→xanh→vàng→xanh→đỏ→xám; toàn bộ lib 361/361, bin 18/18, các suite tích hợp xanh (4 test toast_headless fail sẵn ở baseline HEAD Linux không liên quan tray). Render thật `results/ttd-render-2400.png` (2400×760) từ code icon production + nhãn + tooltip; owner duyệt render ngày 2026-12-21 14:01+07; **GUI Windows thật: NOT_VERIFIED**.
+- **Docs:** SPEC.md (mapping tray 4 trạng thái + tooltip) và README.md cập nhật.
 
 ## [0.1.43] — 2026-12-21
 
