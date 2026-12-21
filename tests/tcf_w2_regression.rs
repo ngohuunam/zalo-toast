@@ -139,6 +139,7 @@ fn ram_seed_survives_history_error_and_empty_page() {
             token: "synthetic".into(),
             account: "work".into(),
             thread: String::new(),
+            client_id: String::new(),
             trust_private_http: false,
         },
         &dir,
