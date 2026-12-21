@@ -617,13 +617,14 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 dependencies = [
  "accesskit",
  "accesskit_winit",
  "cpui-icons",
  "cpui-render",
+ "encoding_rs",
  "icu_segmenter",
  "jni",
  "js-sys",
@@ -648,8 +649,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-desktop"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 dependencies = [
  "async-channel",
  "cpui",
@@ -663,13 +664,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 
 [[package]]
 name = "cpui-notify"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -682,8 +683,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-render"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -708,7 +709,6 @@ dependencies = [
  "wayland-client",
  "web-sys",
  "web-time",
- "windows",
  "windows-sys 0.59.0",
  "winit",
  "x11rb",
@@ -718,8 +718,8 @@ dependencies = [
 
 [[package]]
 name = "cpui-test"
-version = "0.4.1"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=aabe422e1d42b9c4b68bfbc749aa2205c2d04114#aabe422e1d42b9c4b68bfbc749aa2205c2d04114"
+version = "0.4.3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=19c602dc654202816065bfb40c6338cb064e9786#19c602dc654202816065bfb40c6338cb064e9786"
 dependencies = [
  "cpui",
  "cpui-render",
