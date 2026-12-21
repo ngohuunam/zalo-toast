@@ -30,11 +30,11 @@ icu_segmenter = { version = "2", default-features = false, features = ["compiled
 [target.'cfg(windows)'.dependencies]
 # CPUI: pin tag v0.4.0 (2408bff -> commit e8edd7a, 2026-12-17) so the tray-resident
 # AppControl / run_in_background API stays reproducible.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
-cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
 # Native CPUI system notifications (Windows toast): replaces the Win32
 # Shell_NotifyIconW startup balloon + temporary tray icon (phase B).
-cpui-notify = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
+cpui-notify = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -54,9 +54,9 @@ windows-sys = { version = "0.59", features = [
 # Linux-only integration tests reuse the production popup renderer offscreen;
 # this does not enable a supported Linux desktop application.
 [dev-dependencies]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
-cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
-cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "aabe422e1d42b9c4b68bfbc749aa2205c2d04114" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
+cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
+cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
 
 [build-dependencies]
 # Embeds the tray .ico as the executable's RT_GROUP_ICON/RT_ICON resource
