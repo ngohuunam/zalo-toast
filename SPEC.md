@@ -1,4 +1,4 @@
-## Sửa lỗi chatwindow & bộ lọc — tcf-w2 (Unreleased, chưa bump)
+## Sửa lỗi chatwindow & bộ lọc (v0.1.42)
 
 - **Composer click/focus/gõ:** `ChatWindowView` thêm `composer_focused` + `Hit::FocusComposer`; `input_r` là hit target thật trong khối hit-test (click ô nhập mới focus, click ngoài/Esc bỏ focus), text/Backspace/Enter chỉ nhận khi `composer_focused`. Focus-visible = viền teal 2px quanh ô nhập (TEAL `#2dd4bf` trên nền `#141416`/`#1b1b1f` = 9.88:1/9.22:1), layout/token giữ nguyên mockup đã duyệt.
 - **Seed RAM khi mở cửa sổ chat:** `deliver_message` ghi `chat_last_msg` + `ChatHistory::apply_sse` trước nhánh `chat_windows.has_window`; `open_chat_window` seed ngay tin RAM của hội thoại (`Manager::conversation_messages` + tin cuối) qua `ChatHistory::seed_ram` (merge khử trùng, không đếm unread, không chặn fetch trang đầu) trước khi gọi `history.open`. History trả rỗng vẫn giữ tin seed và `Loaded`; lỗi HTTP giữ tin seed + `HistoryStatus::Error` → dải lỗi + `Thử lại`; khi đang tải có tin seed hiện pill `Đang tải lịch sử…` không reflow; `Chưa có tin nhắn` chỉ dành cho `Loaded` + 0 tin thật.

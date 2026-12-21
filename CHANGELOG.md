@@ -1,15 +1,17 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.41** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.42** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Sửa 3 lỗi chatwindow & bộ lọc (tcf-w2)
+## [0.1.42] — 2026-12-21
+
+### Sửa 3 lỗi chatwindow & bộ lọc (v0.1.42)
 
 - **Composer nhận click/focus/gõ:** thêm hit-test `Hit::FocusComposer` cho ô nhập + state `composer_focused` (blur khi click ngoài/Esc); chỉ nhận text/Backspace/Enter khi focus; viền focus teal 2px đạt contrast ≥3:1 trên nền tối (giữ nguyên layout/token mockup).
 - **Seed RAM vào cửa sổ chat:** tin toast luôn vào `ChatHistory` + `chat_last_msg` trước nhánh cửa sổ; mở cửa sổ seed ngay tin RAM của hội thoại (`ChatHistory::seed_ram`, khử trùng theo `msg_id`/`cli_msg_id`) trước khi fetch bù `/v1/history`. Fetch lỗi/rỗng giữ nguyên tin seed, lỗi hiện dải lỗi + Thử lại, đang tải có tin hiện pill `Đang tải lịch sử…`, `Chưa có tin nhắn` chỉ khi thật sự rỗng.
 - **Xoá bộ lọc xoá hẳn trạng thái đã lưu:** `clear_selected` tắt `enabled` + xoá selector/account/conversation/keyword; nút `Xoá` gọi `set_filter` + `save_toast_preferences` ngay trong frame thao tác; restart nạp `.env` không tự bật lọc, chỉ bật khi owner chọn hội thoại.
-- **Test/docs:** `tests/tcf_w1_regression.rs` (3/3 xanh, bỏ `#[ignore]`/BLOCKED, thay bằng roundtrip persist/restart executable) + `tests/tcf_w2_regression.rs` (composer focus/type, RAM seed khi history lỗi/rỗng, filter clear qua restart) + unit test `chat_history::seed_ram_survives_history_error_and_empty_page`; render thật `results/tcf-render-2400.png`. **GUI Windows thật + owner duyệt render: NOT_VERIFIED.**
+- **Test/docs:** `tests/tcf_w1_regression.rs` (3/3 xanh, bỏ `#[ignore]`/BLOCKED, thay bằng roundtrip persist/restart executable) + `tests/tcf_w2_regression.rs` (composer focus/type, RAM seed khi history lỗi/rỗng, filter clear qua restart) + unit test `chat_history::seed_ram_survives_history_error_and_empty_page`; render thật `results/tcf-render-2400.png`. **GUI Windows thật: NOT_VERIFIED.** Render `results/tcf-render-2400.png` owner duyệt 2026-12-21 10:13+07.
 
 ## [0.1.41] — 2026-12-20
 
