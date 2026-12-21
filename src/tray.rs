@@ -56,11 +56,10 @@ pub fn contacts_item(enabled: bool) -> (&'static str, bool) {
     ("Danh bạ", enabled)
 }
 
-/// Tooltip = tray_text background-run wording (both features) with the short
-/// connection-state label inserted right after the app title.
-fn merged_tooltip(_state: ConnState, _notifications: Option<bool>) -> String {
-    // Owner 2026-12-17 19:21: tray tooltip is version-only (APP_TITLE).
-    crate::APP_TITLE.to_string()
+/// Tooltip = app title/version plus the short connection-state label so the
+/// tray state is readable as text, not colour alone.
+fn merged_tooltip(state: ConnState, _notifications: Option<bool>) -> String {
+    format!("{} · {}", crate::APP_TITLE, state.label_vi())
 }
 
 /// Construct on the app thread and retain the result in the application.
@@ -248,6 +247,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_connection_icon_matches_each_conn_state() {
+        use crate::app_icon::ConnectionIcon as Icon;
+        let cases = [
+            (ConnState::Connected, Icon::Green),
+            (ConnState::Connecting, Icon::Yellow),
+            (ConnState::Disconnected, Icon::Red),
+            (ConnState::Off, Icon::Gray),
+        ];
+        for (state, expected) in cases {
+            assert_eq!(connection_icon(state), expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn tray_tooltip_shows_state_words_and_version_for_every_state() {
+        for state in ConnState::ALL {
+            for notifications in [None, Some(true), Some(false)] {
+                let tip = merged_tooltip(state, notifications);
+                assert!(tip.contains(crate::APP_TITLE), "{state:?} {tip}");
+                assert!(tip.contains(state.label_vi()), "{state:?} {tip}");
+            }
+        }
+    }
+
+    #[test]
     fn cpui_events_keep_all_existing_app_actions() {
         assert!(matches!(
             app_message(TrayEvent::Clicked),
@@ -394,7 +418,10 @@ mod tests {
         ] {
             assert_eq!(connection_icon(state), icon);
             for notifications in [None, Some(true), Some(false)] {
-                assert_eq!(merged_tooltip(state, notifications), crate::APP_TITLE);
+                assert_eq!(
+                    merged_tooltip(state, notifications),
+                    format!("{} · {}", crate::APP_TITLE, state.label_vi())
+                );
             }
             let _ = tray_text::tooltip;
         }

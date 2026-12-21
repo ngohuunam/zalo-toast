@@ -2,7 +2,7 @@
 //!
 //! The four icon variants mirror the owner's colour rule:
 //!   green  = connected (live/up)
-//!   yellow = connecting / reconnecting / any live warning (degraded, unfit-satellite)
+//!   yellow = connecting / reconnecting / stream silent / node health down
 //!   red    = disconnected (link down, auth denied, connection error, needs login)
 //!   gray   = off / not running / not configured
 //!
@@ -17,11 +17,11 @@ use crate::engine::{
 /// One of the four icon colours/states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConnState {
-    /// Green: app↔node stream is live and not degraded, node Zalo health not down.
+    /// Green: app↔node stream is live, node Zalo health not down. Non-blocking
+    /// warnings are shown in the chat banner/details, never by forcing yellow.
     Connected,
     /// Yellow: startup before first status, connecting, reconnecting, stream
-    /// silent, any non-blocking warning (degraded / unfit-satellite) even while
-    /// live (owner 2026-12-18), or node Zalo health `down` (retrying).
+    /// silent, or node Zalo health `down` (retrying).
     Connecting,
     /// Red: terminal link failure, auth denied, session needs login, login error.
     Disconnected,
@@ -167,7 +167,8 @@ pub struct ConnectionTracker {
     /// `Retrying` (tray stays yellow for both). Derived from engine status.
     pub stream: StreamLink,
     /// A non-blocking warning is present (degraded-bus or unfit-satellite).
-    /// Owner 2026-12-18 decided: yellow even while the SSE stream is live.
+    /// Informational only: warnings are surfaced by the chat banner/details
+    /// and never turn a healthy live tray dot yellow.
     pub degraded: bool,
 }
 
@@ -180,8 +181,8 @@ impl ConnectionTracker {
     /// Record an engine session status string. Returns true when recognized.
     pub fn apply_status(&mut self, status: &str) -> bool {
         if status.ends_with(STATUS_CONNECTED) {
-            // Any warning prefix (degraded bus or unfit/overlay warning) keeps
-            // the link Live but forces the tray yellow — owner 2026-12-18.
+            // A warning prefix (degraded bus or unfit/overlay warning) is
+            // non-blocking: the stream is live and the tray stays green.
             self.degraded = status != STATUS_CONNECTED;
             self.link = LinkPhase::Live;
             self.stream = StreamLink::Connected;
@@ -259,10 +260,10 @@ impl ConnectionTracker {
 
     /// Resolve the four-colour state from the recorded signals.
     ///
-    /// Priority (owner 2026-12-18): auth/session failure (red) > node health
-    /// needs_login (red) > health down (yellow) > login failure (red) > live
-    /// stream with a warning (yellow even while live) > healthy live (green) >
-    /// in-progress connecting/retry/login (yellow) > off (gray).
+    /// Priority: auth/session failure (red) > node health needs_login (red) >
+    /// health down (yellow) > live stream (green, even with non-blocking
+    /// warnings) > login failure (red) > in-progress connecting/retry/login
+    /// (yellow) > off (gray).
     pub fn resolve(&self) -> ConnState {
         if self.health == HealthPhase::NeedsLogin || self.link == LinkPhase::Failed {
             return ConnState::Disconnected;
@@ -271,11 +272,7 @@ impl ConnectionTracker {
             return ConnState::Connecting;
         }
         if matches!(self.link, LinkPhase::Live | LinkPhase::Degraded) {
-            return if self.degraded || self.link == LinkPhase::Degraded {
-                ConnState::Connecting
-            } else {
-                ConnState::Connected
-            };
+            return ConnState::Connected;
         }
         if self.login == LoginPhase::Failed {
             return ConnState::Disconnected;
@@ -289,12 +286,11 @@ impl ConnectionTracker {
     }
 }
 
-/// Tray tooltip keeps the existing information (click hint / notification
-/// toggle shortcut) and adds the short Vietnamese state label.
-/// Owner 2026-12-17 19:21: tray tooltip is ONLY the app title/version
-/// (e.g. "Zalo Toast v0.1.36"); no state labels, hints or shortcuts.
-pub fn tray_tooltip(title: &str, _state: ConnState, _notifications: Option<bool>) -> String {
-    title.to_string()
+/// Tray tooltip carries the app title/version plus the short Vietnamese
+/// connection-state label (e.g. "Zalo Toast v0.1.43 · Đã nối"), so the state
+/// is readable as text, not colour alone.
+pub fn tray_tooltip(title: &str, state: ConnState, _notifications: Option<bool>) -> String {
+    format!("{title} · {}", state.label_vi())
 }
 
 #[cfg(test)]
@@ -332,13 +328,13 @@ mod tests {
             assert_eq!(t.link, phase, "{status:?}");
             assert_eq!(t.resolve(), color, "{status:?}");
         }
-        // Degraded prefix on the connected status → yellow.
+        // Degraded prefix on the connected status is non-blocking: live stays green.
         let degraded = format!("Node báo tình trạng luồng tin đang suy giảm. {STATUS_CONNECTED}");
         let mut t = ConnectionTracker::new();
         assert!(t.apply_status(&degraded));
         assert_eq!(t.link, LinkPhase::Live);
-        assert!(t.degraded, "degraded/warning prefix flags the tray");
-        assert_eq!(t.resolve(), ConnState::Connecting, "owner: warning live stays yellow");
+        assert!(t.degraded, "degraded/warning prefix is recorded as informational");
+        assert_eq!(t.resolve(), ConnState::Connected, "non-blocking warning keeps live green");
         // Unknown sentence is not invented into a state.
         assert!(!t.apply_status("Một trạng thái lạ"));
         assert_eq!(t.link, LinkPhase::Live);
@@ -412,10 +408,10 @@ mod tests {
         // Live link + health up → green.
         t.health = HealthPhase::Up;
         assert_eq!(t.resolve(), ConnState::Connected);
-        // Owner 2026-12-18: warning while live forces yellow.
+        // A live link stays green even with a non-blocking warning.
         t.health = HealthPhase::Unknown;
         t.link = LinkPhase::Degraded;
-        assert_eq!(t.resolve(), ConnState::Connecting);
+        assert_eq!(t.resolve(), ConnState::Connected);
         t.set_warning(false);
         t.link = LinkPhase::Live;
         assert_eq!(t.resolve(), ConnState::Connected);
@@ -430,15 +426,71 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_is_only_app_title_for_all_states_and_notification_flags() {
+    fn tooltip_has_state_label_and_version_for_all_states_and_notification_flags() {
         for state in ConnState::ALL {
             for notifications in [None, Some(true), Some(false)] {
                 assert_eq!(
                     tray_tooltip("Zalo Toast v0.1.36", state, notifications),
-                    "Zalo Toast v0.1.36"
+                    format!("Zalo Toast v0.1.36 · {}", state.label_vi())
                 );
             }
         }
+    }
+
+    #[test]
+    fn tray_state_mapping_and_tooltip_follow_current_connection() {
+        let mut tracker = ConnectionTracker::new();
+        assert_eq!(tracker.resolve(), ConnState::Off);
+
+        assert!(tracker.apply_status(STATUS_CONNECTING));
+        assert_eq!(tracker.resolve(), ConnState::Connecting);
+        assert!(tracker.apply_status(STATUS_STREAM_SILENT));
+        assert_eq!(tracker.resolve(), ConnState::Connecting);
+        assert!(tracker.apply_status(STATUS_RECONNECTING));
+        assert_eq!(tracker.resolve(), ConnState::Connecting);
+
+        assert!(tracker.apply_status(STATUS_CONNECTED));
+        tracker.set_warning(false);
+        assert_eq!(tracker.resolve(), ConnState::Connected);
+        let tooltip = tray_tooltip("Zalo Toast v0.1.43", tracker.resolve(), None);
+        assert!(tooltip.contains("Zalo Toast v0.1.43"), "{tooltip}");
+        assert!(tooltip.contains("Đã nối"), "{tooltip}");
+
+        tracker.apply_status(STATUS_RECONNECTING);
+        tracker.end_failed();
+        assert_eq!(tracker.resolve(), ConnState::Disconnected);
+    }
+
+    #[test]
+    fn tray_state_mapping_reaches_green_without_warning_and_red_after_failure() {
+        let mut tracker = ConnectionTracker::new();
+        tracker.apply_status(STATUS_CONNECTING);
+        assert_eq!(tracker.resolve(), ConnState::Connecting);
+        tracker.apply_status(STATUS_STREAM_SILENT);
+        assert_eq!(tracker.resolve(), ConnState::Connecting);
+        tracker.apply_status(STATUS_CONNECTED);
+        tracker.set_warning(false);
+        assert_eq!(tracker.resolve(), ConnState::Connected);
+        tracker.begin_connect();
+        tracker.end_failed();
+        assert_eq!(tracker.resolve(), ConnState::Disconnected);
+        tracker.reset_off();
+        assert_eq!(tracker.resolve(), ConnState::Off);
+    }
+
+    #[test]
+    fn live_connected_with_nonblocking_warning_stays_green() {
+        let mut tracker = ConnectionTracker::new();
+        tracker.begin_connect();
+        tracker.apply_health("up");
+        let warning_connected =
+            format!("Node báo tình trạng luồng tin đang suy giảm. {STATUS_CONNECTED}");
+        assert!(tracker.apply_status(&warning_connected));
+        assert_eq!(
+            tracker.resolve(),
+            ConnState::Connected,
+            "a live node with a non-blocking warning must keep the connected green dot"
+        );
     }
 
     #[test]

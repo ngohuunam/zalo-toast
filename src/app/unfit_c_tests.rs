@@ -104,8 +104,8 @@ fn seed_warning_app() -> MainForm {
     app.0.conn_tracker.apply_status(&app.0.status);
     assert_eq!(
         app.0.conn_tracker.resolve(),
-        ConnState::Connecting,
-        "live warning must resolve yellow"
+        ConnState::Connected,
+        "non-blocking warning while live keeps the connected green dot"
     );
     app
 }
@@ -426,7 +426,8 @@ fn unfit_c_detail_toggle_escape_states_and_recheck_click() {
 
 #[test]
 fn unfit_c_tray_status_and_warning_snapshot_contract() {
-    // Owner 2026-12-18: warning while live stays yellow (not green).
+    // Non-blocking warning while live keeps the connected green dot; the
+    // warning stays visible in the banner/details.
     let mut t = ConnectionTracker::new();
     t.begin_connect();
     t.apply_health("up");
@@ -435,7 +436,7 @@ fn unfit_c_tray_status_and_warning_snapshot_contract() {
         warning_summary(&warning_issues()).unwrap()
     );
     assert!(t.apply_status(&warn));
-    assert_eq!(t.resolve(), ConnState::Connecting);
+    assert_eq!(t.resolve(), ConnState::Connected);
     assert!(t.degraded);
     // Clearing the warning returns green at the next plain connected status.
     assert!(t.apply_status(STATUS_CONNECTED));
