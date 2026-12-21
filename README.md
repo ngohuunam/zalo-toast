@@ -128,7 +128,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.42** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.43** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
 2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
 > Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.
@@ -156,7 +156,7 @@ Bấm biểu tượng hình ảnh trên tiêu đề hoặc bấm chuột phải 
 
 Ứng dụng tự lưu ngay lựa chọn cho từng tài khoản và hội thoại vào `image-prefs.json` cạnh `.env`. Khi khởi động lại, ứng dụng khôi phục lựa chọn đã lưu. Nếu tệp hỏng, ứng dụng báo lỗi và tắt tự tải.
 
-### Vòng đời kết nối, đóng/update và định danh client
+### Vòng đời kết nối, đóng/update và định danh client (v0.1.43)
 
 - **Watchdog và reconnect:** node gửi keepalive dạng comment `: ping` khoảng 15 giây/lần; mọi byte đến đều tính là dấu sống và không hiện thành tin. Nếu luồng SSE im lặng quá 45 giây, hoặc EOF/lỗi mạng, app báo trạng thái tương ứng rồi tự kết nối lại với backoff 1 → 2 → 4 → 8 → 16 → 30 giây (lặp lại, trần 30 giây).
 - **Đóng/update chủ động:** đóng cửa sổ chính khi không có tray, Thoát từ tray, cài/khởi động lại bản cập nhật, Ngắt kết nối thủ công hoặc đổi account/node đều đóng kết nối SSE trước: reader bị hủy và socket được shutdown hai chiều để node nhận FIN ngay, app chờ reader tối đa 2 giây, gọi đóng nhiều lần an toàn. Sau khi đóng chủ động app không tự reconnect và luồng cũ không thể ghi trạng thái/UI nữa.
