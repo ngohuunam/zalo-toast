@@ -1410,15 +1410,17 @@ fn popup_picker_exposes_only_the_six_basic_reactions() {
 use std::time::Duration;
 
 #[test]
-fn contacts_selection_restores_filtered_delivery_and_persists_only_preferences() {
+fn contacts_selection_does_not_arm_filter_or_persist_filter_state() {
     let mut app = popup().0;
     app.show_demo();
     assert!(app.contacts.lock().unwrap().search("").is_empty());
-    app.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+    let before = zrust_notify_cpui::cards::ToastFilter {
+        version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
         enabled: true,
         account: "unrelated-account".into(),
         ..Default::default()
-    });
+    };
+    app.popup_mgr.set_filter(before.clone());
     let (ack, received) = mpsc::channel();
     app.deliver_message(
         app.epoch,
@@ -1433,31 +1435,96 @@ fn contacts_selection_restores_filtered_delivery_and_persists_only_preferences()
     let path = std::env::temp_dir().join(format!("contacts-{}.env", std::process::id()));
     let mut saved = Settings::default();
     saved.token = "synthetic-saved".into();
+    saved.toast_filter = before.clone();
     settings::save(&path, &saved).unwrap();
     app.env_path = Some(path.clone());
     app.token = "synthetic-unsaved".into();
-    let expected = contact.filter();
     app.bus
         .push(AppMsg::ContactSelected(app.epoch, contact.clone()));
     cpui::doctest::update(|control| app.update(control));
-    assert!(app.popup_mgr.snapshot().iter().any(|card| !card.demo));
+    // Owner rule: clicking a Danh bạ row must not arm the global filter.
+    assert_eq!(app.popup_mgr.filter(), before, "row click must leave filter unchanged");
+    assert_eq!(app.popup_mgr.filter().version, before.version);
+    assert!(!app.popup_mgr.filter().selected, "row click must not promote an only-conversation selector");
+    assert!(app.popup_mgr.snapshot().iter().all(|card| card.demo));
     let loaded = settings::load(&path).unwrap().unwrap();
     assert_eq!(loaded.token, saved.token);
-    assert_eq!(loaded.toast_filter, expected);
-    assert_eq!(loaded.toast_filter, app.popup_mgr.filter());
+    assert_eq!(loaded.toast_filter, before, "row click must not persist contact.filter()");
+    std::fs::remove_file(path).unwrap();
+}
 
-    // A selection already queued by the old panel must not change the new filter.
-    let old_directory = app.contacts.clone();
-    app.bus.push(AppMsg::ContactSelected(app.epoch, contact));
-    app.disconnect(false);
-    assert!(!Arc::ptr_eq(&old_directory, &app.contacts));
-    assert!(app.contacts.lock().unwrap().search("").is_empty());
-    let reset = zrust_notify_cpui::cards::ToastFilter::default();
-    app.popup_mgr.set_filter(reset.clone());
-    assert!(app.save_toast_preferences());
-    cpui::doctest::update(|control| app.update(control));
-    assert_eq!(app.popup_mgr.filter(), reset);
-    assert_eq!(settings::load(&path).unwrap().unwrap().toast_filter, reset);
+#[test]
+fn tfd_w3_real_cpui_filter_button_and_row_click_persist_restart() {
+    struct ContactPanel {
+        panel: crate::contacts_cpui::PanelView,
+        view: crate::contacts::ContactsView,
+    }
+    impl App for ContactPanel {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.panel.ui(ui, &self.view, 1, 86_400_000 + 36_000_000);
+        }
+    }
+    let contact = crate::contacts::Contact {
+        account: "huunam".into(),
+        conversation_id: "3806282590532374561".into(),
+        name: "Nhà Nè Nha".into(),
+        is_group: true,
+        can_reply: Some(true),
+        avatar_url: None,
+        last_text: Some("Tin thử".into()),
+        last_ts: Some(86_400_000),
+        unread_count: Some(1),
+    };
+    let row = crate::contacts::ContactView {
+        contact: contact.clone(), pinned: false, filter_on: true, auto_on: false,
+    };
+    let mut panel_view = crate::contacts_cpui::PanelView::default();
+    panel_view.selected = Some(crate::contacts::pin_identity(&contact));
+    let mut panel = ContactPanel {
+        panel: panel_view,
+        view: crate::contacts::ContactsView { pinned: vec![], recent: vec![row] },
+    };
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(360., 720., 1.).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut panel); }
+    if let Ok(dir) = std::env::var("TFD_W3_RENDER_DIR") {
+        let snap = target.snapshot();
+        let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+        for px in &snap.pixels { rgba.extend_from_slice(&[((px >> 16) & 255) as u8, ((px >> 8) & 255) as u8, (px & 255) as u8, 255]); }
+        image::save_buffer(std::path::Path::new(&dir).join("tfd-w3-contact-button.png"), &rgba, snap.width, snap.height, image::ColorType::Rgba8).unwrap();
+    }
+    // Recent row body click: must dispatch ordinary Select only.
+    context.input.pointer = Some((120., 190.));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut panel);
+    context.input.released = true;
+    context.input.down = false;
+    context.frame(&mut target, &mut panel);
+    assert!(panel.panel.drain_actions().any(|a| matches!(a, crate::contacts_cpui::Action::Select(_))));
+    assert!(!panel.panel.drain_actions().any(|a| matches!(a, crate::contacts_cpui::Action::SelectForFilter(_))));
+
+    // Dedicated rendered “Lọc hội thoại” button dispatches its distinct action.
+    context.input.pointer = Some((304., 181.));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut panel);
+    context.input.released = true;
+    context.input.down = false;
+    context.frame(&mut target, &mut panel);
+    assert!(panel.panel.drain_actions().any(|a| matches!(a, crate::contacts_cpui::Action::SelectForFilter(_))));
+
+    let path = std::env::temp_dir().join(format!("tfd-w3-ui-{}.env", std::process::id()));
+    settings::save(&path, &Settings::default()).unwrap();
+    let mut app = popup().0;
+    app.env_path = Some(path.clone());
+    // Dispatch the exact action through its production handler.
+    app.select_contact_filter(contact.clone());
+    assert!(app.popup_mgr.filter().enabled && app.popup_mgr.filter().selected);
+    assert_eq!(app.popup_mgr.filter().conversation, contact.conversation_id);
+    let restarted = settings::load(&path).unwrap().unwrap().toast_filter;
+    assert!(restarted.enabled && restarted.selected && restarted.version == zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION);
+    assert_eq!(restarted.conversation, contact.conversation_id);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -6109,6 +6176,7 @@ fn main_ui_has_only_connection_inputs_without_reply_controls_even_with_popup_mes
             .0
             .popup_mgr
             .set_filter(zrust_notify_cpui::cards::ToastFilter {
+                version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
                 enabled: false,
                 keyword: FILTER_KEYWORD.into(),
                 conversation: FILTER_CONVERSATION.into(),
@@ -6271,6 +6339,7 @@ fn settings_render_before_after_pinfix() {
     {
         let mut app = MainForm(popup().0);
         app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
             enabled: false,
             keyword: r#"@pin:[1,"huunam","7416825031546633502",true]"#.into(),
             conversation: "7416825031546633502".into(),
@@ -6289,6 +6358,7 @@ fn settings_render_before_after_pinfix() {
     {
         let mut app = MainForm(popup().0);
         app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
             enabled: false,
             keyword: String::new(),
             conversation: "7416825031546633502".into(),
@@ -6310,12 +6380,48 @@ fn settings_render_before_after_pinfix() {
 /// state, enabled so the chip shows). After: picked name first, ID
 /// second, group label, empty keyword, Vietnamese silent-stream status.
 #[test]
+fn tfd_w3_real_checkbox_and_clear_click_persist_restart() {
+    let path = std::env::temp_dir().join(format!("tfd-w3-checkbox-{}.env", std::process::id()));
+    settings::save(&path, &Settings::default()).unwrap();
+    let mut app = MainForm(popup().0);
+    app.0.env_path = Some(path.clone());
+    let mut selected_but_off = zrust_notify_cpui::cards::ToastFilter::for_contact(
+        "huunam", "3806282590532374561", true, "Nhà Nè Nha");
+    selected_but_off.enabled = false;
+    app.0.popup_mgr.set_filter(selected_but_off);
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720., 1600., 1.).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    let click = |label: &str, context: &mut Context, target: &mut Offscreen, app: &mut MainForm| {
+        let tree = context.accessibility();
+        let r = tree.nodes.iter().find(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
+            .unwrap_or_else(|| panic!("control {label} missing; labels={:?}", tree.nodes.iter().map(|(_, n)| (n.role(), n.label(), n.value())).collect::<Vec<_>>()))
+            .1.bounds().unwrap();
+        context.input.pointer = Some((((r.x0+r.x1)/2.) as f32, ((r.y0+r.y1)/2.) as f32));
+        context.input.pressed = true; context.input.down = true; context.frame(target, app);
+        context.input.released = true; context.input.down = false; context.frame(target, app);
+    };
+    click("Lọc thông báo", &mut context, &mut target, &mut app);
+    assert!(app.0.popup_mgr.filter().enabled, "real checkbox click arms filter");
+    assert!(settings::load(&path).unwrap().unwrap().toast_filter.enabled, "checkbox click persists immediately");
+    let restarted = settings::load(&path).unwrap().unwrap().toast_filter;
+    assert!(restarted.enabled, "checkbox survives restart");
+    click("Xoá", &mut context, &mut target, &mut app);
+    assert!(!app.0.popup_mgr.filter().enabled && !app.0.popup_mgr.filter().selected);
+    assert!(!settings::load(&path).unwrap().unwrap().toast_filter.enabled, "clear click persists");
+    let after_clear_restart = settings::load(&path).unwrap().unwrap().toast_filter;
+    assert!(!after_clear_restart.enabled && !after_clear_restart.selected, "clear does not return after restart");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn settings_render_before_after_chipname() {
     // BEFORE: filterui-b state — chip "Chỉ hội thoại: <ID> — <account>"
     // with no conversation name and no nhóm/cá nhân label.
     {
         let mut app = MainForm(popup().0);
         app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
             enabled: true,
             keyword: String::new(),
             conversation: "7416825031546633502".into(),
@@ -6335,6 +6441,7 @@ fn settings_render_before_after_chipname() {
     {
         let mut app = MainForm(popup().0);
         app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
             enabled: true,
             keyword: String::new(),
             conversation: "7416825031546633502".into(),
@@ -6411,6 +6518,7 @@ fn settings_render_filterui_g_fullwidth() {
     for (enabled, name) in [(true, "filterui-g-render-filter-on.png"), (false, "filterui-g-render-filter-off.png")] {
         let mut app = MainForm(popup().0);
         app.0.popup_mgr.set_filter(zrust_notify_cpui::cards::ToastFilter {
+            version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
             enabled,
             keyword: String::new(),
             conversation: "7416825031546633502".into(),
@@ -7442,7 +7550,7 @@ fn clickb_toggle_pin_filter_auto_both_ways() {
 
 #[cfg(not(windows))]
 #[test]
-fn clickb_selected_sets_filter() {
+fn clickb_selected_does_not_arm_filter() {
     let mut app = clickb_app_with_sse(7);
     let path = std::env::temp_dir().join(format!("clickbs-{}.env", std::process::id()));
     let mut saved = Settings::default();
@@ -7450,10 +7558,14 @@ fn clickb_selected_sets_filter() {
     settings::save(&path, &saved).unwrap();
     app.env_path = Some(path.clone());
     let c = clickb_contact(&app);
-    let expected = c.filter();
     app.bus.push(AppMsg::ContactSelected(app.epoch, c));
     cpui::doctest::update(|control| app.update(control));
-    assert_eq!(app.popup_mgr.filter(), expected);
+    assert_eq!(app.popup_mgr.filter(), zrust_notify_cpui::cards::ToastFilter::default());
+    assert!(!app.popup_mgr.filter().enabled && !app.popup_mgr.filter().selected);
+    assert_eq!(
+        settings::load(&path).unwrap().unwrap().toast_filter,
+        zrust_notify_cpui::cards::ToastFilter::default()
+    );
     std::fs::remove_file(path).unwrap();
 }
 
@@ -8306,3 +8418,286 @@ fn client_id_is_persistent_per_machine_account_and_old_stream_closes_before_new_
 #[cfg(not(windows))]
 #[path = "unfit_c_tests.rs"]
 mod unfit_c_tests;
+
+// ---- tfd-w2: real CPUI render of 3 filter states (default OFF / owner ON / cleared) ----
+struct TfdStripFx {
+    text: String,
+    w: u32,
+    h: u32,
+    size: f32,
+    color: u32,
+    bold: bool,
+}
+impl cpui::App for TfdStripFx {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let (w, h) = (self.w, self.h);
+        let (text, size, color, bold) = (self.text.clone(), self.size, self.color, self.bold);
+        ui.canvas(w as i32, h as i32).paint(|p| {
+            p.rect(cpui::Rect::new(0., 0., w as f32, h as f32), cpui::Color::hex(0x0b0d0f));
+            let f = if bold { cpui::Font::ui(size).bold() } else { cpui::Font::ui(size) };
+            p.text(f, (8., 5.), &text, cpui::Color::hex(color));
+        });
+    }
+}
+
+fn tfd_strip(text: &str, w: u32, h: u32, size: f32, color: u32, bold: bool) -> (Vec<u32>, u32, u32) {
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(w as f32, h as f32, 1.0).unwrap();
+    let mut fx = TfdStripFx { text: text.into(), w, h, size, color, bold };
+    for _ in 0..2 { context.frame(&mut target, &mut fx); }
+    let s = target.snapshot();
+    (s.pixels.to_vec(), s.width, s.height)
+}
+
+fn tfd_render_contacts_panel() -> (Vec<u32>, u32, u32) {
+    struct ContactPanel {
+        panel: crate::contacts_cpui::PanelView,
+        view: crate::contacts::ContactsView,
+    }
+    impl App for ContactPanel {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.panel.ui(ui, &self.view, 1, 86_400_000 + 36_000_000);
+        }
+    }
+    let contact = crate::contacts::Contact {
+        account: "huunam".into(),
+        conversation_id: "3806282590532374561".into(),
+        name: "Nhà Nè Nha".into(),
+        is_group: true,
+        can_reply: Some(true),
+        avatar_url: None,
+        last_text: Some("Tin thử".into()),
+        last_ts: Some(86_400_000),
+        unread_count: Some(1),
+    };
+    let row = crate::contacts::ContactView {
+        contact: contact.clone(), pinned: false, filter_on: true, auto_on: false,
+    };
+    let mut panel = ContactPanel {
+        panel: crate::contacts_cpui::PanelView::default(),
+        view: crate::contacts::ContactsView { pinned: vec![], recent: vec![row] },
+    };
+    panel.panel.selected = Some(crate::contacts::pin_identity(&contact));
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(360., 720., 1.).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut panel); }
+    let snap = target.snapshot();
+    (snap.pixels.to_vec(), snap.width, snap.height)
+}
+
+fn tfd_owner_filter_via_explicit_cpui_click() -> zrust_notify_cpui::cards::ToastFilter {
+    struct SelectContact {
+        panel: crate::contacts_cpui::PanelView,
+        view: crate::contacts::ContactsView,
+    }
+    impl App for SelectContact {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.panel.ui(ui, &self.view, 1, 86_400_000 + 36_000_000);
+        }
+    }
+    let contact = crate::contacts::Contact {
+        account: "huunam".into(),
+        conversation_id: "3806282590532374561".into(),
+        name: "Nhà Nè Nha".into(),
+        is_group: true,
+        can_reply: Some(true),
+        avatar_url: None,
+        last_text: Some("Tin thử".into()),
+        last_ts: Some(86_400_000),
+        unread_count: Some(1),
+    };
+    let row = crate::contacts::ContactView {
+        contact: contact.clone(), pinned: false, filter_on: true, auto_on: false,
+    };
+    let mut panel = SelectContact {
+        panel: crate::contacts_cpui::PanelView::default(),
+        view: crate::contacts::ContactsView { pinned: vec![], recent: vec![row] },
+    };
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(360., 720., 1.).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut panel); }
+    // Real press/release gesture in the production CPUI hit target at row-right.
+    context.input.pointer = Some((304., 181.));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut panel);
+    context.input.released = true;
+    context.input.down = false;
+    context.frame(&mut target, &mut panel);
+    assert!(panel.panel.drain_actions().any(|a|
+        matches!(a, crate::contacts_cpui::Action::SelectForFilter(_))));
+    let mut app = popup().0;
+    app.select_contact_filter(contact);
+    let filter = app.popup_mgr.filter();
+    assert!(filter.enabled && filter.selected);
+    assert_eq!(filter.conversation, "3806282590532374561");
+    println!("OWNER PATH: real CPUI Lọc hội thoại press/release -> production select_contact_filter -> selected enabled render");
+    filter
+}
+
+fn tfd_cleared_filter_via_real_xoa_click() -> zrust_notify_cpui::cards::ToastFilter {
+    let mut app = MainForm(popup().0);
+    app.0.popup_mgr.set_filter(tfd_owner_filter_via_explicit_cpui_click());
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720., 1050., 1.).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    let tree = context.accessibility();
+    let bounds = tree.nodes.iter().find(|(_, node)| node.label() == Some("Xoá"))
+        .and_then(|(_, node)| node.bounds()).expect("real Xoá button bounds");
+    context.input.pointer = Some((((bounds.x0 + bounds.x1) / 2.) as f32, ((bounds.y0 + bounds.y1) / 2.) as f32));
+    context.input.pressed = true;
+    context.input.down = true;
+    context.frame(&mut target, &mut app);
+    context.input.released = true;
+    context.input.down = false;
+    context.frame(&mut target, &mut app);
+    let filter = app.0.popup_mgr.filter();
+    assert_eq!(filter, zrust_notify_cpui::cards::ToastFilter::default(), "real Xoá must return to default OFF");
+    println!("CLEAR PATH: real MainForm Xoá press/release -> default OFF tile state");
+    filter
+}
+
+fn tfd_render_state(filter: zrust_notify_cpui::cards::ToastFilter, dir: &std::path::Path) -> (Vec<u32>, u32, u32) {
+    let mut app = MainForm(popup().0);
+    app.0.status = zrust_notify_cpui::engine::STATUS_CONNECTED.into();
+    app.0.popup_mgr.add(Message::display_only("huunam", "3806282590532374561", "Nhà Nè Nha", "Nhung", "one", "m1", true, 1));
+    app.0.popup_mgr.add(Message::display_only("huunam", "other-conversation", "Khác", "An", "two", "m2", true, 2));
+    app.0.popup_mgr.set_filter(filter);
+    let _ = dir;
+    let mut context = static_context();
+    let mut target = Offscreen::new_transparent(720.0, 1050.0, 1.0).unwrap();
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    let tree = context.accessibility();
+    let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().map(|t| t.to_owned()).collect();
+    assert!(labels.iter().any(|l| l == "Lọc thông báo"), "filter checkbox label missing");
+    let has_chip = labels.iter().any(|l| l.contains("Chỉ hội thoại:"));
+    let expected_chip = app.0.popup_mgr.filter().selected;
+    assert_eq!(has_chip, expected_chip, "chip visibility must match filter.selected");
+    let filter = app.0.popup_mgr.filter();
+    assert_eq!(labels.iter().any(|l| l == "Xoá"), expected_chip, "clear visibility must match selected state");
+    let count_label = format!("{} tin bị lọc", if filter.enabled { 1 } else { 0 });
+    assert!(labels.contains(&count_label), "wrong filtered-count label: {labels:?}");
+    if expected_chip {
+        assert!(labels.iter().any(|l| l.starts_with("Chỉ hội thoại: Nhà Nè Nha")), "full named chip missing");
+    }
+    for (_, node) in &tree.nodes {
+        if [node.label(), node.value()].into_iter().flatten().any(|s|
+            s == "Xoá" || s == "Lọc thông báo" || s.contains("Chỉ hội thoại:") || s.ends_with("tin bị lọc")) {
+            if let Some(r) = node.bounds() {
+                assert!(r.x0 >= 0. && r.y0 >= 0. && r.x1 <= 720. && r.y1 <= 1050., "filter UI bounds outside tile: {r:?}");
+                println!("filter enabled={} selected={}: {:?} {:?} bounds={r:?}", filter.enabled, filter.selected, node.label(), node.value());
+            }
+        }
+    }
+    let s = target.snapshot();
+    (s.pixels.to_vec(), s.width, s.height)
+}
+
+#[test]
+fn tfd_w5_contacts_unread_badge_clears_explicit_filter_button_geometry() {
+    use crate::contacts_cpui::{filter_button_rect, unread_badge_rect, Action};
+
+    for row_y in [0.0, 169.0, 294.0, 648.0] {
+        for unread in [1, 9, 10, 999] {
+            let badge = unread_badge_rect(row_y, unread);
+            let button = filter_button_rect(row_y);
+            let intersects = badge.x < button.x + button.w
+                && badge.x + badge.w > button.x
+                && badge.y < button.y + button.h
+                && badge.y + badge.h > button.y;
+            assert!(!intersects, "unread={unread} badge={badge:?} button={button:?}");
+            assert_eq!((button.w, button.h), (76.0, 32.0));
+            assert!(button.h >= 32.0, "dedicated hit target must remain desktop-sized");
+        }
+    }
+    // Keep explicit action identity distinct from row selection.
+    let key = "contact".to_owned();
+    assert_ne!(Action::Select(key.clone()), Action::SelectForFilter(key));
+}
+
+#[test]
+fn tfd_w2_render_three_states_2400() {
+    let Ok(dir) = std::env::var("TFD_W2_RENDER_DIR") else { return; };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1) default OFF after update/startup: no filter, 0 filtered.
+    let default_off = zrust_notify_cpui::cards::ToastFilter::default();
+    let off = tfd_render_state(default_off.clone(), &dir);
+
+    // 2) owner explicitly enables exact-conversation filter: 1 filtered, chip + Xoá.
+    let owner_on = tfd_owner_filter_via_explicit_cpui_click();
+    let on = tfd_render_state(owner_on.clone(), &dir);
+
+    // 3) after Xoá: clear_selected returns to default OFF, 0 filtered, no chip.
+    let cleared = tfd_cleared_filter_via_real_xoa_click();
+    assert_eq!(cleared, default_off);
+    let clr = tfd_render_state(cleared, &dir);
+    assert_eq!(off.0, clr.0, "cleared state must render identically to default OFF (no reflow)");
+    assert_ne!(off.0, on.0, "owner ON state must visibly differ (checked + chip + count)");
+
+    let cw = 2400u32;
+    let ch = 1960u32;
+    let mut rgba = vec![0u8; (cw * ch * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[0x0b, 0x0d, 0x0f, 0xff]); }
+    let put_strip = |rgba: &mut Vec<u8>, p: &(Vec<u32>, u32, u32), x: u32, y: u32| {
+        for yy in 0..p.2 {
+            for xx in 0..p.1 {
+                let px = p.0[(yy * p.1 + xx) as usize];
+                let i = (((y + yy) * cw + (x + xx)) * 4) as usize;
+                rgba[i] = ((px >> 16) & 255) as u8;
+                rgba[i + 1] = ((px >> 8) & 255) as u8;
+                rgba[i + 2] = (px & 255) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+    };
+    put_strip(&mut rgba, &tfd_strip(
+        "Zalo Toast tfd-w4 — mặc định TẮT lọc: 3 trạng thái thật từ CPUI MainForm (720×1050, Noto Sans 1×) · v0.1.45 chưa bump · GUI Windows thật NOT_VERIFIED",
+        2370, 28, 13., 0x79f1d9, true,
+    ), 15, 10);
+    let captions = [
+        ("1) MẶC ĐỊNH TẮT sau update — checkbox trống, 0 tin bị lọc, không chip, 2 hội thoại hiện", 0x79f1d9),
+        ("2) OWNER BẬT — checkbox tick, chip Nhà Nè Nha + Xoá, 1 tin bị lọc (owner chủ động)", 0xfde68a),
+        ("3) ĐÃ XOÁ — về giống hệt mặc định TẮT, 0 tin bị lọc, persist sạch sau restart", 0xb0b7bf),
+    ];
+    for (i, (cap, color)) in captions.iter().enumerate() {
+        put_strip(&mut rgba, &tfd_strip(cap, 720, 26, 11.5, *color, true), 60 + i as u32 * 780, 54);
+    }
+    let tiles = [&off, &on, &clr];
+    for (i, tile) in tiles.iter().enumerate() {
+        let x = 60 + i as u32 * 780;
+        let y = 88u32;
+        for yy in 0..tile.2 {
+            for xx in 0..tile.1 {
+                let px = tile.0[(yy * tile.1 + xx) as usize];
+                let i = (((y + yy) * cw + (x + xx)) * 4) as usize;
+                rgba[i] = ((px >> 16) & 255) as u8;
+                rgba[i + 1] = ((px >> 8) & 255) as u8;
+                rgba[i + 2] = (px & 255) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    // The actual production Contacts CPUI panel is rendered separately below tile 2.
+    // It is deliberately not composited over the owner-enabled MainForm.
+    put_strip(&mut rgba, &tfd_strip(
+        "THAO TÁC OWNER: Danh bạ riêng — nút Lọc hội thoại, không che tile 2",
+        720, 26, 11.5, 0x79f1d9, true,
+    ), 840, 1140);
+    let panel = tfd_render_contacts_panel();
+    for yy in 0..panel.2 {
+        for xx in 0..panel.1 {
+            let px = panel.0[(yy * panel.1 + xx) as usize];
+            let i = (((1180 + yy) * cw + (840 + xx)) * 4) as usize;
+            rgba[i] = ((px >> 16) & 255) as u8;
+            rgba[i + 1] = ((px >> 8) & 255) as u8;
+            rgba[i + 2] = (px & 255) as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+    let img = image::RgbaImage::from_vec(cw, ch, rgba).unwrap();
+    let path = dir.join("tfd-render-2400.png");
+    img.save(&path).unwrap();
+    println!("wrote {} {}x{}", path.display(), cw, ch);
+}

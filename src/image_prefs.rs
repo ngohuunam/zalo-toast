@@ -43,6 +43,16 @@ impl ImagePrefs {
         )
     }
 
+    /// Xoá hẳn mọi lựa chọn lọc popup đã lưu (memory + toast-filters.json)
+    /// để restart không khôi phục trạng thái lọc cũ.
+    pub fn clear(&mut self) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            save(path, &OptIns::new())?;
+        }
+        self.opt_ins.clear();
+        Ok(())
+    }
+
     pub fn enabled(&self, account: &str, conversation: &str) -> bool {
         self.opt_ins
             .get(account)

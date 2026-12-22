@@ -83,7 +83,7 @@ fn conversation_matches_name_or_id_and_account_combines_with_keyword() {
     m.add(msg("account-one", "target", "hello"));
     m.add(msg("account-two", "target", "hello"));
     m.add(msg("account-one", "other", "hello"));
-    m.set_filter(ToastFilter { enabled: true, keyword: "HELLO".into(), conversation: "ROOM TARGET".into(), account: "ONE".into(), selected: false, selected_group: None, selected_name: String::new() });
+    m.set_filter(ToastFilter { enabled: true, keyword: "HELLO".into(), conversation: "ROOM TARGET".into(), account: "ONE".into(), ..Default::default() });
     assert_eq!(m.snapshot().len(), 1);
     assert_eq!(m.filtered_count(), 2);
     let mut f = m.filter(); f.conversation = "target".into(); m.set_filter(f);
@@ -229,6 +229,7 @@ fn settings_pins_filter_roundtrip_and_preserve_unrelated_lines() {
     let m = Manager::new(None);
     let id = m.add(msg("a\"\\", "room", "hello")); m.set_pinned(id, true);
     let s = Settings { pinned_conversations: m.pinned_conversations(), toast_filter: ToastFilter {
+        version: zrust_notify_cpui::cards::FILTER_SCHEMA_VERSION,
         enabled: true, keyword: "Việt \" \\ $ #\n".into(), conversation: "room".into(), account: "a".into(),
         selected: false,
                 selected_group: None,
@@ -250,10 +251,9 @@ fn settings_pins_filter_roundtrip_and_preserve_unrelated_lines() {
 }
 
 #[test]
-fn legacy_pin_keyword_loads_as_selected_selector_with_empty_keyword() {
-    // Old .env wrote @pin:<JSON> into the keyword slot. Loading must
-    // restore it to the `selected` selector and clear the keyword so
-    // the UI never shows the internal pin code.
+fn legacy_pin_keyword_state_is_disarmed_on_load() {
+    // Old .env wrote @pin:<JSON> into the keyword slot (unversioned schema).
+    // Owner rule: old/migrated state must never arm a filter or selector.
     let legacy_filter = ToastFilter {
         enabled: true,
         keyword: r#"@pin:[1,"work","room",true]"#.into(),
@@ -262,34 +262,27 @@ fn legacy_pin_keyword_loads_as_selected_selector_with_empty_keyword() {
         ..Default::default()
     };
     let restored = legacy_filter.clone().from_legacy();
-    assert!(restored.selected, "legacy @pin must arm the exact selector");
+    assert!(!restored.enabled, "legacy @pin state must not tick Lọc thông báo");
+    assert!(!restored.selected, "legacy @pin must not arm the exact selector");
     assert_eq!(restored.keyword, "", "@pin code must not leak into the keyword slot");
-    assert_eq!(restored.conversation, "room");
-    assert_eq!(restored.account, "work");
-    assert_eq!(restored.selected_group, Some(true), "legacy @pin keeps the group discriminator");
-    assert_eq!(restored.selected_kind_label(), Some("nhóm"));
-    assert_eq!(restored.selected_name, "", "legacy @pin carries no display name");
-    assert_eq!(
-        restored.selected_chip_label(),
-        "Chỉ hội thoại: room (nhóm · room — work)",
-        "legacy chip shows the ID first plus the group label"
-    );
+    assert!(restored.conversation.is_empty() && restored.account.is_empty());
+    assert!(restored.selected_group.is_none());
+    assert_eq!(restored, ToastFilter::default());
 
-    // A fresh .env written after the fix never contains @pin in keyword.
-    // selected is #[serde(skip)], so it must be restored in memory by
-    // from_legacy, not by the .env itself.
+    // A fresh .env written after the fix never contains @pin in keyword and
+    // keeps the owner-enabled selector across JSON/settings roundtrips.
     let m = Manager::new(None);
     let m_id = m.add(msg("work", "room", "hello"));
+    m.add(msg("work", "other", "hello"));
     let filter = ToastFilter::for_contact("work", "room", true, "Room room");
     assert!(!filter.keyword.starts_with("@pin:"), "for_contact must not write @pin into keyword");
     m.set_filter(filter.clone());
     assert_eq!(m.snapshot().len(), 1);
     assert_eq!(m.snapshot()[0].id, m_id);
-    // Simulate what apply_settings does: serialize the current filter,
-    // re-parse, and run from_legacy (which is a no-op for new filters).
     let json = serde_json::to_string(&m.filter()).unwrap();
     let reloaded: ToastFilter = serde_json::from_str(&json).unwrap();
-    assert!(reloaded.from_legacy().selected, "new selector must survive a JSON roundtrip");
+    let reloaded = reloaded.from_legacy();
+    assert!(reloaded.enabled && reloaded.selected, "new owner-enabled selector must survive a JSON roundtrip");
     let settings = Settings { toast_filter: m.filter(), ..Default::default() };
     let dir = std::env::temp_dir().join(format!("pinfilter-legacy-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

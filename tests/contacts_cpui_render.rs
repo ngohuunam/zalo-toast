@@ -259,6 +259,26 @@ fn main() {
         );
     }
     println!("PASS: production unread_only=true actual row hit list is exactly Minh Thư(c0,3), Hoàng Anh(c1,1), Nhóm Dự án(c2,12); y558/y634 have no row actions; Lan Ngọc/Quốc Huy excluded without changing unread data");
+    // Ordinary row click and the dedicated exact-filter button are distinct
+    // real CPUI press/release gestures with non-overlapping hit regions.
+    f.panel.drain_actions().for_each(drop);
+    ctx.input.pointer = Some((120., 330.));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut f);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut f);
+    assert!(f.panel.drain_actions().any(|a| matches!(a, Action::Select(_))));
+    f.panel.drain_actions().for_each(drop);
+    ctx.input.pointer = Some((304., 310.));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut f);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    ctx.frame(&mut target, &mut f);
+    assert!(f.panel.drain_actions().any(|a| matches!(a, Action::SelectForFilter(_))));
     ctx.input.pointer = Some((323., 41.));
     ctx.input.pressed = true;
     ctx.input.down = true;

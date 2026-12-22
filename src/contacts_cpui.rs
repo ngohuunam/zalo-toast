@@ -1,6 +1,6 @@
 //! Render-only contacts panel. Receives the existing directory projection; the host
 //! consumes actions and owns persistence/tray/window lifetime (atom B).
-use crate::contacts::{format_time_label, initials, pin_identity, ContactView, ContactsView};
+use crate::contacts::{initials, pin_identity, ContactView, ContactsView};
 use cpui::{Color, Font, Key, Painter, Rect, Ui};
 
 const BG: u32 = 0x141416;
@@ -26,6 +26,8 @@ pub enum Action {
     Collapse,
     UnreadFilter(bool),
     Select(String),
+    /// Dedicated, explicit global-filter selector; ordinary row clicks remain Select.
+    SelectForFilter(String),
     Toggle(String, Icon),
     Search(String),
     Retry,
@@ -67,6 +69,15 @@ pub const SCROLLBAR_W: f32 = 6.;
 pub const SCROLLBAR_TOP: f32 = 41.;
 pub const SCROLLBAR_H: f32 = 118.;
 pub const SCROLLBAR_TRAVEL: f32 = 180.;
+/// Stable row-action geometry shared by painting, hit testing, and visual tests.
+pub const FILTER_BUTTON_X: f32 = 266.;
+pub const FILTER_BUTTON_Y_OFFSET: f32 = 3.;
+pub const FILTER_BUTTON_W: f32 = 76.;
+pub const FILTER_BUTTON_H: f32 = 32.;
+/// Unread badge sits against the avatar's upper-right edge, away from the
+/// explicit row action and its label. Coordinates are local to each row.
+pub const UNREAD_BADGE_X: f32 = 48.;
+pub const UNREAD_BADGE_Y_OFFSET: f32 = 10.;
 /// Body viewport and the dedicated status band below it (page-a). The row
 /// viewport ends at `top + body_height(..)`; the error strip / "loading
 /// more" line gets its own reserved band between the viewport and the footer
@@ -167,6 +178,17 @@ pub fn scrollbar_offset_for(scroll: f32, rows: usize, viewport_h: f32) -> f32 {
     let max_scroll = (rows as f32 * 76. - viewport_h).max(1.);
     let travel = SCROLLBAR_TRAVEL * (viewport_h / BODY_H).clamp(0.4, 1.0);
     (scroll / max_scroll).clamp(0., 1.) * travel
+}
+pub fn filter_button_rect(row_y: f32) -> Rect {
+    Rect::new(FILTER_BUTTON_X, row_y + FILTER_BUTTON_Y_OFFSET, FILTER_BUTTON_W, FILTER_BUTTON_H)
+}
+pub fn unread_badge_rect(row_y: f32, unread: u32) -> Rect {
+    Rect::new(
+        UNREAD_BADGE_X,
+        row_y + UNREAD_BADGE_Y_OFFSET,
+        if unread >= 10 { 20. } else { 18. },
+        18.,
+    )
 }
 fn inside(r: Rect, p: Option<(f32, f32)>) -> bool {
     p.is_some_and(|(x, y)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
@@ -460,7 +482,7 @@ impl PanelView {
         self.actions.drain(..)
     }
     /// Count and now come from the host, independently of the currently loaded page.
-    pub fn ui(&mut self, ui: &mut Ui<'_>, view: &ContactsView, total: usize, now: i64) {
+    pub fn ui(&mut self, ui: &mut Ui<'_>, view: &ContactsView, total: usize, _now: i64) {
         let pointer = ui.pointer();
         let down = ui.input().down;
         let recent: Vec<_> = view
@@ -564,6 +586,9 @@ impl PanelView {
             };
             let key = pin_identity(&row.contact);
             hits.push((row_hit, Action::Select(key.clone())));
+            // Persistent, distinct 76×32 hit target: selecting a row alone is
+            // intentionally not the global-filter gesture.
+            hits.push((filter_button_rect(y), Action::SelectForFilter(key.clone())));
             if hover_row == Some(i) {
                 for (j, icon) in [Icon::Pin, Icon::Filter, Icon::AutoImage]
                     .into_iter()
@@ -594,7 +619,9 @@ impl PanelView {
                     if inside(*r, pointer) {
                         match a {
                             Action::UnreadFilter(v) => self.unread_only = *v,
-                            Action::Select(k) => self.selected = Some(k.clone()),
+                            Action::Select(k) | Action::SelectForFilter(k) => {
+                                self.selected = Some(k.clone())
+                            }
                             _ => {}
                         }
                         self.actions.push(a.clone());
@@ -771,31 +798,35 @@ impl PanelView {
                         158.,
                         if unread > 0 { 0xd0d6dc } else { 0xaeb9c3 },
                     );
-                    let time = format_time_label(row.contact.last_ts, now);
-                    let w = p.measure(Font::ui(11.), &time);
-                    text(
-                        p,
-                        (if time.contains(':') { 326. } else { 335. } - w, y + 3.),
-                        11.,
-                        false,
-                        &time,
-                        0xb3bec8,
-                    );
+                    // Explicit global-filter action occupies the former timestamp
+                    // slot; keep the row preview and all row geometry fixed.
+                    let filter_rect = filter_button_rect(y);
+                    let filter_hover = inside(filter_rect, local_pointer);
+                    let filter_down = down && filter_hover;
+                    let fill = if filter_down { 0x214b44 } else if filter_hover { 0x28685d } else { 0x1d3631 };
+                    bordered(p, filter_rect, 7., fill, Color::hex(TEAL).alpha(0.65));
+                    let label = "Lọc hội thoại";
+                    let label_font = Font::ui(10.5).bold();
+                    let label_w = p.measure(label_font, label);
+                    p.text(label_font, (filter_rect.x + (filter_rect.w - label_w) / 2., filter_rect.y + 9.), label, Color::hex(TEXT));
                     if unread > 0 {
                         let label = unread.to_string();
+                        let badge = unread_badge_rect(y, unread);
                         box_fill(
                             p,
-                            Rect::new(
-                                if unread >= 10 { 302. } else { 303. },
-                                y + 22.,
-                                if unread >= 10 { 20. } else { 18. },
-                                18.,
-                            ),
-                            9.,
+                            badge,
+                            badge.h / 2.,
                             if row.contact.is_group { 0xdf6876 } else { TEAL },
                         );
                         let w = p.measure(Font::ui(10.).bold(), &label);
-                        text(p, (312. - w / 2., y + 23.), 10., true, &label, 0x10211e);
+                        text(
+                            p,
+                            (badge.x + (badge.w - w) / 2., badge.y + 1.),
+                            10.,
+                            true,
+                            &label,
+                            0x10211e,
+                        );
                     }
                     if fades[i] > 0.01 {
                         box_fill(p, Rect::new(248., y + 39., 96., 32.), 9., 0x1c1e20);

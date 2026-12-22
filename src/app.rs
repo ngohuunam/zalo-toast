@@ -59,6 +59,8 @@ pub enum AppMsg {
     /// The contacts panel was (re)shown: load the full node directory.
     LoadContacts,
     ContactSelected(u64, Contact),
+    /// Dedicated “Lọc hội thoại” row action (not ordinary row selection).
+    ContactFilterSelected(u64, Contact),
     ContactFilter(u64, Contact),
     ShortcutPopup,
     TrayDemo,
@@ -2269,9 +2271,16 @@ impl NotifyApp {
         }
     }
 
-    fn select_contact(&mut self, contact: Contact) -> bool {
-        self.popup_mgr.set_filter(contact.filter());
-        self.save_toast_preferences()
+    fn select_contact(&mut self, _contact: Contact) -> bool {
+        // Ordinary row selection must never arm/persist the global filter.
+        true
+    }
+
+    fn select_contact_filter(&mut self, contact: Contact) {
+        // Only the dedicated row affordance reaches this v2 exact-selector path.
+        let filter = contact.filter();
+        self.popup_mgr.set_filter(filter);
+        self.save_toast_preferences();
     }
 
     /// Pausing intentionally consumes incoming messages; never stall the engine
@@ -3000,6 +3009,11 @@ impl App for NotifyApp {
                         app.open_window(Window::MAIN, self.main_window_options());
                     }
                 }
+                AppMsg::ContactFilterSelected(epoch, contact) => {
+                    if epoch == self.epoch {
+                        self.select_contact_filter(contact);
+                    }
+                }
                 AppMsg::TrayDemo => self.show_demo(),
                 AppMsg::TrayCheckUpdate => {
                     app.open_window(Window::MAIN, self.main_window_options());
@@ -3666,6 +3680,9 @@ impl NotifyApp {
                 Action::Select(key) => if let Some(c) = contacts.get(&key) {
                     self.bus.push(AppMsg::ContactSelected(epoch, c.clone()));
                 },
+                Action::SelectForFilter(key) => if let Some(c) = contacts.get(&key) {
+                    self.bus.push(AppMsg::ContactFilterSelected(epoch, c.clone()));
+                },
                 Action::Toggle(key, icon) => if let Some(c) = contacts.get(&key) {
                     let kind = match icon {
                         Icon::Pin => crate::contacts_panel_state::ToggleKind::Pin,
@@ -3850,6 +3867,13 @@ impl NotifyApp {
                                 // frame sau/đường thoát mới persist.
                                 self.popup_mgr.set_filter(toast_filter.clone());
                                 self.save_toast_preferences();
+                                // Xoá xoá hẳn persist cho cả store per-conversation
+                                // (toast-filters.json) để restart không quay lại.
+                                if let Err(error) = self.filter_prefs.clear() {
+                                    self.filter_prefs_error = Some(format!("Không lưu được toast-filters.json: {error}. Giữ nguyên tùy chọn."));
+                                } else if self.env_path.is_some() {
+                                    self.filter_prefs_error = None;
+                                }
                                 filter_saved_now = true;
                             }
                         });

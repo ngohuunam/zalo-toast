@@ -10,13 +10,25 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Current persisted filter schema. Files from older builds have no
+/// `version` field (deserialize as 0) and are disarmed on load: an old
+/// enabled/only-conversation state must never tick "Lọc thông báo" after
+/// startup/update. Only an explicit owner action in this schema persists
+/// `version == FILTER_SCHEMA_VERSION` and may keep filtering enabled.
+pub const FILTER_SCHEMA_VERSION: u32 = 2;
+
 /// Local presentation filter; nonmatching messages remain retained until explicitly removed.
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
-#[serde(default)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
 pub struct ToastFilter {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub keyword: String,
+    #[serde(default)]
     pub conversation: String,
+    #[serde(default)]
     pub account: String,
     /// "chỉ hội thoại này" flag: true when the conversation+account
     /// pair was picked from the contacts list (exact match), false
@@ -39,36 +51,38 @@ pub struct ToastFilter {
     pub selected_name: String,
 }
 
+impl Default for ToastFilter {
+    fn default() -> Self {
+        Self {
+            version: FILTER_SCHEMA_VERSION,
+            enabled: false,
+            keyword: String::new(),
+            conversation: String::new(),
+            account: String::new(),
+            selected: false,
+            selected_group: None,
+            selected_name: String::new(),
+        }
+    }
+}
+
 impl ToastFilter {
     const EXACT_PREFIX: &'static str = "@pin:";
 
-    /// Legacy .env compatibility: a saved filter whose `keyword` is
-    /// `@pin:<JSON>` means the user picked a contact and the engine
-    /// stored the pin key in the keyword slot. Restore it to the
-    /// `selected` flag (exact match) and clear the keyword so the UI
-    /// does not show the internal pin code.
-    pub fn from_legacy(mut self) -> Self {
-        let pin_json = self
-            .keyword
-            .strip_prefix(Self::EXACT_PREFIX)
-            .filter(|key| valid_pin_key(key))
-            .map(str::to_owned);
-        if let Some(key) = pin_json {
-            self.selected = true;
-            // Recover the exact identity from the pin JSON so the
-            // selector matches account + conversation + group even
-            // if the editable fields were later changed.
-            if let Ok((_v, acct, conv, is_group)) =
-                serde_json::from_str::<(u8, String, String, bool)>(&key)
-            {
-                self.account = acct;
-                self.conversation = conv;
-                self.selected_group = Some(is_group);
-            }
-            self.keyword.clear();
-            // A legacy @pin key carries no display name; the chip
-            // falls back to the ID + group/direct label.
-            self.selected_name.clear();
+    /// Safe migration for old/update state: any state written before the
+    /// versioned schema (missing `version`, i.e. 0, or older/unknown) is
+    /// discarded completely to the default OFF filter. Legacy `@pin:`
+    /// keyword states and old only-conversation selectors are therefore
+    /// never promoted or armed on startup/update. Only owner-enabled state
+    /// already in the current schema survives.
+    pub fn from_legacy(self) -> Self {
+        if self.version != FILTER_SCHEMA_VERSION {
+            return ToastFilter::default();
+        }
+        if self.keyword.starts_with(Self::EXACT_PREFIX) {
+            // Defensive: a current-schema record must never smuggle a
+            // legacy @pin key into the keyword slot.
+            return ToastFilter::default();
         }
         self
     }
@@ -79,6 +93,7 @@ impl ToastFilter {
     /// `keyword`) so the settings chip can show it.
     pub fn for_contact(account: &str, conversation: &str, is_group: bool, name: &str) -> Self {
         Self {
+            version: FILTER_SCHEMA_VERSION,
             enabled: true,
             keyword: String::new(),
             conversation: conversation.to_owned(),
@@ -136,6 +151,7 @@ impl ToastFilter {
     /// Xoá hẳn bộ lọc đã lưu: tắt `enabled` và xoá selector + các trường
     /// conversation/account/keyword liên quan để mở lại app không tự bật lọc.
     pub fn clear_selected(mut self) -> Self {
+        self.version = FILTER_SCHEMA_VERSION;
         self.enabled = false;
         self.keyword.clear();
         self.selected = false;

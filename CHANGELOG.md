@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Sửa lọc tự bật sau update — mặc định TẮT + chọn hội thoại tường minh (tfd-w3, giữ 0.1.45)
+
+- **Gốc rễ:** `.env` legacy `ZRUST_NOTIFY_TOAST_FILTER` bị "vũ trang" (`from_legacy` giữ `enabled=true`/promote `@pin:`) và click dòng Danh bạ (`select_contact`) gọi `ToastFilter::for_contact` (`enabled=true`) rồi ghi `.env`; update chỉ đổi `.exe` nên state cũ sống lại mỗi lần mở.
+- **Sửa tối thiểu:** giữ `FILTER_SCHEMA_VERSION = 2` + migration disarm an toàn; click thân dòng vẫn no-op với filter. Thêm nút CPUI riêng **Lọc hội thoại** trên mỗi dòng gần đây (`src/contacts_cpui.rs`) → `Action::SelectForFilter` → `AppMsg::ContactFilterSelected` → `select_contact_filter` (`src/app.rs`) gọi `Contact::filter()` / `ToastFilter::for_contact`, tick exact-selector, hiện chip + Xoá và persist ngay; checkbox thủ công vẫn giữ đường persist. Nút Xoá xoá cả `.env` filter và `toast-filters.json` qua `ImagePrefs::clear`. Không bump package, vẫn 0.1.45.
+- **UI/test:** test CPUI thật press/release xác nhận thân dòng phát `Select`, affordance riêng phát `SelectForFilter`; app test theo đường chọn riêng persist + restart. Test suite/verification của w2 và các kiểm tra w3 nằm trong `results/tfd-w3-test.log`; 4 fail `toast_headless` tái hiện trên pristine HEAD 72e2333 (xem `results/tfd-w2-baseline.log`) và không tính regression. Render thật 2400px được cập nhật từ CPUI; patch regenerated trong results. **GUI Windows thật + owner duyệt render trước release: NOT_VERIFIED**.
+
 ## [0.1.45] — 2026-12-21
 
 ### Sửa 4 lỗi chatwindow theo gốc rễ w1/w2 (v0.1.45)
