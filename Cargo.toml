@@ -1,6 +1,6 @@
 [package]
 name = "zrust-notify-cpui"
-version = "0.1.46"
+version = "0.1.47"
 edition = "2021"
 description = "Zrust Notify CPUI — tray chat client with self-drawn popup cards (third variant, Rust + CPUI)"
 license = "Apache-2.0"
@@ -28,7 +28,7 @@ url = "2"
 icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(windows)'.dependencies]
-# CPUI: pin tag v0.4.0 (2408bff -> commit e8edd7a, 2026-12-17) so the tray-resident
+# CPUI: pin tag v0.4.3 (tag 1ae45c6; pinned rev 19c602dc654202816065bfb40c6338cb064e9786) so the tray-resident
 # AppControl / run_in_background API stays reproducible.
 cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }
 cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "19c602dc654202816065bfb40c6338cb064e9786" }

@@ -1,14 +1,16 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.46** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.47** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Hiển thị host + version zrust trong Kết nối (thv3)
+## [0.1.47] — 2026-12-23
+
+### Hiển thị host + version zrust trong Kết nối (v0.1.47)
 
 - Reconnecting/stream-silent dùng chấm amber `#f5c46b` thay xám; nhãn trạng thái giữ nguyên. Contrast token amber/card `#1f1f23` là 10.16:1 theo WCAG sRGB.
 - Host dài được đo bằng font CPUI hiện hành và ellipsis theo toàn bộ bề rộng dòng metadata còn lại sau chấm/khoảng cách; chỉ host bị rút, suffix version/trạng thái được giữ nguyên; tooltip vẫn đủ chuỗi host đã lọc.
-- Version nguồn, invalidation phiên, không thêm request, test CPUI/Windows GUI giới hạn tiếp tục như mục thv2. Version package giữ 0.1.46.
+- Version nguồn, invalidation phiên, không thêm request, test CPUI/Windows GUI giới hạn tiếp tục như mục thv2. Render board results/thv3-render-board-2400.png owner duyệt 2026-12-23 11:47+07; GUI Windows thật NOT_VERIFIED.
 
 - Thêm một dòng metadata chỉ đọc dưới trạng thái kết nối trong form CPUI: host:port lấy từ địa chỉ node đang cấu hình (ẩn scheme, userinfo, path, query/fragment; giữ IPv6 có ngoặc) và version lấy từ trường chuỗi `data.node.version` của phản hồi manifest `GET /v1/bus/status` vốn đã poll định kỳ; không phát request mới và không lẫn với version Zalo Toast.
 - Đổi địa chỉ cấu hình làm mất metadata phiên/version cũ; reply chỉ nhận khi trùng epoch hiện tại. Khi mất nối/đang nối lại ẩn version cũ; host cũ trả lời thành công nhưng thiếu version hiện “host cũ, chưa báo version”, không chặn kết nối. Host dài được rút gọn một dòng, giữ hậu tố trạng thái/version; tooltip dùng host an toàn đầy đủ. GUI Windows thật, DPI và hover/focus native NOT_VERIFIED.
