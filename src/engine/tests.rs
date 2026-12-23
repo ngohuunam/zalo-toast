@@ -945,7 +945,19 @@ fn fit_outcome() -> PreflightOutcome {
         verdict: "fit".to_string(),
         issues: Vec::new(),
         warning: None,
+        node_version: None,
     }
+}
+
+#[test]
+fn manifest_version_is_read_only_optional_string_data() {
+    for body in [r#"{}"#, r#"{"node":{"version":7}}"#, r#"{"node":{"version":""}}"#, r#"{"node":{"version":"  "}}"#] {
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let version = super::manifest_node_version(&value);
+        assert!(crate::node_metadata::usable_version(version.as_deref()).is_none());
+    }
+    let value = serde_json::json!({"node":{"version":"0.28.0"}});
+    assert_eq!(super::manifest_node_version(&value).as_deref(), Some("0.28.0"));
 }
 
 fn event_json(

@@ -37,6 +37,11 @@ use zrust_notify_cpui::changelog;
 use zrust_notify_cpui::chat_history::ChatHistory;
 use zrust_notify_cpui::chatwindow::{self, ChatPositions, ChatVm, ChatWindows};
 
+const NODE_METADATA_TEXT: Color = Color::hex(0xc7d0da);
+const NODE_METADATA_WARNING: Color = Color::hex(0xf5c46b);
+const NODE_METADATA_GREEN: Color = Color::hex(0x4ade80);
+const NODE_METADATA_GRAY: Color = Color::hex(0xaeb8c5);
+
 use crate::tray;
 use crate::winutil;
 
@@ -948,6 +953,7 @@ pub struct NotifyApp {
     interaction_queries: HashMap<String, (Instant, bool)>,
     // Form state (mirrors the Gio build's fields).
     node_url: String,
+    node_metadata: zrust_notify_cpui::node_metadata::NodeMetadata,
     token: String,
     account: String,
     thread: String,
@@ -1119,6 +1125,7 @@ impl NotifyApp {
     }
 
     fn disconnect(&mut self, announce: bool) {
+        self.node_metadata.end_session();
         self.shutdown_session();
         self.interaction_queries.clear();
         self.health = None;
@@ -1184,6 +1191,7 @@ impl NotifyApp {
         // Keep the masked form available for explicit saving/reconnecting.
         self.advance_epoch();
         let epoch = self.epoch;
+        self.node_metadata.begin_session(&self.node_url, epoch);
         *self.conn.lock().unwrap() = Some(session.clone());
         self.session = Some(session.clone());
         self.status = "Đang kiểm tra hợp đồng và quyền truy cập node…".to_string();
@@ -1289,6 +1297,7 @@ impl NotifyApp {
         }
         self.popup_mgr.set_pinned_conversations(settings.pinned_conversations);
         self.popup_mgr.set_filter(settings.toast_filter);
+        self.node_metadata.configure(&settings.node_url);
         self.node_url = settings.node_url;
         self.token = settings.token;
         self.account = settings.account;
@@ -1618,6 +1627,11 @@ impl NotifyApp {
         if epoch != self.epoch {
             return false;
         }
+        if status == zrust_notify_cpui::engine::STATUS_RECONNECTING
+            || status == zrust_notify_cpui::engine::STATUS_STREAM_SILENT
+        {
+            self.node_metadata.clear_version();
+        }
         // The engine may prefix the connected status with its
         // degraded-bus warning (a cached preflight verdict kept
         // for the session), so match the STATUS_CONNECTED tail
@@ -1690,6 +1704,7 @@ impl NotifyApp {
     }
 
     fn apply_node_outcome(&mut self, outcome: PreflightOutcome) {
+        self.node_metadata.accept_version(self.epoch, outcome.node_version.clone());
         let warning = !outcome.warnings().is_empty() || outcome.warning.is_some();
         self.node_outcome = Some(outcome);
         self.conn_tracker.set_warning(warning);
@@ -2865,6 +2880,8 @@ impl NotifyApp {
 
 impl App for NotifyApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
+        self.node_metadata.configure(&self.node_url);
+        self.refresh_node_snapshot();
         self.bus.set_waker(app.waker());
         #[cfg(windows)]
         {
@@ -3901,6 +3918,7 @@ impl NotifyApp {
                     ui.heading("Kết nối");
                     ui.text("Địa chỉ node").muted();
                     ui.text_input(&mut self.node_url).max_length(4096);
+                    self.node_metadata.configure(&self.node_url);
                     ui.text("Bearer token").muted();
                     ui.text_input(&mut self.token)
                         .password()
@@ -3987,6 +4005,45 @@ impl NotifyApp {
                             toggle_detail = true;
                         }
                     }
+                    // Read-only safe identity; only host is shortened. Native
+                    // focus/Esc tooltip behavior and baseline size are NOT_VERIFIED.
+                    let metadata_state = if self.status_live_connected() {
+                        zrust_notify_cpui::node_metadata::NodeState::Connected
+                    } else if matches!(
+                        self.conn_tracker.stream_link(),
+                        zrust_notify_cpui::conn_status::StreamLink::Reconnecting
+                            | zrust_notify_cpui::conn_status::StreamLink::StreamSilent
+                    ) {
+                        zrust_notify_cpui::node_metadata::NodeState::Reconnecting
+                    } else {
+                        zrust_notify_cpui::node_metadata::NodeState::NotConnected
+                    };
+                    let metadata = self.node_metadata.line(&self.node_url, metadata_state);
+                    let theme = ui.theme();
+                    let font = cpui::Font::ui(theme.font_size * theme.text_scale);
+                    let width = (ui.available_width() - ui.font_system().measure(font, "●").ceil() - 4.0).max(0.0);
+                    let display = self.node_metadata.measured_line(
+                        &self.node_url, metadata_state, width,
+                        |text| ui.font_system().measure(font, text).ceil(),
+                    );
+                    let color = if metadata.contains("host cũ, chưa báo version") {
+                        NODE_METADATA_WARNING
+                    } else {
+                        NODE_METADATA_TEXT
+                    };
+                    let dot_color = match metadata_state {
+                        zrust_notify_cpui::node_metadata::NodeState::Connected
+                            if color == NODE_METADATA_WARNING => NODE_METADATA_WARNING,
+                        zrust_notify_cpui::node_metadata::NodeState::Connected => NODE_METADATA_GREEN,
+                        zrust_notify_cpui::node_metadata::NodeState::NotConnected => NODE_METADATA_GRAY,
+                        zrust_notify_cpui::node_metadata::NodeState::Reconnecting => NODE_METADATA_WARNING,
+                    };
+                    let display_tail = display.strip_prefix("● ").unwrap_or(&display);
+                    ui.row().w_fill().gap(4.0).children(|ui| {
+                        ui.text("●").text_color(dot_color);
+                        ui.text(display_tail).w_fill().truncate().text_color(color)
+                            .tooltip(metadata.clone()).aria_description(metadata);
+                    });
                     if detail_open {
                         let action = node_ui::detail_panel(ui, &detail_view);
                         if action.close_detail {
@@ -6623,6 +6680,7 @@ pub fn run() {
         epoch: 0,
         interaction_queries: HashMap::new(),
         node_url: "http://127.0.0.1:8790".to_string(),
+        node_metadata: Default::default(),
         token: String::new(),
         account: String::new(),
         thread: String::new(),

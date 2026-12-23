@@ -692,6 +692,8 @@ pub struct PreflightOutcome {
     pub verdict: String,
     pub issues: Vec<FitnessIssue>,
     pub warning: Option<String>,
+    /// Optional version from the already-requested GET /v1/bus/status manifest.
+    pub node_version: Option<String>,
 }
 
 /// Last successful manifest check plus the wall-clock instant it ran.
@@ -702,6 +704,13 @@ pub struct PreflightOutcome {
 pub struct NodeCheckSnapshot {
     pub outcome: PreflightOutcome,
     pub checked_at_ms: i64,
+}
+
+fn manifest_node_version(data: &serde_json::Value) -> Option<String> {
+    data.get("node")
+        .and_then(|node| node.get("version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 fn wall_now_ms() -> i64 {
@@ -1436,6 +1445,7 @@ impl Session {
             verdict: verdict.to_string(),
             issues,
             warning,
+            node_version: manifest_node_version(&data),
         };
         *self.node_snapshot.lock().unwrap() = Some(NodeCheckSnapshot {
             outcome: outcome.clone(),

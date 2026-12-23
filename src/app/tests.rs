@@ -1879,6 +1879,7 @@ fn popup() -> Popup {
         status: String::new(),
         health: None,
         conn_tracker: ConnectionTracker::new(),
+        node_metadata: Default::default(),
         node_outcome: None,
         node_checked_at_ms: None,
         detail_open: false,

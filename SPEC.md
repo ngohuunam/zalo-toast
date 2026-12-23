@@ -28,6 +28,13 @@
 
 # Đặc tả Zalo Toast
 
+## Định danh node — host + version (thv2, Unreleased)
+
+- **Vị trí:** một dòng chỉ đọc trong card Kết nối, dưới status/banner và sau các nút kết nối; không đổi thứ tự/hit-target các nút. Host lấy từ địa chỉ node cấu hình hiện tại, chỉ render `host[:port]`; bỏ scheme, userinfo, path, query và fragment; giữ ngoặc IPv6. URL trống hiện `Chưa cấu hình node`.
+- **Version:** chuỗi không rỗng `data.node.version` từ phản hồi `GET /v1/bus/status` của manifest poll hiện có (không thêm HTTP request). Không suy version Toast từ version node, không dùng giá trị cũ cho host/epoch khác. Thiếu/blank/non-string nghĩa là host cũ/không báo version, không chặn kết nối.
+- **State:** live + version hiện `Node <host> · zrust v<version>`; live không có version hiện `Node <host> · host cũ, chưa báo version`; clean offline hiện `chưa kết nối`; reconnect/silent ẩn version và hiện `đang nối lại`. Chấm reconnect/silent dùng amber token `#f5c46b`, chữ trạng thái không đổi; tương phản token amber/card `#1f1f23` là **10.16:1** (sRGB/WCAG). Đổi endpoint invalidates identity ngay; response epoch cũ bị bỏ qua. Host dài rút gọn một dòng theo độ rộng pixel đo bằng font CPUI đang dùng, lấy toàn bộ dòng metadata khả dụng sau khi trừ chấm/khoảng cách; chỉ host bị ellipsis, hậu tố trạng thái/version được giữ; tooltip mô tả full host đã lọc, không chứa credential hay URL query. Dot luôn kèm chữ trạng thái.
+- **Bằng chứng/giới hạn:** `src/node_metadata.rs` unit tests và `src/app/unfit_c_tests.rs::thv2_render_connection_metadata_real_cpui_states`; render headless CPU là CPUI production `MainForm`, không phải GUI Windows. Baseline footprint/reflow, native hover/focus tooltip/Esc, screen reader và Windows DPI phải được báo NOT_VERIFIED nếu chưa có ảnh/kiểm tra tương ứng. Không thay đổi phiên bản package 0.1.46.
+
 ## Tải file đính kèm (file-b, Unreleased — file_dl)
 
 - **Dữ liệu (engine):** `Attachment { href, title }` + `Message.attachment: Option<Attachment>` (không nhét vào `Media`, giữ đường ảnh nguyên vẹn). `parse_attachment(env,payload,msg)` (src/engine/sse.rs) nhận `share.file` mọi đuôi, `chat.video`/`chat.voice`/`chat.ecard`/object lạ có href, `media.kind` ∈ file|document|attachment|video|voice|audio; loại trừ `chat.photo`/`chat.gif`, `share.link`/`chat.link`, `chat.sticker`, `group.poll`, `chat.location`, `chat.text`/`webchat`; href rỗng/thiếu/không phải string → None (NOT_WIRED, không nút). `title` trim, giữ Unicode. `size`/`mime` KHÔNG có trong payload → NOT_WIRED, không bịa; nhãn text `media_label` giữ nguyên.

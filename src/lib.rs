@@ -23,6 +23,7 @@ pub mod contacts_edge_watch;
 pub mod engine;
 pub mod file_dl;
 pub mod media;
+pub mod node_metadata;
 pub mod image_prefs;
 pub mod image_viewer;
 pub mod update;

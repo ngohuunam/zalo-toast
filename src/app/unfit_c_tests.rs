@@ -17,6 +17,63 @@ use zrust_notify_cpui::engine::{
 use crate::app_icon::{connection_icon_rgba, ConnectionIcon};
 use super::{dark_theme, popup, static_context, MainForm};
 
+#[test]
+fn thv2_render_connection_metadata_real_cpui_states() {
+    let Some(dir) = std::env::var_os("THV3_RENDER_DIR").or_else(|| std::env::var_os("THV2_RENDER_DIR")) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        ("connected", "http://100.73.190.37:8790", "Connected", Some("0.28.0"), "zrust v0.28.0"),
+        ("not-connected", "http://100.73.190.37:8790", "Offline", None, "chưa kết nối"),
+        ("reconnecting", "http://100.73.190.37:8790", "Reconnecting", None, "đang nối lại"),
+        ("old-host", "http://100.73.190.37:8790", "Connected", None, "host cũ, chưa báo version"),
+        ("long-host", "https://zalo-node-production-west-01.customer-support.enterprise.example.internal:8790/path", "Connected", Some("0.28.0"), "zrust v0.28.0"),
+    ];
+    for (name, url, link, version, expected) in cases {
+        let mut app = MainForm(popup().0);
+        app.0.node_url = url.to_string();
+        app.0.node_metadata.begin_session(url, 7);
+        app.0.conn_tracker.apply_status(match link {
+            "Connected" => STATUS_CONNECTED,
+            "Reconnecting" => zrust_notify_cpui::engine::STATUS_RECONNECTING,
+            _ => "offline",
+        });
+        if let Some(version) = version {
+            app.0.node_metadata.accept_version(7, Some(version.to_string()));
+        }
+        let mut context = static_context();
+        let mut target = cpui::Offscreen::new_transparent(720.0, 1600.0, 1.0).unwrap();
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        let image = target.snapshot();
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|&px| [
+            ((px >> 16) & 255) as u8, ((px >> 8) & 255) as u8,
+            (px & 255) as u8, ((px >> 24) & 255) as u8,
+        ]).collect();
+        image::save_buffer(
+            dir.join(format!("thv3-render-{name}.png")), &rgba,
+            image.width, image.height, image::ColorType::Rgba8,
+        ).unwrap();
+        if name == "reconnecting" || name == "old-host" {
+            let amber = (610..634).flat_map(|y| (28..42).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = ((y * image.width + x) * 4) as usize;
+                    rgba[i..i + 3] == [0xf5, 0xc4, 0x6b]
+                }).count();
+            assert!(amber >= 4, "{name} dot lacks amber core pixels: {amber}");
+        }
+        let tree = context.accessibility();
+        let values: Vec<&str> = tree.nodes.iter().flat_map(|(_, n)| [n.label(), n.value()]).flatten().collect();
+        assert!(values.iter().any(|value| value.contains("Node ")), "metadata absent from CPUI accessibility tree for {name}: {values:?}");
+        assert!(values.iter().any(|value| value.contains(expected)), "expected state {expected:?} absent for {name}: {values:?}");
+        if name == "long-host" {
+            assert!(values.iter().any(|value| value.contains("zalo-node-production-west-01") || value.contains("zrust v0.28.0")), "long-host metadata inaccessible: {values:?}");
+        }
+        println!("THV2_REAL_CPUI_RENDER state={name} size={}x{} path={}", image.width, image.height, dir.join(format!("thv3-render-{name}.png")).display());
+    }
+}
+
 fn dummy_session() -> Arc<Session> {
     let dir = std::env::temp_dir().join(format!(
         "unfit-c-session-{}-{}",
@@ -88,6 +145,7 @@ fn warning_outcome() -> PreflightOutcome {
         verdict: "unfit".into(),
         issues,
         warning,
+        node_version: None,
     }
 }
 
@@ -117,6 +175,7 @@ fn seed_fit_app() -> MainForm {
         verdict: "fit".into(),
         issues: Vec::new(),
         warning: None,
+        node_version: None,
     });
     app.0.node_checked_at_ms = Some(1_700_000_000_000);
     app.0.status = STATUS_CONNECTED.into();
@@ -141,6 +200,7 @@ fn seed_blocking_app() -> MainForm {
             account: None,
         }],
         warning: None,
+        node_version: None,
     });
     app.0.status =
         "Kết nối dừng: Node báo bus chưa đạt (unfit) — Hợp đồng đường truyền (envelope_supported): node không hỗ trợ envelope.".into();
