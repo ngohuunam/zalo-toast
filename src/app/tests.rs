@@ -38,7 +38,7 @@ fn pinfilter_pinned_toast_stays_bright_sorted_and_unpin_resumes_deadline() {
     stack.sync(&mgr.snapshot(), now, false);
     assert_eq!(stack.items[0].card.id, pin);
     let later = now + Duration::from_secs(60);
-    for toast in &mut stack.items { toast.interact(false, later); toast.visuals(later, false); }
+    for toast in &mut stack.items { toast.interact(false, false, later); toast.visuals(later, false); }
     assert!(!stack.items[0].dimmed(later));
     assert_eq!(stack.width_dim(), 0.0);
     assert!(stack.items.iter().find(|t| t.card.id == regular).unwrap().dimmed(later));
@@ -3010,28 +3010,28 @@ fn compact_idle_deadlines_restore_on_hover_and_hold_expanded_cards_bright() {
     assert!(!toast.dimmed(arrival_end - Duration::from_millis(1)));
     assert!(toast.dimmed(arrival_end));
 
-    toast.interact(true, arrival_end);
+    toast.interact(true, false, arrival_end);
     assert!(toast.dim_at.is_none());
     assert!(!toast.dimmed(arrival_end + Duration::from_secs(60)));
     let leave = arrival_end + Duration::from_secs(1);
-    toast.interact(false, leave);
+    toast.interact(false, false, leave);
     assert_eq!(toast.dim_at, Some(leave + toast::LEAVE_BRIGHT));
-    toast.interact(false, leave + Duration::from_secs(1));
+    toast.interact(false, false, leave + Duration::from_secs(1));
     assert!(!toast.dimmed(leave + toast::LEAVE_BRIGHT - Duration::from_millis(1)));
     assert!(toast.dimmed(leave + toast::LEAVE_BRIGHT));
 
     // Re-enter before the deadline, then start a fresh two seconds on leave.
-    toast.interact(true, leave + Duration::from_secs(1));
+    toast.interact(true, false, leave + Duration::from_secs(1));
     let leave_again = leave + Duration::from_secs(3);
-    toast.interact(false, leave_again);
+    toast.interact(false, false, leave_again);
     assert!(!toast.dimmed(leave_again + Duration::from_secs(1)));
     assert!(toast.dimmed(leave_again + toast::LEAVE_BRIGHT));
     toast.expanded = true;
-    toast.interact(false, leave_again);
+    toast.interact(false, false, leave_again);
     assert!(toast.dim_at.is_none());
     assert!(!toast.dimmed(leave_again + Duration::from_secs(60)));
     toast.expanded = false;
-    toast.interact(false, leave_again);
+    toast.interact(false, false, leave_again);
     assert_eq!(toast.dim_at, Some(leave_again + toast::LEAVE_BRIGHT));
 }
 
@@ -5330,7 +5330,7 @@ fn idle_one_line_starts_with_fade_and_width_at_seven_seconds_and_eases_height() 
     assert_static_text(&context.accessibility(), "one...");
     assert_eq!(app.app.toasts.width_dim(), 1.0);
     assert_eq!(app.app.toasts.items[0].visuals(app.now, true).1, app.app.toasts.items[0].content_height);
-    app.app.toasts.items[0].interact(true, app.now);
+    app.app.toasts.items[0].interact(true, false, app.now);
     animated_frame(&mut app, &mut context, &mut target, start, 7316);
     assert_static_text(&context.accessibility(), "one\ntwo\nthree...");
     assert!(!app.app.toasts.items[0].expanded);
@@ -5652,7 +5652,7 @@ fn bulk_hover_restores_each_deadline_and_expanded_state_after_two_seconds() {
     stack.sync(&mgr.snapshot(), start, false);
     stack.items[1].dim_at = Some(start + Duration::from_secs(1));
     stack.items[2].expanded = true;
-    stack.items[2].interact(false, start);
+    stack.items[2].interact(false, false, start);
     assert!(stack.bulk_hover(true, start + Duration::from_secs(3)));
     let deadlines: Vec<_> = stack.items.iter().map(|t| t.dim_at).collect();
     stack.sync(&mgr.snapshot(), start + Duration::from_secs(30), false);

@@ -237,6 +237,100 @@ fn headless_composer_enter_sends_demo_and_clears_draft() {
 }
 
 #[test]
+fn headless_reply_composer_open_typing_never_fades() {
+    let mut app = popup();
+    let id = app.0.popup_mgr.add(message("compact body"));
+    let mut context = static_context();
+    let mut target = settle(&mut app, &mut context);
+    let surface_alpha = |target: &Offscreen| {
+        let snap = target.snapshot();
+        let x = snap.width as usize / 2;
+        let y = 12.min(snap.height.saturating_sub(1) as usize);
+        snap.pixels[y * snap.width as usize + x] >> 24
+    };
+    let expire = |app: &mut Popup, context: &mut Context, target: &mut Offscreen| {
+        app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+        for _ in 0..8 { context.frame(target, app); }
+    };
+
+    open_popup_reply(&mut app, &mut context, &mut target, id, 0);
+    assert!(app.0.composer_open.contains(&id));
+    assert!(!app.0.toasts.items[0].expanded, "reply must stay compact");
+
+    // Composer open, pointer outside, stale deadline: still bright.
+    context.input.pointer = None;
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    expire(&mut app, &mut context, &mut target);
+    assert!(
+        !app.0.toasts.items[0].dimmed(Instant::now()),
+        "open composer must cancel the fade deadline"
+    );
+    assert_eq!(surface_alpha(&target), 255, "open composer surface must stay opaque");
+
+    // Typing with the composer open, pointer outside and stale deadline: bright and draft kept.
+    let input = context.accessibility().nodes.iter()
+        .find(|(_, node)| node.role() == cpui::accesskit::Role::MultilineTextInput)
+        .expect("composer input")
+        .1.bounds().expect("composer input bounds");
+    context.input.pointer = Some((
+        ((input.x0 + input.x1) / 2.0) as f32,
+        ((input.y0 + input.y1) / 2.0) as f32,
+    ));
+    context.input.pressed = true;
+    context.frame(&mut target, &mut app);
+    context.input.released = true;
+    context.frame(&mut target, &mut app);
+    context.input.text.push_str("chưa nữa chị ơiS");
+    context.frame(&mut target, &mut app);
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "chưa nữa chị ơiS");
+    context.input.pointer = None;
+    for _ in 0..3 { context.frame(&mut target, &mut app); }
+    expire(&mut app, &mut context, &mut target);
+    assert!(
+        !app.0.toasts.items[0].dimmed(Instant::now()),
+        "typing in open composer must never fade"
+    );
+    assert_eq!(surface_alpha(&target), 255, "typing composer surface must stay opaque");
+    assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "chưa nữa chị ơiS");
+
+    // Closing the composer arms the seven-second arrival deadline once.
+    context.input.keys.push(cpui::Key::Escape);
+    context.frame(&mut target, &mut app);
+    target = settle(&mut app, &mut context);
+    assert!(!app.0.composer_open.contains(&id));
+    let armed = app.0.toasts.items[0]
+        .dim_at
+        .expect("closing composer must arm the fade deadline");
+    let remaining = armed.saturating_duration_since(Instant::now());
+    assert!(
+        remaining > Duration::from_secs(6) && remaining <= toast::ARRIVAL_BRIGHT,
+        "closing composer must arm ~7s, remaining={remaining:?}"
+    );
+
+    expire(&mut app, &mut context, &mut target);
+    assert!(app.0.toasts.items[0].dimmed(Instant::now()));
+    let faded_alpha = surface_alpha(&target);
+    assert!(
+        (25..=27).contains(&faded_alpha),
+        "faded surface alpha={faded_alpha}"
+    );
+
+    // Hover again restores opacity and clears the deadline.
+    let close = context.accessibility().nodes.iter()
+        .find(|(_, node)| node.label() == Some("✕"))
+        .expect("close button")
+        .1.bounds().expect("close bounds");
+    context.input.pointer = Some((
+        ((close.x0 + close.x1) / 2.0) as f32,
+        ((close.y0 + close.y1) / 2.0) as f32,
+    ));
+    context.frame(&mut target, &mut app);
+    assert!(app.0.toasts.items[0].dim_at.is_none());
+    context.frame(&mut target, &mut app);
+    assert_eq!(surface_alpha(&target), 255, "hover must restore opaque surface");
+}
+
+#[test]
 fn toggleui_f_header_nowrap_long_title_count_and_time() {
     let app = popup();
     let title = "Hội thoại có tên rất dài ".repeat(12);
@@ -1033,4 +1127,152 @@ fn lock_c_render_states() {
     image::save_buffer(&path2, &rgba, snap.width, snap.height, image::ColorType::Rgba8).unwrap();
     println!("wrote {} {}x{} tooltip_seen={tooltip_seen}", path2.display(), snap.width, snap.height);
     assert!(tooltip_seen, "CPUI tooltip must appear on hover over the lock icon");
+}
+
+/// fc3 fade/composer visual gate harness (manual render + pixel asserts):
+/// writes PNG snapshots of the REAL CPUI popup renderer for the four
+/// engaged/faded states from fc1-spec when ZRUST_FADE_COMPOSER_RENDER_DIR is
+/// set. Run with:
+///   ZRUST_FADE_COMPOSER_RENDER_DIR=<dir> cargo test --test toast_headless \
+///     fc3_fade_composer_render_harness -- --ignored --nocapture
+#[test]
+#[ignore]
+fn fc3_fade_composer_render_harness() {
+    let dir = PathBuf::from(
+        std::env::var_os("ZRUST_FADE_COMPOSER_RENDER_DIR")
+            .expect("set ZRUST_FADE_COMPOSER_RENDER_DIR"),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |target: &Offscreen, name: &str| {
+        let snap = target.snapshot();
+        let rgba: Vec<u8> = snap.pixels.iter().flat_map(|&px| {
+            [
+                ((px >> 16) & 0xFF) as u8,
+                ((px >> 8) & 0xFF) as u8,
+                (px & 0xFF) as u8,
+                ((px >> 24) & 0xFF) as u8,
+            ]
+        }).collect();
+        let path = dir.join(name);
+        image::save_buffer(&path, &rgba, snap.width, snap.height, image::ColorType::Rgba8).unwrap();
+        println!("FC3_RENDER {name} {}x{}", snap.width, snap.height);
+        (snap.width as usize, snap.height as usize)
+    };
+    // Card surface alpha: same sample point the fc2b headless assertion
+    // uses (top strip of the card); also report the brightest alpha inside
+    // the card to corroborate that the whole surface is faded/opaque.
+    let surface_alpha = |target: &Offscreen| -> u32 {
+        let snap = target.snapshot();
+        let x = snap.width as usize / 2;
+        let y = 12.min(snap.height.saturating_sub(1) as usize);
+        snap.pixels[y * snap.width as usize + x] >> 24
+    };
+    let expire = |app: &mut Popup, context: &mut Context, target: &mut Offscreen| {
+        app.0.toasts.items[0].dim_at = Some(Instant::now() - Duration::from_secs(1));
+        for _ in 0..8 { context.frame(target, app); }
+    };
+
+    // State 1: composer open, typing "chưa nữa chị ơiS", pointer outside,
+    // stale fade deadline -> MUST stay fully opaque (alpha 255).
+    {
+        let mut app = popup();
+        let id = app.0.popup_mgr.add(message("compact body"));
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        open_popup_reply(&mut app, &mut context, &mut target, id, 0);
+        assert!(app.0.composer_open.contains(&id));
+        assert!(!app.0.toasts.items[0].expanded, "reply must stay compact");
+        let input = context.accessibility().nodes.iter()
+            .find(|(_, node)| node.role() == cpui::accesskit::Role::MultilineTextInput)
+            .expect("composer input")
+            .1.bounds().expect("composer input bounds");
+        context.input.pointer = Some((
+            ((input.x0 + input.x1) / 2.0) as f32,
+            ((input.y0 + input.y1) / 2.0) as f32,
+        ));
+        context.input.pressed = true;
+        context.frame(&mut target, &mut app);
+        context.input.released = true;
+        context.frame(&mut target, &mut app);
+        context.input.text.push_str("chưa nữa chị ơiS");
+        context.frame(&mut target, &mut app);
+        context.input.pointer = None;
+        for _ in 0..3 { context.frame(&mut target, &mut app); }
+        expire(&mut app, &mut context, &mut target);
+        let alpha = surface_alpha(&target);
+        println!("FC3_ALPHA 1-composer-open-typing alpha={alpha} dimmed={} draft={:?}",
+            app.0.toasts.items[0].dimmed(Instant::now()),
+            app.0.popup_mgr.snapshot()[0].draft);
+        assert_eq!(app.0.popup_mgr.snapshot()[0].draft, "chưa nữa chị ơiS");
+        assert!(!app.0.toasts.items[0].dimmed(Instant::now()),
+            "open composer while typing must never fade");
+        assert_eq!(alpha, 255, "open-composer card surface must stay opaque");
+        let dims = save(&target, "fc3-1-composer-open-typing-bright.png");
+        println!("FC3_RENDER 1 dims={dims:?} alpha={alpha}");
+
+        // State 3: close composer (Escape), deadline armed ~7s, expire +
+        // settle the 180ms fade -> surface fades to ~10% (alpha ~25).
+        context.input.keys.push(cpui::Key::Escape);
+        context.frame(&mut target, &mut app);
+        target = settle(&mut app, &mut context);
+        assert!(!app.0.composer_open.contains(&id), "Escape must close composer");
+        let armed = app.0.toasts.items[0].dim_at.expect("closing composer must arm deadline");
+        let remaining = armed.saturating_duration_since(Instant::now());
+        println!("FC3_ARMED 3-composer-closed remaining_ms={}", remaining.as_millis());
+        assert!(remaining > Duration::from_secs(6) && remaining <= toast::ARRIVAL_BRIGHT,
+            "closing composer must arm ~7s, remaining={remaining:?}");
+        expire(&mut app, &mut context, &mut target);
+        // Real product fade is 180ms; headless motion=0 snaps, real sleep
+        // + frames assert the settled faded state either way.
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..4 { context.frame(&mut target, &mut app); }
+        let alpha = surface_alpha(&target);
+        println!("FC3_ALPHA 3-composer-closed-faded alpha={alpha} dimmed={}",
+            app.0.toasts.items[0].dimmed(Instant::now()));
+        assert!(app.0.toasts.items[0].dimmed(Instant::now()),
+            "closed composer must fade after deadline");
+        assert!((25..=27).contains(&alpha), "faded surface alpha must be ~25, got {alpha}");
+        let dims = save(&target, "fc3-3-composer-closed-faded.png");
+        println!("FC3_RENDER 3 dims={dims:?} alpha={alpha}");
+    }
+
+    // State 2: ordinary card faded then hover restores it -> alpha 255.
+    {
+        let mut app = popup();
+        let id = app.0.popup_mgr.add(message("compact body"));
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        expire(&mut app, &mut context, &mut target);
+        assert!(app.0.toasts.items[0].dimmed(Instant::now()), "faded fixture before hover");
+        hover_message_row(&mut app, &mut context, &mut target, id, 0);
+        for _ in 0..4 { context.frame(&mut target, &mut app); }
+        let alpha = surface_alpha(&target);
+        println!("FC3_ALPHA 2-hover-bright alpha={alpha} dimmed={} dim_at_none={}",
+            app.0.toasts.items[0].dimmed(Instant::now()),
+            app.0.toasts.items[0].dim_at.is_none());
+        assert!(app.0.toasts.items[0].dim_at.is_none(), "hover must cancel the deadline");
+        assert!(!app.0.toasts.items[0].dimmed(Instant::now()), "hover must stay bright");
+        assert_eq!(alpha, 255, "hover-restored card surface must be opaque");
+        let dims = save(&target, "fc3-2-hover-restored-bright.png");
+        println!("FC3_RENDER 2 dims={dims:?} alpha={alpha}");
+    }
+
+    // State 4: ordinary card past its 7s deadline -> surface alpha ~25.
+    {
+        let mut app = popup();
+        app.0.popup_mgr.add(message("compact body"));
+        let mut context = static_context();
+        let mut target = settle(&mut app, &mut context);
+        expire(&mut app, &mut context, &mut target);
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..4 { context.frame(&mut target, &mut app); }
+        let alpha = surface_alpha(&target);
+        println!("FC3_ALPHA 4-normal-faded alpha={alpha} dimmed={}",
+            app.0.toasts.items[0].dimmed(Instant::now()));
+        assert!(app.0.toasts.items[0].dimmed(Instant::now()), "normal card must fade past 7s");
+        assert!((25..=27).contains(&alpha), "faded surface alpha must be ~25, got {alpha}");
+        let dims = save(&target, "fc3-4-normal-7s-faded.png");
+        println!("FC3_RENDER 4 dims={dims:?} alpha={alpha}");
+    }
+    println!("FC3_RENDER_DIR {}", dir.display());
 }

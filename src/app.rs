@@ -5879,6 +5879,15 @@ impl NotifyApp {
             }
 
         }
+        // Sync draft/editor state for engagement as well as persistence. The
+        // composer open, an editor focus, or a draft changed this frame must
+        // cancel fade and hold the card bright even with the pointer outside.
+        let current = self.editors.get(&card.id).cloned().unwrap_or_default();
+        let typing = !exiting && current != card.draft;
+        let editor_focused = editor_resp.as_ref().is_some_and(|resp| resp.focused());
+        let composer_engaged = self.composer_open.contains(&card.id)
+            || editor_focused
+            || typing;
         if let Some(toast) = self.toasts.items.iter_mut().find(|t| t.card.id == card.id) {
             if measured_height > 0.0 && (measured_height - content_height).abs() > 0.5 {
                 toast.measure_height(measured_height, presentation_now, motion);
@@ -5896,7 +5905,7 @@ impl NotifyApp {
                     toast.expanded = false;
                 }
                 if !highlighted {
-                    toast.interact(hovered, now);
+                    toast.interact(hovered, composer_engaged, now);
                     if toast.dimmed(now) != dimmed {
                         ui.request_repaint();
                     }
@@ -5911,7 +5920,6 @@ impl NotifyApp {
         }
         // Keep the manager's draft in sync with the editor, as the
         // Gio shell did each frame.
-        let current = self.editors.get(&card.id).cloned().unwrap_or_default();
         if !exiting && current != card.draft {
             mgr.set_draft(card.id, &current);
         }

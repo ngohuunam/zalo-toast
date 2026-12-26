@@ -427,7 +427,7 @@ mod tests {
         let end = idle + Duration::from_millis(180);
         assert_eq!(stack.items[0].visuals(end, true).0, 1.0);
         assert_eq!(stack.width_dim(), 1.0);
-        stack.items[0].interact(true, end);
+        stack.items[0].interact(true, false, end);
         assert_eq!(stack.items[0].visuals(end, true).0, 1.0);
         let reverse = stack.items[0]
             .visuals(end + Duration::from_millis(90), true)
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(stack.width_dim(), 0.0);
         assert_eq!(stack.items[0].card.draft, "  saved draft  ");
         stack.items[0].card.draft.clear();
-        stack.items[0].interact(true, idle);
+        stack.items[0].interact(true, false, idle);
         stack.items[0].visuals(idle, false);
         assert_eq!(stack.width_dim(), 0.0);
     }
@@ -633,6 +633,10 @@ pub(super) struct Toast {
     pub block_read_gesture: bool,
     /// None while hovered/expanded; otherwise the next compact dimming deadline.
     pub dim_at: Option<Instant>,
+    /// Composer/focus/typing engagement outlives a plain hover leave: remember
+    /// it so leaving that state arms one seven-second arrival window instead
+    /// of the two-second hover-leave window.
+    composer_engaged: bool,
     pub focus_editor: bool,
     /// Last laid-out height of the five newest compact previews, including gaps.
     pub compact_history_height: f32,
@@ -694,11 +698,17 @@ impl Toast {
         !self.card.pinned && !self.expanded && self.dim_at.is_some_and(|at| now >= at)
     }
 
-    pub fn interact(&mut self, hovered: bool, now: Instant) {
-        if hovered || self.expanded || self.card.pinned {
+    pub fn interact(&mut self, hovered: bool, composer_engaged: bool, now: Instant) {
+        if hovered || composer_engaged || self.expanded || self.card.pinned {
+            self.composer_engaged |= composer_engaged;
             self.dim_at = None;
         } else if self.dim_at.is_none() {
-            self.dim_at = Some(now + LEAVE_BRIGHT);
+            self.dim_at = Some(now + if self.composer_engaged {
+                ARRIVAL_BRIGHT
+            } else {
+                LEAVE_BRIGHT
+            });
+            self.composer_engaged = false;
         }
     }
 
@@ -862,6 +872,7 @@ impl ToastStack {
                     read_messages: Vec::new(),
                     block_read_gesture: false,
                     dim_at: if card.pinned { None } else { Some(now + ARRIVAL_BRIGHT) },
+                    composer_engaged: false,
                     focus_editor: false,
                     compact_history_height: 0.0,
                     content_height: 0.0,

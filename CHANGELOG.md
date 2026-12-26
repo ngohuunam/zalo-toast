@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Không fade khi composer mở/đang nhập, chờ 7 giây sau khi đóng (toast-fade-composer)
+
+- **Gốc rễ:** `Toast::interact` chỉ nhận `hovered`; composer mở, editor focus, đang gõ và draft không được truyền vào đường tương tác (`src/app/toast.rs:697-703`, call site `src/app.rs:5899`), nên hết deadline là cả thẻ + composer mờ 10%/50% dù draft còn giữ width.
+- **Sửa tối thiểu:** truyền `composer_engaged = composer_open || editor_focused || typing` vào `Toast::interact(hovered, composer_engaged, now)`; engaged ⇒ `dim_at=None` (không mờ/không shrink); rời composer/focus/typing arm `now+7 giây` một lần; rời hover thuần vẫn giữ `now+2 giây` như cũ. Không đổi layout/màu/token/opacity 10%–50%/fade 180ms, không đổi `width_dim`. Draft còn một mình sau khi đóng composer vẫn fade sau 7 giây.
+- **Test:** `headless_reply_composer_open_typing_never_fades` (`src/app/headless_tests.rs`) đỏ đúng assert trước sửa (`open composer must cancel the fade deadline`, EXIT=101) và xanh sau sửa: composer mở/đang gõ giữ alpha 255, đóng arm ~7s rồi fade alpha ~25, hover restore 255; các test `idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it` và `headless_composer_enter_sends_demo_and_clears_draft` vẫn xanh. Render thật/GUI Windows chưa nghiệm thu (`NOT_VERIFIED`); chưa commit/push/release.
+
 ## [0.1.47] — 2026-12-23
 
 ### Hiển thị host + version zrust trong Kết nối (v0.1.47)
