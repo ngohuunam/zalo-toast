@@ -41,7 +41,7 @@ Panel Danh bạ nay là cửa sổ **CPUI thật** (360×720, nền tối, khôn
 
 - Menu chuột phải mục **Danh bạ** là công tắc bật/tắt **chạy nền** panel: ✓ = đang chạy nền (kể cả khi panel ẩn), không ✓ = tắt hẳn; nhãn luôn là **Danh bạ**, trạng thái lưu qua lần khởi động sau. Mục nằm ngay dưới **Mở Zalo Toast**.
 - **Bật Danh bạ từ menu khay → bubble hiện ngay** (không mở panel, không tải danh bạ, ✓ giữ); bấm bubble → panel trượt vào (tải danh bạ nếu lần đầu/quá 7 phút/lỗi), không cướp focus. **Sau khi khởi động lại app**, trạng thái được khôi phục đúng như lúc đóng: đang mở panel → mở lại panel (tải danh bạ, không cướp focus); đang ở bubble → bubble hiện tại vị trí đã kéo; đã tắt → không mở gì; ✓ khay khôi phục đúng. Rời chuột khỏi panel đúng **1 giây** / **Esc** / nút **Thu gọn** → panel thu về bubble tại vị trí đã kéo (✓ vẫn giữ); rê lại trong 1 giây → hủy hẹn ẩn. Bấm **×** trên panel hoặc tắt tray → tắt hẳn (bỏ ✓, nhớ qua khởi động sau).
-- Tooltip khay (v0.1.44): `Zalo Toast v0.1.47 · <nhãn trạng thái>` (nhãn Đã nối/Đang nối/Mất nối/Tắt) cho mọi trạng thái và cờ thông báo bật/tắt. Left-click vào icon khay vẫn mở app chính; chỉ chuột phải mới mở menu.
+- Tooltip khay (v0.1.44): `Zalo Toast v0.1.48 · <nhãn trạng thái>` (nhãn Đã nối/Đang nối/Mất nối/Tắt) cho mọi trạng thái và cờ thông báo bật/tắt. Left-click vào icon khay vẫn mở app chính; chỉ chuột phải mới mở menu.
 - Panel trượt mở/đóng 240 ms (ease-out-cubic, transform + opacity), tôn trọng cài đặt tắt animation. Thanh cuộn là overlay, không đẩy hàng.
 - Trong panel: ghim/bỏ ghim, lọc chưa đọc, tự tải ảnh, tìm kiếm, click thân dòng (chọn hội thoại — không bật lọc thông báo), nút riêng **Lọc hội thoại** (chỉ nút này bật exact-filter toàn cục), **Thử lại** khi lỗi và nút **Tải lại** nhỏ ở footer (khi đã tải xong) hoạt động như mô tả ở mục Danh bạ bên dưới. Mở lại trong 7 phút không tải lại; quá 7 phút làm mới nền giữ danh sách, dải trạng thái hiện "Đang làm mới…" / lỗi "Lỗi làm mới · Thử lại".
 
@@ -131,7 +131,7 @@ Zalo Toast là app hiển thị — nó không tự nói chuyện với Zalo. Ba
 
 ## Cài đặt
 
-1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.47** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
+1. Tải bản đã phát hành tại [Releases](https://github.com/ngohuunam/zalo-toast/releases) và giải nén. Bản phát hành mới nhất tại thời điểm tài liệu này là **0.1.48** (khớp `Cargo.toml`); hãy đối chiếu trang Releases để lấy bản mới hơn nếu có.
 2. Chạy `ZaloToast.exe`. (Build Cargo trực tiếp tạo file tên `zrust-notify-cpui.exe` — tên package nội bộ; bản phát hành đóng gói sẵn dưới tên `ZaloToast.exe`.)
 
 > Nên đặt app trong thư mục cá nhân trên ổ C:, chẳng hạn `%LOCALAPPDATA%\ZaloToast\`, và bảo vệ quyền truy cập nếu lưu token. Nếu khay bị Windows từ chối, form sẽ mở để xử lý; không mặc định kết luận nguyên nhân là ổ đĩa hay integrity khi chưa kiểm thực tế.

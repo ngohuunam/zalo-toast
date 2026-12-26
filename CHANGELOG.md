@@ -1,14 +1,16 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.47** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.48** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Không fade khi composer mở/đang nhập, chờ 7 giây sau khi đóng (toast-fade-composer)
+## [0.1.48] — 2026-12-26
+
+### Không fade khi composer mở/đang nhập, chờ 7 giây sau khi đóng (v0.1.48)
 
 - **Gốc rễ:** `Toast::interact` chỉ nhận `hovered`; composer mở, editor focus, đang gõ và draft không được truyền vào đường tương tác (`src/app/toast.rs:697-703`, call site `src/app.rs:5899`), nên hết deadline là cả thẻ + composer mờ 10%/50% dù draft còn giữ width.
 - **Sửa tối thiểu:** truyền `composer_engaged = composer_open || editor_focused || typing` vào `Toast::interact(hovered, composer_engaged, now)`; engaged ⇒ `dim_at=None` (không mờ/không shrink); rời composer/focus/typing arm `now+7 giây` một lần; rời hover thuần vẫn giữ `now+2 giây` như cũ. Không đổi layout/màu/token/opacity 10%–50%/fade 180ms, không đổi `width_dim`. Draft còn một mình sau khi đóng composer vẫn fade sau 7 giây.
-- **Test:** `headless_reply_composer_open_typing_never_fades` (`src/app/headless_tests.rs`) đỏ đúng assert trước sửa (`open composer must cancel the fade deadline`, EXIT=101) và xanh sau sửa: composer mở/đang gõ giữ alpha 255, đóng arm ~7s rồi fade alpha ~25, hover restore 255; các test `idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it` và `headless_composer_enter_sends_demo_and_clears_draft` vẫn xanh. Render thật/GUI Windows chưa nghiệm thu (`NOT_VERIFIED`); chưa commit/push/release.
+- **Test:** `headless_reply_composer_open_typing_never_fades` (`src/app/headless_tests.rs`) đỏ đúng assert trước sửa (`open composer must cancel the fade deadline`, EXIT=101) và xanh sau sửa: composer mở/đang gõ giữ alpha 255, đóng arm ~7s rồi fade alpha ~25, hover restore 255; các test `idle_popup_paints_separate_surface_and_text_opacity_and_hover_restores_it` và `headless_composer_enter_sends_demo_and_clears_draft` vẫn xanh. Render fc3 4 trạng thái alpha 255/255/26/26 owner duyệt 2026-12-26 10:12+07; GUI Windows thật NOT_VERIFIED.
 
 ## [0.1.47] — 2026-12-23
 
