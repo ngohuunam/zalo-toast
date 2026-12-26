@@ -618,7 +618,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -650,7 +650,7 @@ dependencies = [
 [[package]]
 name = "cpui-desktop"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 dependencies = [
  "async-channel",
  "cpui",
@@ -665,12 +665,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 
 [[package]]
 name = "cpui-notify"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -684,7 +684,7 @@ dependencies = [
 [[package]]
 name = "cpui-render"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -719,7 +719,7 @@ dependencies = [
 [[package]]
 name = "cpui-test"
 version = "0.4.3"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=3f20ca84ca97b2fb6bf69804ea7edfb833b62894#3f20ca84ca97b2fb6bf69804ea7edfb833b62894"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=531b77ed767fce5f48b2a4fc7451e35795d585c8#531b77ed767fce5f48b2a4fc7451e35795d585c8"
 dependencies = [
  "cpui",
  "cpui-render",
