@@ -1,14 +1,16 @@
 # Changelog
 
-Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.48** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
+Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Phiên bản package hiện tại là **0.1.49** theo Cargo.toml. Các mục 0.1.14–0.1.23 được backfill ngày 2026-12-13 từ tag/commit release thật và diff giữa các tag (trước đó CHANGELOG bị bỏ quên từ 0.1.13 — lỗi quy trình, đã thêm luật chặn release thiếu CHANGELOG). Các kết quả kiểm thử/build bên dưới thuộc đúng đợt lịch sử được ghi, không phải nghiệm thu mới của cây merge.
 
 ## [Unreleased]
 
-### Sửa nhãn cuộc gọi lọt chuỗi nội bộ `sendBubbleMessage` (cl2b)
+## [0.1.49] — 2026-12-29
+
+### Sửa nhãn cuộc gọi lọt chuỗi nội bộ `sendBubbleMessage` (v0.1.49)
 
 - **Gốc rễ:** `media_label` (`src/engine/sse.rs`) trả `content.title` raw trước fallback; payload `chat.recommended` mang `title=sendBubbleMessage`, `action=recommened.calltime|recommened.misscall`, `description`, `params` nên thẻ Toast, cửa sổ chat live/seed và preview Danh bạ hiện chuỗi nội bộ; record cũ ở `/v1/history` (text/quote) và node Danh bạ cũng còn raw.
 - **Sửa:** thêm nhánh `chat.recommended` trước raw-title: calltime + duration >0 → `Cuộc gọi · {d} giây` (1..59), ≥60 → `Cuộc gọi · {m} phút {ss:02} giây`; thiếu/0/lỗi → `Cuộc gọi` (nhãn cơ sở từ `description`, không dùng title); misscall → `Cuộc gọi nhỡ`; action lạ → `Cuộc gọi`. Helper dùng chung `guard_legacy_call_text` thay khớp chính xác `sendBubbleMessage` → `Cuộc gọi` (không đổi chuỗi con) ở SSE, history text/quote, contacts node `last_message.text`/legacy `last_text`; giữ nguyên record zrust mới và title `share.file`/`chat.ecard`. Không sửa zrust, không đổi schema/layout/token/version.
-- **Kiểm chứng:** test đỏ trước sửa (`results/cl2b-red.log`, 3 test EXIT=101 đúng assert raw) → xanh đích (`results/cl2b-green.log`, 7/7 test chọn lọc EXIT=0). Text-only, không thêm icon (mockup cl1; glyph ☎ thiếu font bundled). **NOT_VERIFIED:** render/GUI Windows thật, full suite (atom cl3), chưa commit/push/release.
+- **Kiểm chứng:** test đỏ trước sửa (`results/cl2b-red.log`, 3 test EXIT=101 đúng assert raw) → xanh đích (`results/cl2b-green.log`, 7/7 test chọn lọc EXIT=0). Text-only, không thêm icon (mockup cl1; glyph ☎ thiếu font bundled). Render thật cl3b 4 trạng thái (duration 15 giây/không duration/misscall/record cũ) owner duyệt 2026-12-29 06:26+07; full `toast_headless` 262 pass/4 fail pre-existing/5 ignored, 0 regression mới. **NOT_VERIFIED:** GUI Windows thật + cuộc gọi thật.
 
 ## [0.1.48] — 2026-12-26
 
