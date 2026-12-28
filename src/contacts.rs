@@ -11,7 +11,7 @@
 //! rows follow in fetch order. Loading never emits a toast.
 
 use crate::cards::ToastFilter;
-use crate::engine::{ConversationKey, Message};
+use crate::engine::{guard_legacy_call_text, ConversationKey, Message};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
@@ -287,7 +287,7 @@ impl NodePage {
                 last_text: last
                     .and_then(|m| m.get("text"))
                     .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                    .map(guard_legacy_call_text),
                 last_ts: last.and_then(|m| match m.get("ts") {
                     Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
                     Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
@@ -338,7 +338,7 @@ impl NodePage {
                 .get("last_text")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(guard_legacy_call_text);
             let last_ts = item.get("last_ts").and_then(|v| match v {
                 Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
                 Value::String(s) => s.trim().parse::<i64>().ok(),
@@ -1578,5 +1578,29 @@ mod tests {
         let ids: Vec<_> = dir.search("").into_iter().map(|c| c.conversation_id).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
         assert_eq!(dir.load_state(), &LoadState::Loaded);
+    }
+
+    #[test]
+    fn node_last_message_legacy_call_placeholder_is_guarded() {
+        let p = page(serde_json::json!({
+            "items": [
+                {"conv_id": "old", "thread": "user", "name": "Old",
+                 "last_message": {"text": " sendBubbleMessage ", "ts": 1}},
+                {"conv_id": "new", "thread": "group", "name": "New",
+                 "last_message": {"text": "Cuộc gọi · 15 giây", "ts": 2}},
+                {"conv_id": "literal", "thread": "user", "name": "Lit",
+                 "last_message": {"text": "sendBubbleMessage again", "ts": 3}}
+            ],
+            "next_cursor": null
+        }));
+        let texts: Vec<_> = p.items.iter().map(|c| c.last_text.as_deref()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                Some("Cuộc gọi"),
+                Some("Cuộc gọi · 15 giây"),
+                Some("sendBubbleMessage again")
+            ]
+        );
     }
 }

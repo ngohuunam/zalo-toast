@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-pub use sse::media_label;
+pub use sse::{guard_legacy_call_text, media_label};
 pub(crate) use sse::valid_cursor;
 pub use state::DurableState;
 

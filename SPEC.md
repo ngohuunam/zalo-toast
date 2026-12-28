@@ -28,6 +28,15 @@
 
 # Đặc tả Zalo Toast
 
+## Nhãn cuộc gọi `chat.recommended` (cl2b, Unreleased)
+
+- **Gốc rễ:** `media_label` (`src/engine/sse.rs`) trả `content.title` raw trước fallback; payload `msgType=chat.recommended` có `title=sendBubbleMessage` (định danh nội bộ), `action=recommened.calltime|recommened.misscall`, `description="Cuộc gọi"`, `params` JSON string/object `{duration,...}`. Không suy video/thoại/đến/đi từ `calltype`/`isCaller`.
+- **Mapping:** `calltime` + duration nguyên >0 → `Cuộc gọi · {d} giây` (1..59) hoặc `Cuộc gọi · {m} phút {ss:02} giây` (≥60); thiếu/0/lỗi params → `Cuộc gọi`; dùng `description` làm nhãn cơ sở cho `calltime` (rỗng → `Cuộc gọi`), không bao giờ dùng `title`. `misscall` → `Cuộc gọi nhỡ`. Action lạ/thiếu → `Cuộc gọi`.
+- **Guard record cũ:** helper dùng chung `engine::guard_legacy_call_text` chỉ thay chuỗi khớp chính xác sau `trim` (không phân biệt hoa thường ASCII) `sendBubbleMessage` → `Cuộc gọi`; không thay chuỗi con trong câu thật. Áp dụng ở SSE `handle_frame` text, `media_label` title fallback, `/v1/history` text + quote (`src/chat_history.rs`), node row `last_message.text` + legacy `last_text` (`src/contacts.rs`). Record mới zrust (`Cuộc gọi`, `Cuộc gọi nhỡ`) giữ nguyên; `share.file`/`chat.ecard` title người đọc không đổi.
+- **Bề mặt:** `Message.text` đã chuẩn hoá nên thẻ Toast, cửa sổ chat live/seed RAM và preview Danh bạ live cùng đúng; history/quote/node row được guard tại parse. Không đổi schema/layout/token.
+- **Icon:** text-only theo mockup cl1 (thẻ tối 380px, header 40px, dòng tin 22px); CPUI 0.4.3 có `IconName::Phone` nhưng không thêm để không reflow/không đổi layout; không dùng glyph `☎` (font bundled thiếu U+260E).
+- **Bằng chứng/giới hạn:** test đỏ trước sửa (`results/cl2b-red.log`) rồi xanh đích (`results/cl2b-green.log`, 7/7 test chọn lọc) gồm `recommended_call_messages_never_show_internal_title`, `legacy_raw_call_placeholder_in_history_and_quote_is_guarded`, `node_last_message_legacy_call_placeholder_is_guarded`, `media_message_labels`, các test attachment file/ảnh. Chưa chạy full suite (atom sau), chưa render/GUI thật, chưa commit/push/release.
+
 ## Định danh node — host + version (v0.1.47)
 
 - **Vị trí:** một dòng chỉ đọc trong card Kết nối, dưới status/banner và sau các nút kết nối; không đổi thứ tự/hit-target các nút. Host lấy từ địa chỉ node cấu hình hiện tại, chỉ render `host[:port]`; bỏ scheme, userinfo, path, query và fragment; giữ ngoặc IPv6. URL trống hiện `Chưa cấu hình node`.

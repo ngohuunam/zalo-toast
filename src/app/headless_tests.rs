@@ -1276,3 +1276,144 @@ fn fc3_fade_composer_render_harness() {
     }
     println!("FC3_RENDER_DIR {}", dir.display());
 }
+
+/// cl3b-render visual gate harness: renders the REAL popup/card renderer for
+/// the four call-label states through the production `media_label` /
+/// `guard_legacy_call_text` path. Writes RGBA PNGs into
+/// ZRUST_CALL_LABEL_RENDER_DIR and asserts labels + no-reflow geometry.
+/// Run with:
+///   ZRUST_CALL_LABEL_RENDER_DIR=<dir> cargo test --test toast_headless \
+///     call_label_render_harness -- --ignored --nocapture
+#[test]
+#[ignore]
+fn call_label_render_harness() {
+    use zrust_notify_cpui::engine::{guard_legacy_call_text, media_label};
+    let dir = PathBuf::from(
+        std::env::var_os("ZRUST_CALL_LABEL_RENDER_DIR")
+            .expect("set ZRUST_CALL_LABEL_RENDER_DIR"),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let save_png = |target: &Offscreen, name: &str| -> (u32, u32) {
+        let image = target.snapshot();
+        let (w, h) = (image.width, image.height);
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|&px| {
+            let a = ((px >> 24) & 0xFF) as u8;
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            [r, g, b, a]
+        }).collect();
+        let img = image::RgbaImage::from_vec(w, h, rgba).unwrap();
+        img.save(dir.join(name)).unwrap();
+        (w, h)
+    };
+    let recommended = |action: &str, description: &str, params: &str| {
+        serde_json::json!({
+            "msgType": "chat.recommended",
+            "content": {
+                "action": action,
+                "description": description,
+                "params": params,
+                "title": "sendBubbleMessage",
+                "type": 0
+            }
+        })
+    };
+    // (key, file, label from production path, expected label)
+    let cases: Vec<(&str, &str, String, &str)> = vec![
+        (
+            "duration15",
+            "cl3b-render-duration15.png",
+            media_label(&recommended(
+                "recommened.calltime",
+                "Cuộc gọi",
+                r#"{"callId":"c1","duration":15,"isCaller":0,"calltype":0,"isEnableCallback":0}"#,
+            )),
+            "Cuộc gọi · 15 giây",
+        ),
+        (
+            "no-duration",
+            "cl3b-render-no-duration.png",
+            media_label(&recommended("recommened.calltime", "Cuộc gọi", "{}")),
+            "Cuộc gọi",
+        ),
+        (
+            "misscall",
+            "cl3b-render-misscall.png",
+            media_label(&recommended("recommened.misscall", "Cuộc gọi nhỡ", "{}")),
+            "Cuộc gọi nhỡ",
+        ),
+        (
+            "legacy-raw",
+            "cl3b-render-legacy-raw.png",
+            guard_legacy_call_text(" sendBubbleMessage "),
+            "Cuộc gọi",
+        ),
+    ];
+    // Geometry of the baseline state; every other state must match within 2px.
+    let mut baseline: Option<((f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32), (f32, f32, f32, f32))> = None;
+    for (key, file, label, expected) in cases {
+        assert_eq!(label, expected, "{key}: production label");
+        assert!(!label.contains("sendBubbleMessage"), "{key}: raw identifier leaked");
+        let mut app = popup();
+        let msg = Message::display_only(
+            "acct", "room", "Thức", "Thức", &label, &format!("call-{key}"), false, 1,
+        );
+        let id = app.0.popup_mgr.add(msg);
+        let mut context = static_context();
+        let target = settle(&mut app, &mut context);
+        let tree = context.accessibility();
+        let has_label = tree.nodes.iter().any(|(_, n)| {
+            n.value().is_some_and(|v| v.contains(expected))
+                || n.label().is_some_and(|l| l.contains(expected))
+        });
+        assert!(has_label, "{key}: expected label {expected:?} not rendered");
+        assert!(
+            !tree.nodes.iter().any(|(_, n)| {
+                n.value().is_some_and(|v| v.contains("sendBubbleMessage"))
+                    || n.label().is_some_and(|l| l.contains("sendBubbleMessage"))
+            }),
+            "{key}: raw sendBubbleMessage still rendered"
+        );
+        let close = tree.nodes.iter()
+            .find(|(_, n)| n.label() == Some("✕") || n.value() == Some("✕"))
+            .expect("close button bounds")
+            .1.bounds().expect("close bounds");
+        let title = tree.nodes.iter()
+            .find(|(_, n)| n.value() == Some("Thức") || n.label() == Some("Thức"))
+            .expect("header title bounds")
+            .1.bounds().expect("title bounds");
+        let card = app.0.picker_card_rects[&id];
+        let row = app.0.message_rows[&(id, 0)];
+        let popup_size = app.0.popup_size;
+        let (w, h) = save_png(&target, file);
+        assert!(w as f32 == popup_size.0 && h as f32 == popup_size.1, "{key}: png {w}x{h} vs popup {popup_size:?}");
+        let close_rect = (((close.x0 + close.x1) / 2.0) as f32, ((close.y0 + close.y1) / 2.0) as f32,
+            (close.x1 - close.x0) as f32, (close.y1 - close.y0) as f32);
+        let title_rect = (((title.x0 + title.x1) / 2.0) as f32, ((title.y0 + title.y1) / 2.0) as f32,
+            (title.x1 - title.x0) as f32, (title.y1 - title.y0) as f32);
+        println!(
+            "CALL_LABEL_RENDER {key} label={label:?} png={file} {w}x{h} card={card:?} row={row:?} close={close_rect:?} title={title_rect:?} popup={popup_size:?}"
+        );
+        let geom = (card, row, close_rect, popup_size, title_rect);
+        if let Some(base) = baseline {
+            let near = |a: f32, b: f32| (a - b).abs() <= 2.0;
+            let (bcard, brow, bclose, bpopup, btitle) = base;
+            assert!(near(card.0, bcard.0) && near(card.1, bcard.1) && near(card.2, bcard.2) && near(card.3, bcard.3),
+                "{key}: card geometry drifted card={card:?} base={bcard:?}");
+            assert!(near(row.1, brow.1) && near(row.2, brow.2) && near(row.3, brow.3),
+                "{key}: message row geometry drifted row={row:?} base={brow:?}");
+            assert!(near(close_rect.0, bclose.0) && near(close_rect.1, bclose.1)
+                && near(close_rect.2, bclose.2) && near(close_rect.3, bclose.3),
+                "{key}: header close control drifted close={close_rect:?} base={bclose:?}");
+            assert!(near(title_rect.0, btitle.0) && near(title_rect.1, btitle.1)
+                && near(title_rect.2, btitle.2) && near(title_rect.3, btitle.3),
+                "{key}: header title drifted title={title_rect:?} base={btitle:?}");
+            assert!(near(popup_size.0, bpopup.0) && near(popup_size.1, bpopup.1),
+                "{key}: popup size drifted popup={popup_size:?} base={bpopup:?}");
+        } else {
+            baseline = Some(geom);
+        }
+    }
+    println!("CALL_LABEL_RENDER_DIR {}", dir.display());
+}

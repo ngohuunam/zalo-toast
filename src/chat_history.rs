@@ -16,7 +16,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::{Error as EngineError, Message as EngineMessage, Session};
+use crate::engine::{
+    guard_legacy_call_text, Error as EngineError, Message as EngineMessage, Session,
+};
 
 /// Số tin mỗi trang history (khớp SPEC §2: mở tải 100 tin gần nhất).
 pub const HISTORY_PAGE_LIMIT: usize = 100;
@@ -536,6 +538,7 @@ fn parse_history_message(value: &Value) -> Option<HistoryMessage> {
     let text = string_field(obj.get("text"))
         .or_else(|| string_field(obj.get("content")))
         .unwrap_or_default();
+    let text = guard_legacy_call_text(&text);
     let sender_name = string_field(obj.get("sender_name"))
         .or_else(|| string_field(obj.get("sender")))
         .unwrap_or_default();
@@ -610,7 +613,7 @@ fn parse_media(value: &Value) -> Option<HistoryMedia> {
 
 fn parse_quote(value: &Value) -> Option<Quote> {
     let obj = value.as_object()?;
-    let content = string_field(obj.get("content")).unwrap_or_default();
+    let content = guard_legacy_call_text(&string_field(obj.get("content")).unwrap_or_default());
     let ts = id_field(obj.get("ts")).unwrap_or_default();
     let msg_type = obj.get("msg_type").and_then(|v| {
         v.as_i64()
@@ -1256,5 +1259,24 @@ mod tests {
         assert!(snap.exhausted, "0 tin mới => exhausted");
         store.load_more(&session, "work", "conv1");
         assert_eq!(server.hits(), 2, "exhausted không fetch thêm");
+    }
+
+    #[test]
+    fn legacy_raw_call_placeholder_in_history_and_quote_is_guarded() {
+        let page = parse_history_page(&serde_json::json!({
+            "messages": [
+                {"msg_id": "old", "ts": 1, "text": " sendBubbleMessage ", "msg_type": "chat.recommended",
+                 "quote": {"content": "sendBubbleMessage", "ts": "1", "msg_type": 0, "ttl": 0}},
+                {"msg_id": "new", "ts": 2, "text": "Cuộc gọi", "msg_type": "chat.recommended"},
+                {"msg_id": "miss", "ts": 3, "text": "Cuộc gọi nhỡ", "msg_type": "chat.recommended"},
+                {"msg_id": "real", "ts": 4, "text": "sendBubbleMessage extra", "msg_type": "chat.text"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(page[0].text, "Cuộc gọi");
+        assert_eq!(page[0].quote.as_ref().unwrap().content, "Cuộc gọi");
+        assert_eq!(page[1].text, "Cuộc gọi");
+        assert_eq!(page[2].text, "Cuộc gọi nhỡ");
+        assert_eq!(page[3].text, "sendBubbleMessage extra", "substring must not be rewritten");
     }
 }

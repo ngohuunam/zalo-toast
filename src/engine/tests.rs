@@ -3154,6 +3154,83 @@ fn media_message_labels() {
 }
 
 #[test]
+fn recommended_call_messages_never_show_internal_title() {
+    let recommended = |action: &str, description: &str, params: Value| {
+        serde_json::json!({
+            "msgType": "chat.recommended",
+            "content": {
+                "action": action, "description": description,
+                "params": params, "title": "sendBubbleMessage", "type": 0
+            }
+        })
+    };
+    let calltime = recommended(
+        "recommened.calltime",
+        "Cuộc gọi",
+        Value::String(r#"{"callId":"c1","duration":15,"isCaller":0,"calltype":0,"isEnableCallback":0}"#.into()),
+    );
+    let label = media_label(&calltime);
+    assert_eq!(label, "Cuộc gọi · 15 giây");
+    assert!(!label.contains("sendBubbleMessage"));
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.calltime",
+            "Cuộc gọi",
+            serde_json::json!({"duration": 15})
+        )),
+        "Cuộc gọi · 15 giây"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.calltime",
+            "Cuộc gọi",
+            serde_json::json!({"duration": 75})
+        )),
+        "Cuộc gọi · 1 phút 15 giây"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.calltime",
+            "Cuộc gọi",
+            serde_json::json!({"duration": 60})
+        )),
+        "Cuộc gọi · 1 phút 00 giây"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.calltime",
+            "Cuộc gọi",
+            serde_json::json!({"duration": 0})
+        )),
+        "Cuộc gọi"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.calltime",
+            "",
+            Value::Null
+        )),
+        "Cuộc gọi"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.misscall",
+            "Cuộc gọi nhỡ",
+            serde_json::json!({"duration": 15})
+        )),
+        "Cuộc gọi nhỡ"
+    );
+    assert_eq!(
+        media_label(&recommended(
+            "recommened.unknown",
+            "Cuộc gọi",
+            Value::Null
+        )),
+        "Cuộc gọi"
+    );
+}
+
+#[test]
 fn health_frames_dispatch_to_health_callback_not_message() {
     let s = test_session("https://example.test", &temp_dir("health-dispatch"));
     let got = std::cell::RefCell::new(Vec::new());

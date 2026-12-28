@@ -4,6 +4,12 @@ Các thay đổi đáng chú ý được ghi theo [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Sửa nhãn cuộc gọi lọt chuỗi nội bộ `sendBubbleMessage` (cl2b)
+
+- **Gốc rễ:** `media_label` (`src/engine/sse.rs`) trả `content.title` raw trước fallback; payload `chat.recommended` mang `title=sendBubbleMessage`, `action=recommened.calltime|recommened.misscall`, `description`, `params` nên thẻ Toast, cửa sổ chat live/seed và preview Danh bạ hiện chuỗi nội bộ; record cũ ở `/v1/history` (text/quote) và node Danh bạ cũng còn raw.
+- **Sửa:** thêm nhánh `chat.recommended` trước raw-title: calltime + duration >0 → `Cuộc gọi · {d} giây` (1..59), ≥60 → `Cuộc gọi · {m} phút {ss:02} giây`; thiếu/0/lỗi → `Cuộc gọi` (nhãn cơ sở từ `description`, không dùng title); misscall → `Cuộc gọi nhỡ`; action lạ → `Cuộc gọi`. Helper dùng chung `guard_legacy_call_text` thay khớp chính xác `sendBubbleMessage` → `Cuộc gọi` (không đổi chuỗi con) ở SSE, history text/quote, contacts node `last_message.text`/legacy `last_text`; giữ nguyên record zrust mới và title `share.file`/`chat.ecard`. Không sửa zrust, không đổi schema/layout/token/version.
+- **Kiểm chứng:** test đỏ trước sửa (`results/cl2b-red.log`, 3 test EXIT=101 đúng assert raw) → xanh đích (`results/cl2b-green.log`, 7/7 test chọn lọc EXIT=0). Text-only, không thêm icon (mockup cl1; glyph ☎ thiếu font bundled). **NOT_VERIFIED:** render/GUI Windows thật, full suite (atom cl3), chưa commit/push/release.
+
 ## [0.1.48] — 2026-12-26
 
 ### Không fade khi composer mở/đang nhập, chờ 7 giây sau khi đóng (v0.1.48)

@@ -461,6 +461,7 @@ impl Session {
         if text.is_empty() {
             text = media_label(&msg);
         }
+        text = guard_legacy_call_text(&text);
         let mut sender = string_field(&msg, "dName");
         if sender.is_empty() {
             sender = id_field(&msg, "uidFrom");
@@ -729,8 +730,73 @@ mod media_pipeline_tests {
 /// the recent-messages list ever shows an empty body for a media
 /// message. A real text or caption always wins; this runs only when
 /// both are empty.
+const LEGACY_CALL_PLACEHOLDER: &str = "sendBubbleMessage";
+const NEUTRAL_CALL_LABEL: &str = "Cuộc gọi";
+
+/// Older nodes/records stored the internal placeholder `sendBubbleMessage`
+/// as the call message text. Never show that identifier to the user.
+/// Only an exact (trimmed, ASCII case-insensitive) match is rewritten so
+/// real sentences containing the substring are preserved.
+pub fn guard_legacy_call_text(text: &str) -> String {
+    if text.trim().eq_ignore_ascii_case(LEGACY_CALL_PLACEHOLDER) {
+        NEUTRAL_CALL_LABEL.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn parse_content_params(content: &Value) -> Value {
+    match content.get("params") {
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
+    }
+}
+
+fn duration_seconds(params: &Value) -> Option<u64> {
+    match params.get("duration") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|v| *v > 0).map(|v| v as u64)),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .filter(|d| *d > 0)
+}
+
+fn recommended_call_label(content: &Value) -> String {
+    let action = string_field(content, "action");
+    if action == "recommened.misscall" {
+        return "Cuộc gọi nhỡ".to_string();
+    }
+    if action != "recommened.calltime" {
+        return NEUTRAL_CALL_LABEL.to_string();
+    }
+    let description = string_field(content, "description").trim().to_string();
+    let base = if description.is_empty() {
+        NEUTRAL_CALL_LABEL.to_string()
+    } else {
+        description
+    };
+    let params = parse_content_params(content);
+    let Some(duration) = duration_seconds(&params) else {
+        return base;
+    };
+    if duration < 60 {
+        format!("{base} · {duration} giây")
+    } else {
+        format!("{base} · {} phút {:02} giây", duration / 60, duration % 60)
+    }
+}
+
 pub fn media_label(msg: &Value) -> String {
     let msg_type = string_field(msg, "msgType");
+    if msg_type == "chat.recommended" {
+        return match msg.get("content").filter(|v| v.is_object()) {
+            Some(content) => recommended_call_label(content),
+            None => NEUTRAL_CALL_LABEL.to_string(),
+        };
+    }
     let mut title = String::new();
     if let Some(content) = msg.get("content") {
         if content.is_object() {
@@ -744,7 +810,7 @@ pub fn media_label(msg: &Value) -> String {
         return "[File]".to_string();
     }
     if !title.is_empty() {
-        return title;
+        return guard_legacy_call_text(&title);
     }
     match msg_type.as_str() {
         "chat.photo" => "[Ảnh]".to_string(),
